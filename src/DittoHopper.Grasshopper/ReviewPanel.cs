@@ -53,7 +53,11 @@ public sealed class ReviewPanel
     public sealed record FileRow(string Name, string Folder, FileStatus Status, string Summary, IReadOnlyList<string> Notes, string? Outcome, bool Reviewable);
 
     /// <summary>The Write button (its words and whether it can act), the line beside it, and the auto-write badge.</summary>
-    public sealed record WriteBar(string Button, bool Enabled, string Note, bool Auto, string? Status);
+    public sealed record WriteBar(string Button, bool Enabled, string Note, bool Auto, string? Status)
+    {
+        /// <summary>The status reports a write that wrote every file: drawn in the added colour, not as a warning.</summary>
+        public bool Good { get; init; }
+    }
 
     /// <summary>Write Model's files; <see cref="Expanded"/> names the file whose review the panel shows, or null for the list.</summary>
     public sealed record FileList(IReadOnlyList<FileRow> Rows, WriteBar Bar, int? Expanded);
@@ -408,7 +412,7 @@ public sealed class ReviewPanel
             Hits.Add(new Hit(Part.Open, rect, 0));
             bx = rect.Right + 8;
         }
-        Clip(g, bar.Status ?? bar.Note, Tiny, bar.Status is null ? Muted : Look, bx + 2, by + 4, right - 10 - bx);
+        Clip(g, bar.Status ?? bar.Note, Tiny, bar.Status is null ? Muted : bar.Good ? To : Look, bx + 2, by + 4, right - 10 - bx);
     }
 
     private static Color ColorOf(FileStatus s) => s switch

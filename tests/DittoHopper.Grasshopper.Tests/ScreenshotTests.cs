@@ -159,6 +159,84 @@ public sealed class ScreenshotTests(RhinoHost host, ITestOutputHelper output)
         Assert.True(diff.Stale);
     });
 
+    /// <summary>
+    /// Write Model's body on the canvas, in the four states a write can be in: a new file, a file with changes (and its
+    /// review, expanded), an unchanged file (skipped), and a refused overwrite (the file changed on disk after the review);
+    /// and three files at once from a {Name} template. Files are generated into a temp folder; the .gh is never saved.
+    /// </summary>
+    [ScreenshotFact]
+    public void CaptureWriteModelOnTheCanvas() => host.Run(() =>
+    {
+        Gh.Load();
+        string shots = Directory.CreateDirectory(RhinoHost.ScreenshotFolder!).FullName;
+        var pair = FixturePair.Create("screenshot-write", Revision, b =>
+        {
+            Model.Transform(b, "FP-S04", Transform.Translation(0, -150, 0));
+            Model.Transform(b, "C-08", Transform.Translation(0, 0, 400));
+            Model.Add(b, Box(30000, 0, 0, 30400, 400, 3500), Model.Find(b, "C-01").Attributes.LayerIndex, "C-16", "C-16");
+        });
+        string folder = Path.GetDirectoryName(pair.A)!;
+        string issue = Path.Combine(folder, "issue");
+        if (Directory.Exists(issue)) Directory.Delete(issue, true);
+
+        using var doc = new GH_Document { Enabled = true, FilePath = Path.Combine(folder, "tower.gh") };
+        var open = Gh.Add<OpenModelComponent>(doc);
+        Gh.Set(open.Params.Input[0], new GH_String(pair.B));
+        var write = Gh.Add<WriteModelComponent>(doc);
+        Gh.Wire(open.Params.Output[0], write.Params.Input[0]);
+        Gh.Set(write.Params.Input[1], new GH_String("issue/tower.3dm"));
+        Gh.Set(write.Params.Input[6], new GH_Boolean(true));
+        Place(open, 40, 90);
+        Place(write, 300, 40);
+        Gh.Solve(doc);
+        Assert.Equal(FileStatus.New, write.Files[0].Plan.Status);
+        Save(shots, "write-new-file", doc, write, 1.5f);
+
+        // The file on disk is the previous issue (A); the Model is the revision: the counts against it.
+        Directory.CreateDirectory(issue);
+        string target = Path.Combine(issue, "tower.3dm");
+        File.Copy(pair.A, target);
+        Gh.Solve(doc);
+        Assert.Equal(FileStatus.Changed, write.Files[0].Plan.Status);
+        Save(shots, "write-changes", doc, write, 1.5f);
+        write.OpenFile(0);
+        write.Focus(write.Review!.Rows.First(r => r.Name == "C-08"));
+        Save(shots, "write-changes-review", doc, write, 1.5f);
+        write.OpenFile(null);
+
+        // Refused: the target changes on disk after the review, then Write is pressed.
+        File.SetLastWriteTimeUtc(target, DateTime.UtcNow.AddMinutes(1));
+        write.ClickWrite();
+        Assert.Contains("changed on disk", write.View.Files!.Rows[0].Outcome);
+        Save(shots, "write-refused", doc, write, 1.5f);
+
+        // Reviewed again and written; then unchanged: the next review skips it.
+        Gh.Solve(doc);
+        write.ClickWrite();
+        Gh.Solve(doc);
+        Assert.Equal(FileStatus.NoChange, write.Files[0].Plan.Status);
+        Save(shots, "write-unchanged", doc, write, 1.5f);
+
+        // Three Models through one template: changed, unchanged and new.
+        var second = Gh.Add<OpenModelComponent>(doc);
+        Gh.Set(second.Params.Input[0], new GH_String(pair.A));
+        var third = Gh.Add<OpenModelComponent>(doc);
+        string site = Path.Combine(folder, "site.3dm");
+        File.Copy(pair.A, site, overwrite: true);
+        Gh.Set(third.Params.Input[0], new GH_String(site));
+        Gh.Wire(second.Params.Output[0], write.Params.Input[0]);
+        Gh.Wire(third.Params.Output[0], write.Params.Input[0]);
+        Gh.Set(write.Params.Input[1], new GH_String("issue/{Name}.3dm"));
+        Gh.Set(write.Params.Input[6], new GH_Boolean(false));
+        File.Copy(pair.B, Path.Combine(issue, "A.3dm"), overwrite: true);
+        Place(second, 40, 150);
+        Place(third, 40, 210);
+        Gh.Solve(doc);
+        foreach (var f in write.Files) output.WriteLine($"{Path.GetFileName(f.Path)}: {f.Plan.Status} · {f.Plan.Summary}");
+        Save(shots, "write-three-files", doc, write, 1.5f);
+        Save(shots, "write-zoomed-out", doc, write, 0.5f);
+    });
+
     private static void Place(IGH_DocumentObject o, float x, float y)
     {
         o.Attributes.Pivot = new PointF(x, y);
@@ -167,7 +245,7 @@ public sealed class ScreenshotTests(RhinoHost host, ITestOutputHelper output)
     }
 
     /// <summary>Model Diff and a margin around it (or <paramref name="region"/>), drawn by Grasshopper's own canvas at <paramref name="zoom"/>.</summary>
-    private void Save(string folder, string name, GH_Document doc, ModelDiffComponent review, float zoom, RectangleF? region = null)
+    private void Save(string folder, string name, GH_Document doc, GH_Component review, float zoom, RectangleF? region = null)
     {
         // Each change solves Model Diff; lay out again for the size. Show the names outside the card, and the wires in.
         review.Attributes.ExpireLayout();
@@ -182,7 +260,7 @@ public sealed class ScreenshotTests(RhinoHost host, ITestOutputHelper output)
     }
 
     /// <summary>A canvas region drawn by Grasshopper's own canvas at <paramref name="zoom"/>.</summary>
-    private static Bitmap Tile(GH_Document doc, ModelDiffComponent review, RectangleF bounds, float zoom, out Size size)
+    private static Bitmap Tile(GH_Document doc, GH_Component review, RectangleF bounds, float zoom, out Size size)
     {
         review.Attributes.ExpireLayout();
         review.Attributes.PerformLayout();

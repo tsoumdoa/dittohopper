@@ -45,9 +45,24 @@ public sealed class CarriedTables
         if (render > 0) lost.Add($"{Describe.Plural(render, "Rhino render content item")} (render materials, environments, textures) can't be carried; the material table and its colours are");
         int embedded = Count(file.EmbeddedFiles);
         if (embedded > 0) lost.Add($"{Describe.Plural(embedded, "embedded file")} can't be carried");
-        if (file.PlugInData.Count > 0) lost.Add($"{Describe.Plural(file.PlugInData.Count, "plug-in data item")} can't be carried");
+        int plugIns = 0;
+        foreach (var d in file.PlugInData) if (!Regenerated.Value.Contains(d.PlugInId)) plugIns++;
+        if (plugIns > 0) lost.Add($"{Describe.Plural(plugIns, "plug-in's document data", "plug-ins' document data")} can't be carried");
         return Finish(carrier, lost);
     }
+
+    /// <summary>
+    /// The plug-ins whose document data a written file always holds, because writing a file creates it (Rhino's render
+    /// data, say): found by writing an empty file once. Only other plug-ins' data is reported as lost.
+    /// </summary>
+    private static readonly Lazy<HashSet<Guid>> Regenerated = new(() =>
+    {
+        using var empty = new File3dm();
+        using var back = File3dm.FromByteArray(empty.ToByteArray());
+        var ids = new HashSet<Guid>();
+        if (back is not null) foreach (var d in back.PlugInData) ids.Add(d.PlugInId);
+        return ids;
+    });
 
     /// <summary>Copies the carried tables of a document: its named construction planes, notes, earth anchor and page settings.</summary>
     internal static CarriedTables From(RhinoDoc doc)

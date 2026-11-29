@@ -182,7 +182,7 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
                 System.IO.Path.GetFileName(f.Path), Folder(f.Path, ghFolder), f.Plan.Status, f.Plan.Summary, f.Notes,
                 outcomes.GetValueOrDefault(f.Path), f.Run is not null)).ToList();
             var bar = new ReviewPanel.WriteBar(Summary.Button, Summary.CanWrite,
-                (backup ? "keeps name.bak.3dm" : "no backup: a write can't be undone") + " · writes via a temp file · no render meshes", Auto.On, Status);
+                (backup ? "keeps name.bak.3dm" : "no backup: can't be undone") + " · temp file, then swap · no render meshes", Auto.On, Status) { Good = statusGood };
             var files = new ReviewPanel.FileList(rows, bar, ExpandedFile is { Review: not null } ? Expanded : null);
             if (ExpandedFile is { Review: { } review } file)
                 return new ReviewPanel.View(review, State, Verdict, $"{System.IO.Path.GetFileName(file.Path)} on disk → Model", false, cardStatus, PanelRevision)
@@ -346,6 +346,7 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
                     $"{name} was written, but read back it differs from the Model (a round-trip loss): {f.Plan.Summary}.");
         }
         verify.Clear();
+        Age();
         if (Summary.Stale) AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, "Model changed since this review: Write waits for the next solution.");
         Attach();
 
@@ -354,6 +355,30 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
         da.SetDataList(2, files.Select(f => written.Contains(f.Path)));
         runRequested = run;
         Message = Summary.CanWrite ? Summary.Button : Summary.ToWrite == 0 && !Summary.AnyError ? "No change" : "Blocked";
+    }
+
+    /// <summary>The plan a note was first shown with: a note goes once the plan it describes is gone.</summary>
+    private string? statusKey;
+    private readonly Dictionary<string, string?> failureKeys = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// The Write bar's note, and a file's failed outcome, stay through the solution that follows them (a write's refresh)
+    /// and go once the plan changes after that: they describe a plan that is gone. A file's last successful write stays.
+    /// </summary>
+    private void Age()
+    {
+        string key = PlanKey;
+        if (status is not null)
+        {
+            if (statusKey is null) statusKey = key;
+            else if (statusKey != key) { status = null; statusKey = null; }
+        }
+        foreach (var f in Files)
+        {
+            if (!failureKeys.TryGetValue(f.Path, out var was)) continue;
+            if (was is null) failureKeys[f.Path] = f.Plan.Key;
+            else if (was != f.Plan.Key) { failureKeys.Remove(f.Path); outcomes.Remove(f.Path); }
+        }
     }
 
     private DiffSettings? Settings(IGH_DataAccess da)
@@ -536,9 +561,13 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
             Commit([.. Files.Where(f => decision.Write.Contains(f.Path, StringComparer.OrdinalIgnoreCase))], auto: true);
     }
 
-    private void Say(string text)
+    private bool statusGood;
+
+    private void Say(string text, bool good = false)
     {
         Status = text;
+        statusGood = good;
+        statusKey = null;
         global::Grasshopper.Instances.InvalidateCanvas();
     }
 
@@ -574,14 +603,19 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
             {
                 outcomes[r.Path] = $"written at {at}" + (backup && targets[i].Plan.Facts.Disk is not null ? $", the old file kept as {System.IO.Path.GetFileName(ModelWrite.BackupPath(r.Path))}" : "");
                 written.Add(r.Path);
+                failureKeys.Remove(r.Path);
                 Auto.Wrote(r.Path, targets[i].Plan.Facts.ModelFingerprint, now, auto);
                 verify.Add(r.Path);
                 FilesWritten++;
             }
-            else outcomes[r.Path] = r.Message;
+            else
+            {
+                outcomes[r.Path] = r.Message;
+                failureKeys[r.Path] = null;
+            }
         }
         int wrote = results.Count(r => r.Written);
-        Say(wrote == results.Count ? $"Wrote {Describe.Plural(wrote, "file")} at {at}." : $"Wrote {Describe.Count(wrote)} of {Describe.Plural(results.Count, "file")}: see each file.");
+        Say(wrote == results.Count ? $"Wrote {Describe.Plural(wrote, "file")} at {at}." : $"Wrote {Describe.Count(wrote)} of {Describe.Plural(results.Count, "file")}: see each file.", good: wrote == results.Count);
         ExpireSolution(false);
         if (!refreshPending)
         {

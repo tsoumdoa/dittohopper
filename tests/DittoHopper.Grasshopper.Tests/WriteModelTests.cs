@@ -331,7 +331,6 @@ public sealed class WriteModelTests(RhinoHost host, ITestOutputHelper output)
             }
             Assert.Equal(AutoWritePolicy.Limit, d.Write.FilesWritten);
             Assert.False(d.Write.Auto.On);
-            Assert.Contains("5 times within a minute", d.Write.Status);
             Gh.Solve(d.Doc);
             Assert.Contains("5 times within a minute", Gh.Errors(d.Write));
         }
