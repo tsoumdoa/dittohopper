@@ -154,6 +154,11 @@ named views and every file setting surviving a write; journal failures before an
 an unexpected exception anywhere ending in an outcome; files named like a journal (`{}`, `[]`, another target's)
 left alone; and a journal naming only its own folder.
 
+Round 4 added: a concurrent save to an absent target failing for the other program (the name is reserved) and the
+placeholder a crash leaves; the journal written ahead (a failure before the move aside, an interruption right after
+it, a "written" that can't be recorded); any exception once staged ending cleanly; a stream that can't be flushed;
+and every ModelSettings field covered by a check, with the current layer carried.
+
 `WriteSafetyGhTests` (Grasshopper): no write inside an outer solution; Run held True writing once per press; a live
 Model whose carried settings changed not written; the obsolete Snapshot keeping v2's projection (with a rename of an
 unused block); what a write would remove from the file on disk listed; a `\\localhost\C$` alias of a file being the
@@ -161,7 +166,8 @@ same file (and `\\?\` rejected); a queued write dropped when an input, the compo
 document changed, or after 10 s; an interrupted write shown on its file; and a file skipped only when, read as it
 is, it equals what the write would make. Round 3: each queued write checking its own deadline; an embedded PNG or a
 named view on disk never skipped (against a control that is); Sol's SurveyLink custom units never written; and a
-drive that can't confirm file identity noted and never auto-written.
+drive that can't confirm file identity noted and never auto-written. Round 4: custom page units never written; a
+live Model whose named views changed (no event counts it) not written.
 
 `AuthoringTests` (Core, always run) covers the token parser, rejected token values, partly qualified and extended
 paths, aliases (an administrative share included) and collisions, the plan and its quiet-change wording, the

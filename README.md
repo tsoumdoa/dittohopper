@@ -179,8 +179,10 @@ Some data can't be carried, and the body says so on each file it affects, before
   on disk that the write would replace;
 - render meshes (Rhino rebuilds them).
 
-A Model in custom units (SurveyLink, say) isn't written at all: RhinoCommon's file writer can't write a
-custom unit's name and scale, so the file would be rescaled. A replaced file keeps the original's access
+A Model in custom units (SurveyLink, say), model or page units, isn't written at all: RhinoCommon's file
+writer can't write a custom unit's name and scale, so the file would be rescaled. A new file's name is
+reserved with an empty placeholder while the write runs, so another program saving there meanwhile fails
+instead of being overwritten. A replaced file keeps the original's access
 rules (or isn't replaced) and its alternate data streams. On a drive that can't confirm file identity
 (FAT, exFAT, some network servers) the row says so, and Write on every change leaves that file alone.
 

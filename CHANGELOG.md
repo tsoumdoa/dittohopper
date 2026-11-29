@@ -163,10 +163,16 @@
       trusted or deleted; a journal failure puts the original back; no exception leaves a commit without an outcome;
     - a drive that can't confirm file identity is noted on the row, and auto-write leaves its files alone; a
       version-only change says "file version changes".
+  - Sol's fourth review (round 4): custom page units block the write too; the current layer is read, carried and
+    checked, with every ModelSettings field covered by a check; a live Model's commit-time check compares the whole
+    fingerprint; absent targets are reserved with held placeholders, so a concurrent save can't split a write; the
+    journal is written ahead (the recovery name before the move, "written" before the old file goes, a partial
+    success when it can't be); any exception ends in an outcome; stream flush failures stop the write; journal
+    names must end in a GUID.
   - Limits found in RhinoCommon 8 (see design.md, "v3a as built"), each listed on the file it affects before Write:
     - `File3dm.AllViews` shares one table with `AllNamedViews` and, read first, empties both, so model views aren't
       carried and a file on disk is marked "not checked" for them; named views are carried.
-    - Custom units' name and scale can't be written, so such a Model isn't written.
+    - Custom units' name and scale (model or page) can't be written, so such a Model isn't written.
     - Text is written as plain text with its font, bold and italic, since `File3dm` has no way to add a `TextEntity`.
     - An open document's lights can't be written.
     - Render content, embedded files and other plug-ins' document data can't be carried, in the Model or in the file
