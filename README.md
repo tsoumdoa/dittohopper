@@ -153,8 +153,10 @@ the next review says what happened, Write waits, and the row's **Clean up** move
 into a `.dittohopper-recovered` folder beside the file, saying where each went (delete them when you're sure;
 DittoHopper deletes nothing; where a move can't be done the file stays and the row says so), and puts an
 original back where its file is missing. It never moves an original: one beside a new file is yours to keep or
-delete. An interrupted write also switches **Write on every change** off for that Write Model (a remark says so);
-switch it back on when you're ready. Write and Run still write when you press them. **Backup** keeps the replaced file as `name.bak.3dm`, or `name.bak-2.3dm` and so on.
+delete. An interrupted write also stops **Write on every change** for that file: a small marker,
+`.dittohopper-recovered\name.3dm.dittohopper-autowrite-off`, beside it (so undo, an older definition or another
+definition can't resume it), and the component's own setting goes off. Switching Write on every change back on removes
+the markers of its files. Write and Run still write when you press them. **Backup** keeps the replaced file as `name.bak.3dm`, or `name.bak-2.3dm` and so on.
 **Version** is 8 or 7. Some files aren't written, and the row says why:
 
 - a file that changed on disk since the review, or appeared there, even while the write runs: review it

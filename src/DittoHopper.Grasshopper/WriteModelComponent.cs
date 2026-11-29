@@ -46,6 +46,9 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
 
         /// <summary>What an earlier, interrupted write left at this target (it isn't written until resolved); null when nothing.</summary>
         public ModelWrite.Leftover? Leftover { get; init; }
+
+        /// <summary>The marker that stops automatic writes to this file (round 10), when there is one.</summary>
+        public string? AutoLock { get; init; }
     }
 
     public WriteModelComponent()
@@ -355,6 +358,8 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
                 AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, $"{name} fails the gate, so nothing is written: {why}");
             foreach (var loss in f.Model.LossesFor(version)) AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, $"{name}: {loss}.");
             if (f.ReadUpstream && Auto.On) AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, $"{name} is read upstream, so it is never written automatically: press Write.");
+            else if (f.AutoLock is { } autoLock && Auto.On)
+                AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, $"{name} isn't written automatically: a write to it was interrupted ({LockName(autoLock)}). Switch Write on every change off and on again to resume.");
             else if (f.IdentityUnconfirmed && Auto.On)
                 AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, $"{name}: its drive can't confirm file identity, so whether it is read upstream can't be confirmed; it is never written automatically: press Write.");
             if (verify.Contains(f.Path) && f.Plan.Status != FileStatus.NoChange && f.Plan.Status != FileStatus.Error)
@@ -446,7 +451,7 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
         // An earlier write's side files beside the target say it was interrupted: nothing is written until that is resolved,
         // and after that only by a press of Write (never automatically) until one has written it.
         var leftover = ModelWrite.Interrupted(path);
-        if (leftover is not null) SwitchOffAfterRecovery(); // a row in an interrupted state: auto-write off (round 9)
+        if (leftover is not null) SwitchOffAfterRecovery([path]); // a row in an interrupted state: locked, auto-write off
         string? error = leftover is null ? null
             : leftover.Message + (leftover.CanCleanUp ? $". Clean up moves DittoHopper's own files into {ModelWrite.RecoveredFolder} beside it (it deletes nothing)" : "");
         Model? onDisk = null;
@@ -533,27 +538,32 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
         if (model.OutOfDate) notes.Add("the Model's document changed since this review");
         if (upstream && Auto.On) notes.Add("read upstream: written only when you press Write");
         if (unconfirmed) notes.Add("this drive can't confirm file identity; aliases may not be detected");
-        return new FileEntry(index, model, path, plan, run, review, notes, upstream) { IdentityUnconfirmed = unconfirmed, Leftover = leftover };
+        string? autoLock = ModelWrite.AutoWriteLocked(path);
+        if (autoLock is not null) notes.Add($"never written automatically: a write here was interrupted ({LockName(autoLock)}); switching Write on every change on removes the lock");
+        return new FileEntry(index, model, path, plan, run, review, notes, upstream) { IdentityUnconfirmed = unconfirmed, Leftover = leftover, AutoLock = autoLock };
     }
 
-    /// <summary>
-    /// Whether this component switched its own auto-write off after an interrupted write (for its remark, until the user
-    /// switches it back on). Round 9 (coordinator decision): no per-target exclusion and no path matching; the component's
-    /// own saved Auto setting is the whole record, so it survives saving, reopening and moving the definition.
-    /// </summary>
+    /// <summary>Whether this component switched its own auto-write off after an interrupted write (for its remark, until the user switches it back on).</summary>
     private bool offAfterRecovery;
+
+    /// <summary>A marker's name as the remarks show it: the recovery folder and its file name.</summary>
+    private static string LockName(string marker) => $"{ModelWrite.RecoveredFolder}\\{System.IO.Path.GetFileName(marker)}";
 
     public const string AutoOffNote = "Auto-write was switched off after an interrupted write; switch it back on when you're ready.";
 
     /// <summary>
-    /// After an interrupted write (a row in an interrupted state, a write that left side files, or a Clean up), switches
-    /// this component's own "Write on every change" off: undoable, the definition marked modified, a remark saying so. Only
-    /// the user switches it back on. Explicit presses of Write and Run work as ever.
+    /// After an interrupted write (a row in an interrupted state, a write that left side files, or a Clean up): each of
+    /// <paramref name="targets"/> gets its on-disk auto-write lock (<see cref="ModelWrite.LockAutoWrite"/>), which stops
+    /// automatic writes to it whatever the definition says (round 10, coordinator decision: undone, unsaved, older or
+    /// pasted definitions included); and this component's own "Write on every change" goes off, as a safety action with
+    /// no undo record (round 10: undo must not switch it back on), the definition marked modified, a remark saying so.
+    /// Only the user switches it back on, which removes the locks. Presses of Write and Run work as ever.
     /// </summary>
-    private void SwitchOffAfterRecovery()
+    private void SwitchOffAfterRecovery(IEnumerable<string> targets)
     {
+        foreach (string target in targets)
+            if (ModelWrite.LockAutoWrite(target) is { } why) Say($"{System.IO.Path.GetFileName(target)}: {why}; Write on every change is off.");
         if (!Auto.On) return;
-        RecordUndoEvent("Write on every change switched off after an interrupted write");
         Auto.On = false;
         offAfterRecovery = true;
         generation++; // an automatic write asked for before it is dropped
@@ -658,7 +668,7 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
         if (!Auto.On || !Summary.CanWrite) return;
         // Read upstream, or on a drive where that can't be confirmed: never written automatically.
         var decision = Auto.Decide([.. Files.Select(f => new AutoCandidate(f.Path, f.Plan.Facts.ModelFingerprint, f.Plan.Key,
-            f.ReadUpstream || f.IdentityUnconfirmed, f.Plan.WillWrite))],
+            f.ReadUpstream || f.IdentityUnconfirmed || f.AutoLock is not null, f.Plan.WillWrite))],
             own, SnapshotSource.Clock());
         if (decision.Warning is { } warning)
         {
@@ -769,6 +779,16 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
             return;
         }
         var targets = entries.Where(e => e.Plan.WillWrite).ToList();
+        // An automatic write checks the on-disk locks again as it runs: a target locked since it was queued is left alone.
+        if (cause == Cause.Auto && targets.Where(t => ModelWrite.AutoWriteLocked(t.Path) is not null).ToList() is { Count: > 0 } locked)
+        {
+            targets = [.. targets.Except(locked)];
+            if (targets.Count == 0)
+            {
+                Say($"{string.Join(", ", locked.Select(t => System.IO.Path.GetFileName(t.Path)))}: not written automatically: a write there was interrupted (its lock is in {ModelWrite.RecoveredFolder}).");
+                return;
+            }
+        }
         if (targets.Count == 0)
         {
             Say("Every file is up to date: nothing to write.");
@@ -808,7 +828,8 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
             }
         }
         // A write that left side files (or an original aside) is an interrupted write: auto-write goes off (round 9).
-        if (results.Any(r => r.Recovery is not null || ModelWrite.Interrupted(r.Path) is not null)) SwitchOffAfterRecovery();
+        if (results.Where(r => r.Recovery is not null || ModelWrite.Interrupted(r.Path) is not null).Select(r => r.Path).ToList() is { Count: > 0 } interrupted)
+            SwitchOffAfterRecovery(interrupted);
         int wrote = results.Count(r => r.Written);
         Say(wrote == results.Count ? $"Wrote {Describe.Plural(wrote, "file")} at {at}." : $"Wrote {Describe.Count(wrote)} of {Describe.Plural(results.Count, "file")}: see each file.", good: wrote == results.Count);
         ExpireSolution(false);
@@ -836,7 +857,7 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
     public void CleanUp(int index)
     {
         if (index < 0 || index >= Files.Count || Files[index].Leftover is not { CanCleanUp: true }) return;
-        SwitchOffAfterRecovery();
+        SwitchOffAfterRecovery([Files[index].Path]); // (Clean up locks it too, before it moves anything)
         Say(ModelWrite.CleanUp(Files[index].Path));
         fromOwnRefresh = true; // the review after a clean up never writes: neither Run nor auto-write acts on it
         ExpireSolution(true);
@@ -985,12 +1006,16 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
     public void SetAuto(bool on)
     {
         if (on == Auto.On) return;
+        // The user switching it on is what lifts the on-disk locks of this component's targets (round 10). One that can't be
+        // removed keeps automatic writes off for its target, and says why.
+        var kept = on ? Files.Select(f => ModelWrite.UnlockAutoWrite(f.Path)).OfType<string>().ToList() : [];
         RecordUndoEvent(on ? "Write on every change" : "Write only when asked");
         generation++; // an edit: a write asked for before it is dropped, even with the solver off
         Auto.On = on;
         offAfterRecovery = false; // the user's own choice now
         autoWarning = null;
         revision++;
+        if (kept.Count > 0) Say(string.Join("; ", kept) + ".");
         ExpireSolution(true);
     }
 
@@ -1024,6 +1049,10 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
             var items = found?.Items ?? [];
             expandedPath = items.FirstOrDefault(x => x is not null && x.Name == "Expanded" && x.Type == GH_IO.Types.GH_Types.gh_string)?._string;
             Auto.On = items.FirstOrDefault(x => x is not null && x.Name == "Auto" && x.Type == GH_IO.Types.GH_Types.gh_bool)?._bool == true;
+            // A definition saved by fe0f3b5 or 73b1d92 may hold per-target exclusions ("ManualOnly"): any at all means a
+            // write was interrupted, so auto-write reads as off. Their paths are never resolved (round 10).
+            if (items.Any(x => x is not null && x.Name == "ManualOnly" && (x.Type != GH_IO.Types.GH_Types.gh_string || !string.IsNullOrWhiteSpace(x._string))))
+                Auto.On = false;
         }
         catch (Exception ex) when (ex is not OutOfMemoryException)
         {

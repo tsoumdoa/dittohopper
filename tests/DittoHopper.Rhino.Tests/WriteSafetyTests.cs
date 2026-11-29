@@ -856,8 +856,9 @@ public sealed class WriteSafetyTests(RhinoHost host, ITestOutputHelper output)
     /// <summary>The folder Clean up moves leftovers into, beside <paramref name="folder"/>'s targets, and what is there.</summary>
     private static string Recovered(string folder) => Path.Combine(folder, ModelWrite.RecoveredFolder);
 
+    /// <summary>What Clean up moved into <see cref="Recovered"/> (the auto-write locks there left out).</summary>
     private static IEnumerable<string> RecoveredFiles(string folder) =>
-        Directory.Exists(Recovered(folder)) ? Directory.EnumerateFiles(Recovered(folder)).Select(f => Path.GetFileName(f)) : [];
+        Directory.Exists(Recovered(folder)) ? Directory.EnumerateFiles(Recovered(folder)).Select(f => Path.GetFileName(f)).Where(f => !f.EndsWith(".dittohopper-autowrite-off", StringComparison.Ordinal)) : [];
 
     /// <summary>
     /// Round 5 (coordinator decision): an interruption at each step leaves side files whose presence says where it stopped.
@@ -892,6 +893,7 @@ public sealed class WriteSafetyTests(RhinoHost host, ITestOutputHelper output)
         Assert.Contains("an earlier write left files here", refused.Message);
         string result = ModelWrite.CleanUp(target);
         output.WriteLine("  " + result);
+        Assert.Equal(ModelWrite.AutoLockMarker(target), File.ReadAllBytes(ModelWrite.AutoLockPath(target))); // round 10: automatic writes locked
         switch (step)
         {
             case "staged" or "checked":
@@ -1329,6 +1331,66 @@ public sealed class WriteSafetyTests(RhinoHost host, ITestOutputHelper output)
         Assert.Contains($"{b} (Windows error 5) couldn't be removed", outcomes[1].Message);
         Assert.DoesNotContain("untouched", outcomes[1].Message);
         Assert.True(ModelWrite.IsPlaceholder(b));
+    });
+
+    /// <summary>
+    /// Round 10: Clean up writes the auto-write lock before it moves any recovery evidence; the lock is DittoHopper's exact
+    /// marker; a second Clean up leaves it as it is.
+    /// </summary>
+    [RhinoFact]
+    public void CleanUpLocksAutoWriteBeforeMovingAnything() => host.Run(() =>
+    {
+        var (_, target) = Target("lock-first");
+        File.WriteAllText(ModelWrite.StagingPath(target), "left by a write");
+        bool lockedFirst = false;
+        Hook(ref ModelWrite.BeforeCleanUpMove, _ => lockedFirst = ModelWrite.AutoWriteLocked(target) is not null, () => ModelWrite.CleanUp(target));
+        Assert.True(lockedFirst, "Clean up moved a file before writing the auto-write lock");
+        string marker = ModelWrite.AutoLockPath(target);
+        Assert.Equal(Path.Combine(Recovered(Path.GetDirectoryName(target)!), "target.3dm.dittohopper-autowrite-off"), marker);
+        Assert.Equal(ModelWrite.AutoLockMarker(target), File.ReadAllBytes(marker));
+        Assert.StartsWith("DITTOHOPPER-AUTOWRITE-OFF v1\nA write to target.3dm was interrupted", File.ReadAllText(marker));
+        File.WriteAllText(marker, "someone's own text"); // a second Clean up never writes over what is there
+        ModelWrite.CleanUp(target);
+        Assert.Equal("someone's own text", File.ReadAllText(marker));
+    });
+
+    /// <summary>
+    /// Round 10, item 5: unlocking removes only DittoHopper's own marker, verified through the handle it is deleted with. A
+    /// file with the marker's name and other content, or one held open by another program, stays, and says so.
+    /// </summary>
+    [RhinoFact]
+    public void UnlockingRemovesOnlyOurOwnMarker() => host.Run(() =>
+    {
+        var (_, target) = Target("unlock");
+        Assert.Null(ModelWrite.LockAutoWrite(target));
+        string marker = ModelWrite.AutoLockPath(target);
+        using (new FileStream(marker, FileMode.Open, FileAccess.Read, FileShare.Read)) // another program has it open
+            Assert.Contains("can't be opened", ModelWrite.UnlockAutoWrite(target));
+        Assert.True(File.Exists(marker));
+        Assert.Null(ModelWrite.UnlockAutoWrite(target));
+        Assert.False(File.Exists(marker));
+        Assert.Null(ModelWrite.AutoWriteLocked(target));
+        File.WriteAllText(marker, "someone's own text");
+        Assert.Contains("isn't DittoHopper's marker", ModelWrite.UnlockAutoWrite(target));
+        Assert.Equal("someone's own text", File.ReadAllText(marker));
+        Assert.NotNull(ModelWrite.AutoWriteLocked(target)); // any file with its name keeps automatic writes off
+    });
+
+    /// <summary>
+    /// Round 10, item 4 (Sol's repro): an exception during the rollback of the folders a write made (injected from the
+    /// removal hook) still lets go of every folder handle: afterwards another program can rename and delete the folder.
+    /// </summary>
+    [RhinoFact]
+    public void NoFolderHandleOutlivesARollbackThatThrows() => host.Run(() =>
+    {
+        var (m, existing) = Target("folder-throw", exists: false);
+        string made = Path.Combine(Path.GetDirectoryName(existing)!, "new");
+        Hook(ref ModelWrite.BeforeFolderRemove, _ => throw new IOException("the removal failed (injected)"),
+            () => Hook(ref ModelWrite.BeforePublish, _ => throw new IOException("the move failed (injected)"),
+                () => Assert.Throws<IOException>(() => ModelWrite.WriteAll([new WriteJob(m, Path.Combine(made, "target.3dm"), null)], backup: false, 8))));
+        Assert.True(Directory.Exists(made)); // the removal threw, so the folder stayed
+        Directory.Move(made, made + "-renamed"); // another program: no handle of the write's holds it
+        Directory.Delete(made + "-renamed");
     });
 
     /// <summary>

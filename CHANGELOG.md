@@ -194,6 +194,11 @@
     state or Clean up switches the component's own Write on every change off (undoable, with a remark), which holds
     through saving, reopening and moving the definition; each new folder is created and held in one call; a
     reservation's path is tracked across its rename into place.
+  - Sol's tenth review (round 10): the auto-write lockout lives on disk, as a marker in `.dittohopper-recovered` beside
+    each recovered target (written before Clean up moves anything), refused by every automatic write when queued and
+    when run, whatever the definition says; the component's switch-off has no undo record; switching auto-write on
+    removes the markers of its targets (verified through the handle); a legacy ManualOnly reads as auto-write off;
+    folder handles always close, even if their removal throws.
   - Limits found in RhinoCommon 8 (see design.md, "v3a as built"), each listed on the file it affects before Write:
     - `File3dm.AllViews` shares one table with `AllNamedViews` and, read first, empties both, so model views aren't
       carried and a file on disk is marked "not checked" for them; named views are carried.

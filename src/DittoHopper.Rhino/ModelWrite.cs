@@ -288,8 +288,14 @@ public static class ModelWrite
             foreach (var h in locks) h?.Dispose(); // closes, and deletes an original marked for deletion
             foreach (var s in staged) s?.Handle.Dispose(); // a published file is the target now; a discarded one is deleted
             attempt.CloseAll(); // a crash leaves what is still held, which the next review reads
-            if (!interrupted) attempt.RemoveEmptyFolders(); // a folder this write made that holds nothing goes again
-            attempt.CloseFolders();
+            try
+            {
+                if (!interrupted) attempt.RemoveEmptyFolders(); // a folder this write made that holds nothing goes again
+            }
+            finally
+            {
+                attempt.CloseFolders(); // always: no folder stays held, whatever the removal did
+            }
         }
         return [.. outcomes.Select((o, i) => o ?? NotWritten(jobs[i].Path, "not written"))];
     }
@@ -583,6 +589,8 @@ public static class ModelWrite
     {
         target = Path.GetFullPath(target);
         var done = new List<string>();
+        // Before any recovery evidence moves: automatic writes to this target stop, whatever the definition says (round 10).
+        if (LockAutoWrite(target) is { } unlocked) done.Add(unlocked);
         string staging = StagingPath(target), original = OriginalPath(target), prepared = PlaceholderPath(target);
         if (File.Exists(staging)) done.Add(MoveToRecovered(staging, "the staging file", null));
         if (File.Exists(prepared)) done.Add(MoveToRecovered(prepared, "the unfinished placeholder", null));
@@ -599,6 +607,89 @@ public static class ModelWrite
             }
         }
         return done.Count == 0 ? "Nothing to clean up." : "Clean up: " + string.Join("; ", done) + ".";
+    }
+
+    // ---- The auto-write lock: on disk, beside the target (round 10) ----
+
+    /// <summary>
+    /// Where the marker that stops automatic writes to <paramref name="target"/> lives: in <see cref="RecoveredFolder"/>
+    /// beside it, named after it. While it is there, Write on every change never writes the target, whatever the
+    /// definition says (undone, unsaved, older, pasted); presses of Write and Run still do.
+    /// </summary>
+    public static string AutoLockPath(string target)
+    {
+        string full = Path.GetFullPath(target);
+        return Path.Combine(Path.GetDirectoryName(full)!, RecoveredFolder, Path.GetFileName(full) + ".dittohopper-autowrite-off");
+    }
+
+    /// <summary>The marker's exact content: a fixed line, then one line saying what it is, for whoever finds it.</summary>
+    public static byte[] AutoLockMarker(string target) => System.Text.Encoding.UTF8.GetBytes(
+        $"DITTOHOPPER-AUTOWRITE-OFF v1\nA write to {Path.GetFileName(target)} was interrupted, so DittoHopper's Write Model won't write it automatically until Write on every change is switched back on (which removes this file).\n");
+
+    /// <summary>Whether a marker stops automatic writes to <paramref name="target"/>: any file with its name does (fail safe). Its path, or null.</summary>
+    public static string? AutoWriteLocked(string target)
+    {
+        string marker = AutoLockPath(target);
+        return File.Exists(marker) || Directory.Exists(marker) ? marker : null;
+    }
+
+    /// <summary>
+    /// Stops automatic writes to <paramref name="target"/>: its marker created (never over a file; one already there is left
+    /// as it is), written and flushed. Null when the marker is there; otherwise why it couldn't be made.
+    /// </summary>
+    public static string? LockAutoWrite(string target)
+    {
+        string marker = AutoLockPath(target);
+        try
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(marker)!);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException)
+        {
+            return $"the auto-write lock couldn't be made in {RecoveredFolder} ({ex.Message.TrimEnd('.')})";
+        }
+        using var h = NativeFile.CreateExclusive(marker, out int error);
+        if (h.IsInvalid) return error is NativeFile.FileExists or NativeFile.AlreadyExists ? null : $"the auto-write lock couldn't be made (Windows error {error})";
+        try
+        {
+            RandomAccess.Write(h, AutoLockMarker(target), 0);
+            NativeFile.Flush(h);
+        }
+        catch (IOException) { } // (a part-written marker still stops automatic writes: any file with its name does)
+        return null;
+    }
+
+    /// <summary>
+    /// Lets automatic writes to <paramref name="target"/> resume: its marker opened with no sharing, its content verified
+    /// through that handle as DittoHopper's own, and deleted through the same handle (it is DittoHopper's marker, not
+    /// user data: the one file it deletes). Null when no marker is left; otherwise why it stays.
+    /// </summary>
+    public static string? UnlockAutoWrite(string target)
+    {
+        string marker = AutoLockPath(target);
+        if (!File.Exists(marker)) return Directory.Exists(marker) ? $"{RecoveredFolder}\\{Path.GetFileName(marker)} is a folder, so automatic writes stay off for {Path.GetFileName(target)}" : null;
+        using var h = NativeFile.OpenExclusive(marker, out int error);
+        if (h.IsInvalid) return error is 2 or 3 ? null : $"its auto-write lock {RecoveredFolder}\\{Path.GetFileName(marker)} can't be opened (Windows error {error}), so automatic writes stay off for {Path.GetFileName(target)}";
+        if (!HoldsAutoLock(h, target))
+            return $"{RecoveredFolder}\\{Path.GetFileName(marker)} isn't DittoHopper's marker, so it is left, and automatic writes stay off for {Path.GetFileName(target)}: remove it yourself if it is yours";
+        int removed = NativeFile.DeleteNow(h);
+        return removed == 0 ? null : $"its auto-write lock {RecoveredFolder}\\{Path.GetFileName(marker)} couldn't be removed (Windows error {removed}), so automatic writes stay off for {Path.GetFileName(target)}";
+    }
+
+    private static bool HoldsAutoLock(SafeFileHandle h, string target)
+    {
+        try
+        {
+            long length = RandomAccess.GetLength(h);
+            if (length >= 4096) return false;
+            var bytes = new byte[length];
+            if (RandomAccess.Read(h, bytes, 0) != length) return false;
+            return string.Equals(System.Text.Encoding.UTF8.GetString(bytes), System.Text.Encoding.UTF8.GetString(AutoLockMarker(target)), StringComparison.OrdinalIgnoreCase);
+        }
+        catch (IOException)
+        {
+            return false;
+        }
     }
 
     /// <summary>Test hook: just before Clean up opens a file it found by name to move it (with that file's path).</summary>

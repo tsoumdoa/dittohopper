@@ -178,7 +178,10 @@ delete named with its path and error, never "untouched"; and, in `AuthoringTests
 flipped packing-hash CRC compared raw.
 
 Round 9: a folder the write made can't be replaced by another program between its creation and the write holding it;
-and a rolled-back reservation named where it is (at the target) even when no handle's path can be read.
+and a rolled-back reservation named where it is (at the target) even when no handle's path can be read. Round 10:
+Clean up writing the auto-write lock before it moves anything (and never over an existing file); unlocking removing
+only DittoHopper's own marker (one held open, or with other content, stays); and no folder handle outliving a rollback
+that throws.
 
 `WriteSafetyGhTests` (Grasshopper): no write inside an outer solution; Run held True writing once per press; a live
 Model whose carried settings changed not written; the obsolete Snapshot keeping v2's projection (with a rename of an
@@ -191,9 +194,13 @@ drive that can't confirm file identity noted and never auto-written. Round 4: cu
 live Model whose named views changed (no event counts it) not written. Round 5: an interrupted write shown on its row
 with Clean up; a filtered live Model written unless its source changed; a live SubD inside a block written. Round 6:
 one recapture of a live document per write. Round 9 (the per-target exclusion of rounds 6 to 8 replaced): an
-interrupted automatic write switching Write on every change off (undo record, modified definition, remark) and
-Clean up keeping it off while the Model changes; Sol's two targets with only the .gh moved writing nothing
-automatically; Clean up, save, move the project and reopen with auto-write off; and switching it back on working.
+interrupted automatic write switching Write on every change off (no undo record since round 10, modified definition,
+remark, the lock on disk) and Clean up keeping it off while the Model changes; Sol's two targets with only the .gh moved
+writing nothing automatically; Clean up, save, move the project and reopen with auto-write off; and switching it back
+on working (and removing the lock). Round 10: interrupt, Clean up, Undo, an Auto-on state: nothing written
+automatically; a definition saved with auto-write on, closed unsaved after Clean up and reopened: nothing written, the
+lock named; an automatic write queued before a lock refused as it runs; a legacy ManualOnly reading as auto-write off;
+and a lock that can't be removed keeping its target manual.
 
 `AuthoringTests` (Core, always run) covers the token parser, rejected token values, partly qualified and extended
 paths, aliases (an administrative share included) and collisions, the plan and its quiet-change wording, the

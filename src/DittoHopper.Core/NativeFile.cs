@@ -131,10 +131,11 @@ public static class NativeFile
     /// <summary>A stream of an open file, opened relative to its handle (so the file's own no-sharing lock still holds).</summary>
     private static SafeFileHandle Relative(SafeFileHandle file, string stream, uint access, uint disposition)
     {
-        IntPtr text = Marshal.StringToHGlobalUni(stream);
-        IntPtr name = Marshal.AllocHGlobal(IntPtr.Size * 2);
+        IntPtr text = IntPtr.Zero, name = IntPtr.Zero;
         try
         {
+            text = Marshal.StringToHGlobalUni(stream);
+            name = Marshal.AllocHGlobal(IntPtr.Size * 2);
             Marshal.WriteInt16(name, 0, (short)(stream.Length * 2));
             Marshal.WriteInt16(name, 2, (short)(stream.Length * 2));
             Marshal.WriteIntPtr(name, IntPtr.Size, text);
@@ -153,8 +154,8 @@ public static class NativeFile
         }
         finally
         {
-            Marshal.FreeHGlobal(name);
-            Marshal.FreeHGlobal(text);
+            if (name != IntPtr.Zero) Marshal.FreeHGlobal(name);
+            if (text != IntPtr.Zero) Marshal.FreeHGlobal(text);
         }
     }
 
@@ -251,10 +252,11 @@ public static class NativeFile
     {
         string full = Path.GetFullPath(path);
         string nt = full.StartsWith(@"\\", StringComparison.Ordinal) ? @"\??\UNC\" + full[2..] : @"\??\" + full;
-        IntPtr text = Marshal.StringToHGlobalUni(nt);
-        IntPtr name = Marshal.AllocHGlobal(IntPtr.Size * 2);
+        IntPtr text = IntPtr.Zero, name = IntPtr.Zero;
         try
         {
+            text = Marshal.StringToHGlobalUni(nt);
+            name = Marshal.AllocHGlobal(IntPtr.Size * 2); // (if this throws, the finally frees the first)
             Marshal.WriteInt16(name, 0, (short)(nt.Length * 2));
             Marshal.WriteInt16(name, 2, (short)(nt.Length * 2));
             Marshal.WriteIntPtr(name, IntPtr.Size, text);
@@ -266,8 +268,8 @@ public static class NativeFile
         }
         finally
         {
-            Marshal.FreeHGlobal(name);
-            Marshal.FreeHGlobal(text);
+            if (name != IntPtr.Zero) Marshal.FreeHGlobal(name);
+            if (text != IntPtr.Zero) Marshal.FreeHGlobal(text);
         }
     }
 
