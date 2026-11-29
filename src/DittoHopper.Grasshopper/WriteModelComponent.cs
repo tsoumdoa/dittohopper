@@ -340,12 +340,14 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
             return;
         }
 
+        ResolveSaved(resolved);
         var files = new List<FileEntry>(models.Count);
         for (int i = 0; i < models.Count; i++) files.Add(Plan(i, models[i], resolved[i], settings, scope, gate));
         foreach (var key in diffs.Keys.Where(k => !files.Any(f => string.Equals(f.Path, k, StringComparison.OrdinalIgnoreCase))).ToList()) diffs.Remove(key);
         Files = files;
         Summary = new WriteSummary([.. files.Select(f => f.Plan)], files.Any(f => f.Model.OutOfDate), hasGate);
 
+        if (unresolved.Count > 0) AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, char.ToUpperInvariant(UnresolvedNote[0]) + UnresolvedNote[1..] + ".");
         foreach (var f in files)
         {
             string name = System.IO.Path.GetFileName(f.Path);
@@ -544,6 +546,47 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
     /// </summary>
     private readonly HashSet<string> manualOnly = new(PathIdentity.Comparer);
 
+    /// <summary>
+    /// Exclusions saved with the definition that match no target here yet, as saved (relative to the .gh file's folder, or
+    /// full). While any is unresolved, nothing is written automatically by this component (fail safe: a moved definition
+    /// or a changed layout must never let auto-write resume on a recovered file); a press of Write or Run clears them.
+    /// </summary>
+    private readonly List<string> unresolved = [];
+
+    private string UnresolvedNote =>
+        $"a write was interrupted at {string.Join(", ", unresolved)} (saved with this definition), which matches no file here, so nothing is written automatically until you press Write or Run";
+
+    /// <summary>The .gh file's folder, full, or null when it isn't saved.</summary>
+    private string? DefinitionFolder() => SnapshotSource.GhFolder(this) is { } f ? System.IO.Path.GetFullPath(f) : null;
+
+    /// <summary>Saved exclusions matched to this solution's targets become exclusions of those targets; the rest stay unresolved.</summary>
+    private void ResolveSaved(IReadOnlyList<string> targets)
+    {
+        if (unresolved.Count == 0) return;
+        string? folder = DefinitionFolder();
+        foreach (string entry in unresolved.ToList())
+        {
+            string? full = System.IO.Path.IsPathFullyQualified(entry) ? entry
+                : folder is null ? null : System.IO.Path.GetFullPath(System.IO.Path.Combine(folder, entry));
+            if (full is null || targets.FirstOrDefault(t => PathIdentity.Comparer.Equals(t, full)) is not { } target) continue;
+            manualOnly.Add(target);
+            unresolved.Remove(entry);
+        }
+    }
+
+    /// <summary>
+    /// How a target is saved: relative to the .gh file's folder when it is inside it (so a moved or renamed project folder
+    /// still matches, and the definition names no local folder), else full.
+    /// </summary>
+    private string Saved(string path)
+    {
+        string full = System.IO.Path.GetFullPath(path);
+        if (DefinitionFolder() is not { } folder) return full;
+        string rel = System.IO.Path.GetRelativePath(folder, full);
+        bool inside = !System.IO.Path.IsPathRooted(rel) && rel != "." && rel != ".." && !rel.StartsWith(".." + System.IO.Path.DirectorySeparatorChar, StringComparison.Ordinal);
+        return inside ? rel : full;
+    }
+
     // Per path: the file on disk's own fingerprint, for the version it was taken of.
     private readonly Dictionary<string, (FileVersion Version, Fingerprint Print)> diskPrints = new(StringComparer.OrdinalIgnoreCase);
 
@@ -641,7 +684,7 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
         if (!Auto.On || !Summary.CanWrite) return;
         // Read upstream, or on a drive where that can't be confirmed: never written automatically.
         var decision = Auto.Decide([.. Files.Select(f => new AutoCandidate(f.Path, f.Plan.Facts.ModelFingerprint, f.Plan.Key,
-            f.ReadUpstream || f.IdentityUnconfirmed || manualOnly.Contains(f.Path), f.Plan.WillWrite))],
+            f.ReadUpstream || f.IdentityUnconfirmed || manualOnly.Contains(f.Path) || unresolved.Count > 0, f.Plan.WillWrite))],
             own, SnapshotSource.Clock());
         if (decision.Warning is { } warning)
         {
@@ -751,6 +794,7 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
             Say("Model changed since this review: Write waits for the next solution.");
             return;
         }
+        if (cause != Cause.Auto) unresolved.Clear(); // a press: the saved exclusions that matched nothing are let go
         var targets = entries.Where(e => e.Plan.WillWrite).ToList();
         if (targets.Count == 0)
         {
@@ -992,8 +1036,10 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
         if (expandedPath is not null) chunk.SetString("Expanded", expandedPath);
         chunk.SetBoolean("Auto", Auto.On);
         // Targets written only by a press (an interrupted write's): kept with the definition, so reopening it never lets
-        // auto-write resume on one (round 7). One full path per line; a line break can't be in a Windows path.
-        if (manualOnly.Count > 0) chunk.SetString("ManualOnly", string.Join("\n", manualOnly.Select(System.IO.Path.GetFullPath).Order(StringComparer.OrdinalIgnoreCase)));
+        // auto-write resume on one (round 7). One per line (a line break can't be in a Windows path): relative to the .gh
+        // file's folder when inside it (round 8), else full; saved entries still unresolved are kept as they were.
+        var manual = manualOnly.Select(Saved).Concat(unresolved).Distinct(StringComparer.OrdinalIgnoreCase).Order(StringComparer.OrdinalIgnoreCase).ToList();
+        if (manual.Count > 0) chunk.SetString("ManualOnly", string.Join("\n", manual));
         return base.Write(writer);
     }
 
@@ -1008,10 +1054,12 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
             var items = found?.Items ?? [];
             expandedPath = items.FirstOrDefault(x => x is not null && x.Name == "Expanded" && x.Type == GH_IO.Types.GH_Types.gh_string)?._string;
             Auto.On = items.FirstOrDefault(x => x is not null && x.Name == "Auto" && x.Type == GH_IO.Types.GH_Types.gh_bool)?._bool == true;
+            // Matched to targets when the next solution resolves them (the .gh file's folder may not be known yet).
             manualOnly.Clear();
+            unresolved.Clear();
             string? manual = items.FirstOrDefault(x => x is not null && x.Name == "ManualOnly" && x.Type == GH_IO.Types.GH_Types.gh_string)?._string;
             foreach (string path in (manual ?? "").Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
-                if (PathIdentity.Invalid(path) is null && System.IO.Path.IsPathFullyQualified(path)) manualOnly.Add(path);
+                unresolved.Add(path); // kept even if odd: an entry that can't match anything keeps auto-write off (fail safe)
         }
         catch (Exception ex) when (ex is not OutOfMemoryException)
         {

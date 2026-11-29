@@ -238,15 +238,39 @@ public static class ArchiveNormaliser
             if (!Int(b, ref pos, contentEnd, out int levels) || levels < 0) return null;
             if (!Skip(ref pos, contentEnd, 12 + 48)) return null; // three maximum ids; the bounding box
             var nested = new List<(int From, int To)>();
-            bool Child(ref int at)
+            // Each other child (a level, the texture tag, the symmetry): an anonymous chunk inside its parent whose CRC holds
+            // over its whole content (measured: they hold no nested chunks), a level beginning with version 1.
+            bool Child(ref int at, bool level = false)
             {
-                if (!Long(b, at, contentEnd, Anonymous, crc: true, out _, out int to)) return false;
+                if (!Long(b, at, contentEnd, Anonymous, crc: true, out int from, out int to)) return false;
+                if (!CrcHolds(b, from, to, [])) return false;
+                if (level && (to - from < 8 + 4 || BinaryPrimitives.ReadInt32LittleEndian(b.AsSpan(from, 4)) != 1)) return false;
                 nested.Add((at, to));
                 at = to;
                 return true;
             }
             for (int l = 0; l < levels; l++)
-                if (!Child(ref pos)) return null;
+                if (!Child(ref pos, level: true)) return null;
+            // The face packing hash: version 1.x, two bytes, then (a count, a leaf hash chunk) for vertices, edges and faces
+            // (measured: 8, 12, 6 for a box); its CRC leaves those chunks out, and each holds its own.
+            bool Hash(ref int at)
+            {
+                if (!Long(b, at, contentEnd, Anonymous, crc: true, out int from, out int to)) return false;
+                int end = to - 4, p = from;
+                if (!Int(b, ref p, end, out int version) || version != 1 || !Skip(ref p, end, 4 + 2)) return false;
+                var hashes = new List<(int From, int To)>();
+                while (p < end)
+                {
+                    if (hashes.Count == 3 || !Skip(ref p, end, 4)) return false;
+                    if (!Long(b, p, end, Anonymous, crc: true, out int hashFrom, out int hashTo) || !CrcHolds(b, hashFrom, hashTo, [])) return false;
+                    hashes.Add((p, hashTo));
+                    p = hashTo;
+                }
+                if (!CrcHolds(b, from, to, hashes)) return false;
+                nested.Add((at, to));
+                at = to;
+                return true;
+            }
             int serial = -1;
             if (minor >= 1 && !(Skip(ref pos, contentEnd, 1) && Child(ref pos))) return null; // texture domain; mapping tag
             if (minor >= 2 && !Child(ref pos)) return null; // symmetry
@@ -255,7 +279,7 @@ public static class ArchiveNormaliser
                 serial = pos;
                 if (!Skip(ref pos, contentEnd, 8)) return null;
             }
-            if (minor >= 4 && !(Skip(ref pos, contentEnd, 1 + 16 + 1) && Child(ref pos))) return null; // symmetric; packing id; sync; hash
+            if (minor >= 4 && !(Skip(ref pos, contentEnd, 1 + 16 + 1) && Hash(ref pos))) return null; // symmetric; packing id; sync; hash
             if (pos != contentEnd || serial < 0) return null;
             if (!CrcHolds(b, s, e, nested)) return null;
             return new SubDLayout(serial, contentEnd);

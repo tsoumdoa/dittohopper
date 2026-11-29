@@ -251,7 +251,9 @@ public sealed class AuthoringTests
         Nested(Leaf([1, 0, 0, 0, 0, 0, 0, 0, 6]));
         Bytes(BitConverter.GetBytes((long)serial));
         Bytes([geometry, .. new byte[16], 0]);
-        Nested(Leaf([1, 0, 0, 0, 0, 0, 0, 0, 7, 7]));
+        // The face packing hash: version 1.1, two bytes, then a count and a leaf hash chunk (its CRC leaves the chunk out).
+        byte[] hashDirect = [1, 0, 0, 0, 1, 0, 0, 0, 0, 1, .. BitConverter.GetBytes(8)];
+        Nested(Chunk(0x40008000, [.. hashDirect, .. Leaf([.. Enumerable.Range(1, 16).Select(x => (byte)x)]), .. BitConverter.GetBytes(ArchiveNormaliser.Crc32.Append(0, hashDirect))]));
         var anon = Chunk(0x40008000, [.. content, .. BitConverter.GetBytes(ArchiveNormaliser.Crc32.Append(0, direct.ToArray()))]);
         byte[] lead = presence ? [1] : [];
         var classData = Chunk(ArchiveNormaliser.ClassData, [.. lead, .. anon, .. BitConverter.GetBytes(ArchiveNormaliser.Crc32.Append(0, lead))]);
@@ -312,7 +314,8 @@ public sealed class AuthoringTests
     }
 
     /// <summary>The ways Sol's round-7 review damaged a SubD archive (and three more), each applied to every copy alike.</summary>
-    public static IEnumerable<object[]> Damage => [["invalid nested length"], ["CRC-only chunk"], ["truncated"], ["no presence byte"], ["presence byte 0"], ["wrong CRC"], ["unknown minor version"]];
+    public static IEnumerable<object[]> Damage => [["invalid nested length"], ["CRC-only chunk"], ["truncated"], ["no presence byte"], ["presence byte 0"], ["wrong CRC"], ["unknown minor version"],
+        ["flipped level CRC"], ["flipped hash CRC"]];
 
     private static byte[] Damaged(string how, byte serial)
     {
@@ -328,6 +331,8 @@ public sealed class AuthoringTests
             case "presence byte 0": b[anon - 1] = 0; break;
             case "wrong CRC": b[layout.Crc] ^= 0xFF; break;
             case "unknown minor version": b[anon + 12 + 4] = 5; break;
+            case "flipped level CRC": b[level + 12 + (int)BitConverter.ToInt64(b, level + 4) - 4] ^= 0xFF; break; // round 8, Sol's fixture
+            case "flipped hash CRC": b[layout.Serial + 8 + 18 + 12 + 10 + 4 + 12 + 16] ^= 0xFF; break; // the hash chunk's own hash chunk
         }
         return b;
     }

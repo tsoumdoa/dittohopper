@@ -172,6 +172,11 @@ SubDs of several kinds parsing as the known layout; and, in `AuthoringTests`, a 
 length, a CRC-only chunk, truncated data, no presence byte, a wrong CRC, an unknown minor version) compared raw, no
 truncation or byte change throwing, and a counter that carries still comparing equal.
 
+Round 8: the parent folder a write made removed when the leaf can't be made; an empty folder another program made
+first kept; a folder replaced before the rollback kept (its identity changed); a rolled-back reservation Windows won't
+delete named with its path and error, never "untouched"; and, in `AuthoringTests`, a flipped level-chunk CRC and a
+flipped packing-hash CRC compared raw.
+
 `WriteSafetyGhTests` (Grasshopper): no write inside an outer solution; Run held True writing once per press; a live
 Model whose carried settings changed not written; the obsolete Snapshot keeping v2's projection (with a rename of an
 unused block); what a write would remove from the file on disk listed; a `\\localhost\C$` alias of a file being the
@@ -184,7 +189,9 @@ live Model whose named views changed (no event counts it) not written. Round 5: 
 with Clean up; a filtered live Model written unless its source changed; a live SubD inside a block written. Round 6:
 Sol's sequence (interrupt, auto-write on, Backup off, Clean up) writing nothing until a press of Write; one recapture
 of a live document per write. Round 7: the same sequence through a saved and reopened definition writing nothing
-until a press of Write, and the exclusion gone from the definition saved after it.
+until a press of Write, and the exclusion gone from the definition saved after it. Round 8: Sol's renamed project
+folder keeping the target manual-only (the definition saving it relative, with no local folder name), and a saved
+exclusion that matches no target keeping auto-write off, with a remark naming it, until a press of Write.
 
 `AuthoringTests` (Core, always run) covers the token parser, rejected token values, partly qualified and extended
 paths, aliases (an administrative share included) and collisions, the plan and its quiet-change wording, the

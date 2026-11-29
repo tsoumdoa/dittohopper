@@ -1207,13 +1207,13 @@ public sealed class WriteSafetyTests(RhinoHost host, ITestOutputHelper output)
         var (m, target) = Target("reserve-stuck", exists: false);
         string prepared = ModelWrite.PlaceholderPath(target);
         IReadOnlyList<WriteOutcome> outcomes = [];
-        NativeFile.FailDelete = 5;
+        NativeFile.DeleteFault = _ => 5;
         try
         {
             Hook(ref ModelWrite.PlaceholderCreated, _ => throw new IOException("There is not enough space on the disk (injected)"),
                 () => outcomes = ModelWrite.WriteAll([new WriteJob(m, target, null)], backup: false, 8));
         }
-        finally { NativeFile.FailDelete = 0; }
+        finally { NativeFile.DeleteFault = null; }
         var outcome = Assert.Single(outcomes);
         output.WriteLine(outcome.Message);
         Assert.False(outcome.Written);
@@ -1225,6 +1225,102 @@ public sealed class WriteSafetyTests(RhinoHost host, ITestOutputHelper output)
         string cleaned = ModelWrite.CleanUp(target);
         Assert.Contains(@"to .dittohopper-recovered\target.3dm.dittohopper-placeholder", cleaned);
         Assert.Contains(@"to .dittohopper-recovered\target.3dm.dittohopper-staging", cleaned); // its staging file couldn't be removed either
+    });
+
+    /// <summary>
+    /// Round 8, item 3 (Sol's case 1): the write creates the parent folder, then creating the leaf fails. The parent it made
+    /// is removed again; the folder that was there before is kept.
+    /// </summary>
+    [RhinoFact]
+    public void WhenTheLeafFolderFailsTheParentItMadeIsRemoved() => host.Run(() =>
+    {
+        var (m, existing) = Target("folder-leaf-fails", exists: false);
+        string root = Path.GetDirectoryName(existing)!;
+        string parent = Path.Combine(root, "new"), leaf = Path.Combine(parent, "deeper");
+        IReadOnlyList<WriteOutcome> outcomes = [];
+        Hook(ref ModelWrite.BeforeFolderCreate, folder =>
+        {
+            if (PathIdentity.Comparer.Equals(folder, leaf)) throw new IOException("the leaf can't be made (injected)");
+        }, () => outcomes = ModelWrite.WriteAll([new WriteJob(m, Path.Combine(leaf, "target.3dm"), null)], backup: false, 8));
+        var outcome = Assert.Single(outcomes);
+        output.WriteLine(outcome.Message);
+        Assert.False(outcome.Written);
+        Assert.False(Directory.Exists(parent), "the parent folder the write made is still there");
+        Assert.True(Directory.Exists(root));
+    });
+
+    /// <summary>
+    /// Round 8, item 3 (Sol's case 2): another program creates an empty folder just as the write would. It isn't the
+    /// write's, so a failed write never removes it.
+    /// </summary>
+    [RhinoFact]
+    public void AnEmptyFolderAnotherProgramMadeIsKept() => host.Run(() =>
+    {
+        var (m, existing) = Target("folder-concurrent", exists: false);
+        string theirs = Path.Combine(Path.GetDirectoryName(existing)!, "new");
+        IReadOnlyList<WriteOutcome> outcomes = [];
+        Hook(ref ModelWrite.BeforeFolderCreate, folder =>
+        {
+            if (PathIdentity.Comparer.Equals(folder, theirs)) Directory.CreateDirectory(theirs); // another program, first
+        }, () => Hook(ref ModelWrite.BeforePublish, _ => throw new IOException("the move failed (injected)"),
+            () => outcomes = ModelWrite.WriteAll([new WriteJob(m, Path.Combine(theirs, "target.3dm"), null)], backup: false, 8)));
+        Assert.False(Assert.Single(outcomes).Written);
+        Assert.True(Directory.Exists(theirs), "another program's folder was removed");
+        Assert.Empty(Directory.EnumerateFileSystemEntries(theirs));
+    });
+
+    /// <summary>
+    /// Round 8, item 3: a folder the write made, replaced by another program's empty folder of the same name before the
+    /// rollback, is a different folder (its identity changed), so it is kept.
+    /// </summary>
+    [RhinoFact]
+    public void AFolderReplacedBeforeTheRollbackIsKept() => host.Run(() =>
+    {
+        var (m, existing) = Target("folder-replaced", exists: false);
+        string root = Path.GetDirectoryName(existing)!;
+        string parent = Path.Combine(root, "new"), leaf = Path.Combine(parent, "deeper");
+        IReadOnlyList<WriteOutcome> outcomes = [];
+        Hook(ref ModelWrite.BeforeFolderRemove, folder =>
+        {
+            if (!PathIdentity.Comparer.Equals(folder, parent)) return;
+            Directory.Delete(parent); // (the write's leaf is gone by now) another program replaces the folder
+            Directory.CreateDirectory(parent);
+        }, () => Hook(ref ModelWrite.BeforePublish, _ => throw new IOException("the move failed (injected)"),
+            () => outcomes = ModelWrite.WriteAll([new WriteJob(m, Path.Combine(leaf, "target.3dm"), null)], backup: false, 8)));
+        Assert.False(Assert.Single(outcomes).Written);
+        Assert.False(Directory.Exists(leaf)); // the write's own, removed
+        Assert.True(Directory.Exists(parent), "another program's folder was removed");
+    });
+
+    /// <summary>
+    /// Round 8, item 4 (Sol's repro): a batch of two new files stops at the first; rolling back the second, Windows refuses
+    /// to delete its reservation. That file's outcome names the placeholder left at its path and the Windows error, and
+    /// never says untouched; the next review shows it, and Clean up moves it aside.
+    /// </summary>
+    [RhinoFact]
+    public void ARollbackThatCantRemoveAReservationNamesIt() => host.Run(() =>
+    {
+        var (m, a) = Target("rollback-named", exists: false);
+        string b = Path.Combine(Path.GetDirectoryName(a)!, "second.3dm");
+        IReadOnlyList<WriteOutcome> outcomes = [];
+        NativeFile.DeleteFault = at => PathIdentity.Comparer.Equals(at, b) ? 5 : 0;
+        try
+        {
+            Hook(ref ModelWrite.BeforePublish, path =>
+            {
+                if (PathIdentity.Comparer.Equals(path, a)) throw new IOException("the move failed (injected)");
+            }, () => outcomes = ModelWrite.WriteAll([new WriteJob(m, a, null), new WriteJob(m, b, null)], backup: false, 8));
+        }
+        finally { NativeFile.DeleteFault = null; }
+        Assert.Equal(2, outcomes.Count);
+        output.WriteLine(outcomes[1].Message);
+        Assert.False(outcomes[1].Written);
+        Assert.Contains($"{b} (Windows error 5) couldn't be removed", outcomes[1].Message);
+        Assert.DoesNotContain("untouched", outcomes[1].Message);
+        Assert.True(ModelWrite.IsPlaceholder(b));
+        Assert.Contains("empty DittoHopper placeholder", ModelWrite.Interrupted(b)!.Message);
+        Assert.Contains(@"moved the placeholder to .dittohopper-recovered\second.3dm", ModelWrite.CleanUp(b));
+        Assert.False(File.Exists(a));
     });
 
     /// <summary>

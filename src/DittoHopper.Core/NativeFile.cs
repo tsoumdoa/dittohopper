@@ -225,7 +225,7 @@ public static class NativeFile
     /// <summary>Marks the open file to be deleted when the handle closes. Returns 0, or the Win32 error.</summary>
     public static int DeleteOnClose(SafeFileHandle h)
     {
-        if (FailDelete != 0) return FailDelete;
+        if (DeleteFault?.Invoke(FinalPath(h) ?? "") is int fault and not 0) return fault;
         IntPtr p = Marshal.AllocHGlobal(4);
         try
         {
@@ -238,8 +238,22 @@ public static class NativeFile
         }
     }
 
-    /// <summary>Test switch: a Win32 error every <see cref="DeleteOnClose"/> fails with (0: none), as Windows refusing a delete.</summary>
-    internal static int FailDelete;
+    /// <summary>Test hook: given where a file is, the Win32 error <see cref="DeleteOnClose"/> fails with for it (0: none), as Windows refusing a delete.</summary>
+    internal static Func<string, int>? DeleteFault;
+
+    /// <summary>Creates one folder, never an existing one. 0, or the Win32 error (<see cref="AlreadyExists"/> when the name is taken).</summary>
+    public static int CreateDirectory(string path) => CreateDirectoryW(path, IntPtr.Zero) ? 0 : Marshal.GetLastWin32Error();
+
+    /// <summary>Opens a folder to read its identity and to delete it through the handle (sharing everything, so others are never blocked). Invalid on failure.</summary>
+    public static SafeFileHandle OpenDirectory(string path, out int error)
+    {
+        var h = CreateFileW(path, Delete | ReadAttributes, 7, IntPtr.Zero, OpenExisting, BackupSemantics, IntPtr.Zero);
+        error = h.IsInvalid ? Marshal.GetLastWin32Error() : 0;
+        return h;
+    }
+
+    [DllImport("kernel32", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool CreateDirectoryW(string path, IntPtr security);
 
     /// <summary>Where the open file is now, as Windows names it (no <c>\\?\</c> prefix), or null.</summary>
     public static string? FinalPath(SafeFileHandle h)

@@ -154,7 +154,7 @@ into a `.dittohopper-recovered` folder beside the file, saying where each went (
 DittoHopper deletes nothing; where a move can't be done the file stays and the row says so), and puts an
 original back where its file is missing. It never moves an original: one beside a new file is yours to keep or
 delete. After that, the file is written only when you press Write, never automatically, even after the
-definition is saved and reopened. **Backup** keeps the replaced file as `name.bak.3dm`, or `name.bak-2.3dm` and so on.
+definition is saved and reopened, or its project folder renamed. **Backup** keeps the replaced file as `name.bak.3dm`, or `name.bak-2.3dm` and so on.
 **Version** is 8 or 7. Some files aren't written, and the row says why:
 
 - a file that changed on disk since the review, or appeared there, even while the write runs: review it

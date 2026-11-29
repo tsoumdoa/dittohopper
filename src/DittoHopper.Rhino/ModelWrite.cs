@@ -71,6 +71,9 @@ public static class ModelWrite
     /// <summary>Test hooks: just after an old file is moved aside; just before a prepared placeholder is renamed into place (with the target).</summary>
     internal static Action<string>? AfterAside, BeforeReserve;
 
+    /// <summary>Test hooks: just before a missing folder level is created; just before a folder the write made is removed (with the folder).</summary>
+    internal static Action<string>? BeforeFolderCreate, BeforeFolderRemove;
+
     /// <summary>Test hook: just after an absent target's placeholder is created, before its marker is written (with the target): a throw is a full disk.</summary>
     internal static Action<string>? PlaceholderCreated;
 
@@ -237,9 +240,8 @@ public static class ModelWrite
                     // Commit answers for every failure it knows; this is the last word for one it doesn't. Whatever it was,
                     // this row's staging file and placeholder go through the normal path (their handles) before saying where
                     // things are.
-                    if (!staged[i]!.Published) staged[i]!.Discard();
-                    attempt.Release(jobs[i].Path);
-                    outcomes[i] = NotWritten(jobs[i].Path, $"an unexpected error ({ex.Message.TrimEnd('.')}); {Where(jobs[i].Path, staged[i]!, locks[i])}");
+                    string kept = attempt.Abandon(jobs[i].Path, staged[i]);
+                    outcomes[i] = NotWritten(jobs[i].Path, $"an unexpected error ({ex.Message.TrimEnd('.')}); {Where(jobs[i].Path, staged[i]!, locks[i])}{kept}");
                 }
                 if (outcomes[i]!.Written)
                 {
@@ -249,9 +251,10 @@ public static class ModelWrite
                 string stopped = Path.GetFileName(jobs[i].Path);
                 for (int k = i + 1; k < n; k++)
                 {
-                    staged[k]!.Discard();
-                    attempt.Release(jobs[k].Path);
-                    outcomes[k] = NotWritten(jobs[k].Path, $"the write stopped at {stopped}, so this file was not written; it is untouched");
+                    // Its staging file and reservation removed through their handles; what Windows refused is named, with
+                    // where it is, and the file is never called untouched then (round 8, item 4).
+                    string kept = attempt.Abandon(jobs[k].Path, staged[k]);
+                    outcomes[k] = NotWritten(jobs[k].Path, $"the write stopped at {stopped}, so this file was not written; " + (kept == "" ? "it is untouched" : kept[2..]));
                 }
                 break;
             }
@@ -265,10 +268,10 @@ public static class ModelWrite
             for (int i = 0; i < n; i++)
             {
                 if (outcomes[i] is not null && published) continue;
-                outcomes[i] = NotWritten(jobs[i].Path, $"an unexpected error ({ex.Message.TrimEnd('.')}); " + (published
-                    ? (staged[i] is { } s ? Where(jobs[i].Path, s, locks[i]) : "it is untouched")
-                    : "no file was changed" + attempt.LeftNote));
-                if (published) { staged[i]?.Discard(); attempt.Release(jobs[i].Path); }
+                string where = published ? (staged[i] is { } s ? Where(jobs[i].Path, s, locks[i]) : "it is untouched") : "no file was changed" + attempt.LeftNote;
+                if (published && attempt.Abandon(jobs[i].Path, staged[i]) is { Length: > 0 } kept)
+                    where = where == "it is untouched" ? kept[2..] : where + kept;
+                outcomes[i] = NotWritten(jobs[i].Path, $"an unexpected error ({ex.Message.TrimEnd('.')}); {where}");
             }
         }
         finally
@@ -366,11 +369,12 @@ public static class ModelWrite
         {
             int published = Publish(staged, path, attempt.Placeholder(path), out string? fault);
             if (published == 0) return new WriteOutcome(path, true, "written (new file)", staged.Version);
+            int mark = attempt.Left.Count;
             bool ours = attempt.Release(path); // the placeholder, if this commit still holds it
             bool appeared = !ours && (File.Exists(path) || Directory.Exists(path));
             bool discarded = staged.Discard();
             return NotWritten(path, (appeared ? "a file appeared there just before the write; it is untouched" : (fault ?? $"Windows error {published}") + "; nothing was written there")
-                + (discarded ? "" : $"; the new file is left at {staged.Path}"));
+                + (discarded ? "" : $"; the new file is left at {staged.Path}") + attempt.LeftSince(mark));
         }
 
         // The original aside, through the handle that verified it, to its fixed name (never over a file).
@@ -669,7 +673,15 @@ public static class ModelWrite
         public FileVersion? Version => NativeFile.Query(Handle)?.Version;
 
         /// <summary>Marks it to be deleted when its handle closes (never by path). True when it will be gone.</summary>
-        public bool Discard() => !Published && !Handle.IsClosed && NativeFile.DeleteOnClose(Handle) == 0;
+        public bool Discard()
+        {
+            if (Published || Handle.IsClosed) return false;
+            DiscardError = NativeFile.DeleteOnClose(Handle);
+            return DiscardError == 0;
+        }
+
+        /// <summary>The Win32 error of the last <see cref="Discard"/> (0: none).</summary>
+        public int DiscardError { get; private set; }
     }
 
     /// <summary>
@@ -679,15 +691,29 @@ public static class ModelWrite
     private sealed class Attempt
     {
         private readonly List<Staged> files = [];
-        private readonly List<string> folders = [];
+        private readonly List<(string Path, uint Volume, ulong Index)> folders = []; // shallowest first
         private readonly Dictionary<string, SafeFileHandle> placeholders = new(PathIdentity.Comparer);
 
+        /// <summary>
+        /// Creates each missing level of <paramref name="folder"/>, shallowest first, one at a time (never one that exists),
+        /// and records each this write created with its identity (volume and file index), read through a handle at once.
+        /// A level another program creates meanwhile isn't this write's and is never recorded. Throws IOException.
+        /// </summary>
         public void CreateFolder(string folder)
         {
-            var missing = new List<string>();
-            for (string? f = folder; f is not null && !Directory.Exists(f); f = System.IO.Path.GetDirectoryName(f)) missing.Add(f);
-            Directory.CreateDirectory(folder);
-            folders.AddRange(missing); // deepest first
+            var missing = new Stack<string>();
+            for (string? f = folder; f is not null && !Directory.Exists(f); f = System.IO.Path.GetDirectoryName(f)) missing.Push(f);
+            while (missing.Count > 0)
+            {
+                string level = missing.Pop();
+                BeforeFolderCreate?.Invoke(level);
+                int error = NativeFile.CreateDirectory(level);
+                if (error == NativeFile.AlreadyExists && Directory.Exists(level)) continue; // made by someone else meanwhile: not ours
+                if (error != 0) throw new IOException($"the folder {level} couldn't be created (Windows error {error})");
+                using var h = NativeFile.OpenDirectory(level, out _);
+                if (!h.IsInvalid && NativeFile.Query(h) is { } made) folders.Add((level, made.Volume, made.Index));
+                // (A folder that can't be identified is never removed.)
+            }
         }
 
         /// <summary>The target's staging file, created exclusively and held by its handle; a failed write discards it through that handle.</summary>
@@ -760,13 +786,33 @@ public static class ModelWrite
             if (!placeholders.Remove(path, out var h)) return false;
             bool held = !h.IsClosed;
             if (held && NativeFile.DeleteOnClose(h) is int error and not 0)
-                Left.Add($"{System.IO.Path.GetFileName(NativeFile.FinalPath(h) ?? PlaceholderPath(path))} (Windows error {error})");
+                Left.Add($"{NativeFile.FinalPath(h) ?? PlaceholderPath(path)} (Windows error {error})"); // where it is, in full
             h.Dispose();
             return held;
         }
 
         /// <summary>Side files this write made and then couldn't remove: they stay, and the next review shows them.</summary>
         public List<string> Left { get; } = [];
+
+        /// <summary>
+        /// Gives up one target: its staging file discarded and its reservation released, through their handles. "", or
+        /// "; " and what Windows refused to remove, by full path and error.
+        /// </summary>
+        public string Abandon(string target, Staged? staged)
+        {
+            int mark = Left.Count;
+            if (staged is { Published: false } s && !s.Handle.IsClosed && !s.Discard()) Left.Add($"{s.Path} (Windows error {s.DiscardError})");
+            Release(target);
+            return LeftSince(mark);
+        }
+
+        /// <summary>"; " and what was left since <paramref name="mark"/> (a count of <see cref="Left"/>), or "".</summary>
+        public string LeftSince(int mark)
+        {
+            var left = Left.Skip(mark).ToList();
+            return left.Count == 0 ? ""
+                : $"; {string.Join(", ", left)} couldn't be removed and {(left.Count == 1 ? "is" : "are")} left there: the next review shows {(left.Count == 1 ? "it" : "them")}";
+        }
 
         /// <summary>A note for the outcomes when something was left, or "".</summary>
         public string LeftNote => Left.Count == 0 ? ""
@@ -778,10 +824,23 @@ public static class ModelWrite
         /// </summary>
         public void RemoveEmptyFolders()
         {
-            foreach (string folder in folders)
+            foreach (var (folder, volume, index) in Enumerable.Reverse(folders).ToList()) // deepest first
             {
-                try { if (Directory.Exists(folder) && !Directory.EnumerateFileSystemEntries(folder).Any()) Directory.Delete(folder); }
-                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { } // not empty after all: kept
+                BeforeFolderRemove?.Invoke(folder);
+                using var h = NativeFile.OpenDirectory(folder, out _);
+                if (h.IsInvalid) continue; // gone already
+                // Still the folder this write made (another program's, made in its place, is never removed), and empty.
+                if (NativeFile.Query(h) is not { } now || now.Volume != volume || now.Index != index) continue;
+                try
+                {
+                    if (Directory.EnumerateFileSystemEntries(folder).Any()) continue;
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    continue;
+                }
+                // Deleted through that handle when it closes; Windows refuses it for a folder that isn't empty by then.
+                if (NativeFile.DeleteOnClose(h) == 0) folders.Remove((folder, volume, index));
             }
         }
 
@@ -795,7 +854,7 @@ public static class ModelWrite
         {
             foreach (var s in files)
             {
-                if (!s.Published && !s.Handle.IsClosed && !s.Discard()) Left.Add(System.IO.Path.GetFileName(s.Path));
+                if (!s.Published && !s.Handle.IsClosed && !s.Discard()) Left.Add($"{s.Path} (Windows error {s.DiscardError})");
                 s.Handle.Dispose();
             }
             foreach (string path in placeholders.Keys.ToList()) Release(path);
