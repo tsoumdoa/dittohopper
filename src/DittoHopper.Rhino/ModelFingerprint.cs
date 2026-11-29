@@ -69,6 +69,28 @@ public static class ModelFingerprint
 
     private static readonly SerializationOptions Options = new() { WriteUserData = true, WriteRenderMeshes = false, WriteAnalysisMeshes = false };
 
+    /// <summary>The current layer a file's settings name (in the Rhino 8 this runs in; not in the RhinoCommon 8.20 it builds against).</summary>
+    internal static Guid? CurrentLayerId(File3dmSettings s) =>
+        typeof(File3dmSettings).GetProperty("CurrentLayerId")?.GetValue(s) is Guid g && g != Guid.Empty ? g : null;
+
+    /// <summary>
+    /// Every <see cref="ModelSettings"/> field, each checked against the file a write builds: what comes back otherwise is
+    /// a listed loss, and custom units also block the write (Write Model). A test asserts this covers every field, so a
+    /// field added later can't be dropped silently.
+    /// </summary>
+    internal static readonly IReadOnlyDictionary<string, Func<Model, File3dmSettings, string?>> SettingsChecks = new Dictionary<string, Func<Model, File3dmSettings, string?>>
+    {
+        [nameof(ModelSettings.Units)] = (m, f) => m.Settings.Units == global::Rhino.UnitSystem.CustomUnits
+            ? "its custom units (their name and scale) can't be written by RhinoCommon's file writer"
+            : f.ModelUnitSystem != m.Settings.Units ? $"its units ({m.Settings.Units}) can't be written as they are" : null,
+        [nameof(ModelSettings.AbsoluteTolerance)] = (m, f) => f.ModelAbsoluteTolerance != m.Settings.AbsoluteTolerance ? "its absolute tolerance can't be written as it is" : null,
+        [nameof(ModelSettings.AngleTolerance)] = (m, f) => f.ModelAngleToleranceRadians != m.Settings.AngleTolerance ? "its angle tolerance can't be written as it is" : null,
+        [nameof(ModelSettings.RelativeTolerance)] = (m, f) => f.ModelRelativeTolerance != m.Settings.RelativeTolerance ? "its relative tolerance can't be written as it is" : null,
+        [nameof(ModelSettings.CurrentLayer)] = (m, f) => m.Settings.CurrentLayer is not Guid current || CurrentLayerId(f) == current ? null
+            : m.Layers.Any(l => l.Id == current) ? "its current layer can't be written as it is"
+            : "its current layer isn't in this Model, so another layer is current in the file written",
+    };
+
     /// <summary>A Model's fingerprint for one .3dm version, and what a write in that version can't carry.</summary>
     internal sealed record Built(Fingerprint Fingerprint, IReadOnlyList<string> Losses);
 
@@ -88,8 +110,10 @@ public static class ModelFingerprint
         using var file = File3dm.FromByteArray(bytes) ?? throw new InvalidDataException("The built model could not be read back.");
         Audit(m, file, written, losses);
         losses.AddRange(m.Carried.Uncarried(file.Settings));
-        if (m.Settings.Units == global::Rhino.UnitSystem.CustomUnits)
-            losses.Add("its custom units (their name and scale) can't be written by RhinoCommon's file writer");
+        foreach (var (name, check) in SettingsChecks)
+            if (check(m, file.Settings) is { } lost) losses.Add(lost);
+        if (m.Carried.PageUnits == global::Rhino.UnitSystem.CustomUnits)
+            losses.Add("its custom page units (their name and scale) can't be written by RhinoCommon's file writer");
         return new Built(Of(file, bytes), losses);
     }
 

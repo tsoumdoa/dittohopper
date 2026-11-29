@@ -30,7 +30,10 @@ public static class ModelReader
             Name = name,
             Label = label,
             Settings = new ModelSettings(file.Settings.ModelUnitSystem, file.Settings.ModelAbsoluteTolerance,
-                file.Settings.ModelAngleToleranceRadians, file.Settings.ModelRelativeTolerance),
+                file.Settings.ModelAngleToleranceRadians, file.Settings.ModelRelativeTolerance)
+            {
+                CurrentLayer = ModelFingerprint.CurrentLayerId(file.Settings),
+            },
         };
         b.Sources.Add(origin);
         // File3dm tables: enumerate with foreach; their IList indexers and CopyTo return nulls (RhinoCommon 8.36).
@@ -143,20 +146,12 @@ public static class ModelReader
     public static bool LiveSettingsChanged(Model m)
     {
         if (m.LiveSource is not { Document: uint sn } || RhinoDoc.FromRuntimeSerialNumber(sn) is not { } doc) return false;
-        return SettingsPrint(FromDocument(doc)) != SettingsPrint(m);
-    }
-
-    /// <summary>The fingerprint of a Model's settings, carried tables and document user text (its objects left out).</summary>
-    internal static string SettingsPrint(Model m)
-    {
-        var b = m.Edit();
-        // Tables stay: a file with no layer gets a default one with a new id, which would make the settings differ.
-        b.Objects.Clear();
-        b.Blocks.Clear();
-        b.Sources.Clear();
-        var fp = b.Build().Fingerprint;
-        return string.Join("\n", new[] { "settings", "cplane", "text" }.SelectMany(s => fp.Section(s).OrderBy(kv => kv.Key, StringComparer.Ordinal)
-            .Select(kv => $"{s}:{kv.Key}:{kv.Value}")));
+        // Everything the fingerprint compares, recomputed from the document now: objects, every table, the settings, named
+        // views… SubD objects excepted (their data holds a serial that changes with every read; an edit to one is an
+        // object change the document's change count already sees).
+        var now = FromDocument(doc);
+        if (now.Fingerprint.Value == m.Fingerprint.Value) return false;
+        return !ModelFingerprint.OnlySubD(now, now.Fingerprint, m, m.Fingerprint);
     }
 
     /// <summary>The entry as a copy of its own, detached from the file or document it came from.</summary>

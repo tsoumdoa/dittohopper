@@ -454,6 +454,8 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
         // RhinoCommon's file writer can't write custom units: the file would get another scale. Never silently.
         if (model.Settings.Units == global::Rhino.UnitSystem.CustomUnits)
             error ??= "the Model uses custom units, whose name and scale RhinoCommon's file writer can't write (the file would be rescaled): not written; use a standard unit";
+        if (model.Carried.PageUnits == global::Rhino.UnitSystem.CustomUnits)
+            error ??= "the Model uses custom page (layout) units, whose name and scale RhinoCommon's file writer can't write (the layouts would be rescaled): not written; use a standard unit";
         // The candidate: the file this write would put on disk, in the chosen version, as read back.
         var candidate = model.FingerprintFor(version);
         var facts = new FileFacts

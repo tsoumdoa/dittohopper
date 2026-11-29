@@ -49,6 +49,17 @@ public static class NativeFile
         return h;
     }
 
+    /// <summary>
+    /// Deletes the open file now, through its handle: marked for deletion, then the handle closed, which frees its name at
+    /// once (this must be the file's only handle). Returns 0, or the Win32 error (the handle is left open then).
+    /// </summary>
+    public static int DeleteNow(SafeFileHandle h)
+    {
+        int error = DeleteOnClose(h);
+        if (error == 0) h.Dispose();
+        return error;
+    }
+
     /// <summary>Forces what was written through the handle to the disk.</summary>
     public static bool Flush(SafeFileHandle h) => FlushFileBuffers(h);
 
@@ -102,8 +113,11 @@ public static class NativeFile
     {
         using var s = Relative(file, stream, GenericWrite, 2 /* FILE_CREATE */);
         RandomAccess.Write(s, bytes, 0);
-        FlushFileBuffers(s);
+        if (FailStreamFlush || !FlushFileBuffers(s)) throw new IOException($"The stream {stream} couldn't be flushed to disk.");
     }
+
+    /// <summary>Test hook: every stream flush fails, as on a disk that can't take it.</summary>
+    internal static bool FailStreamFlush;
 
     /// <summary>
     /// The file system of the volume an open file is on ("NTFS", "ReFS", "FAT32", "exFAT"…), or null when Windows can't say.

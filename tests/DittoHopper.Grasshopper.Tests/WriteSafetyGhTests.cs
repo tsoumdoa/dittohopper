@@ -637,4 +637,79 @@ public sealed class WriteSafetyGhTests(RhinoHost host, ITestOutputHelper output)
         }
         finally { PathIdentity.Unconfirmable = null; }
     });
+
+    // ---- Round 4 ----
+
+    /// <summary>
+    /// Round 4, item 1 (Sol's repro): custom page (layout) units are written no more than custom model units: the row is
+    /// an error, and nothing is written.
+    /// </summary>
+    [RhinoFact]
+    public void CustomPageUnitsAreNeverWrittenSilently() => host.Run(() =>
+    {
+        Gh.Load();
+        string folder = Folder("custom-page-units");
+        string source = Path.Combine(folder, "sheets.3dm");
+        var doc = RhinoDoc.CreateHeadless(null);
+        try
+        {
+            doc.Objects.AddLine(new Point3d(0, 0, 0), new Point3d(100, 0, 0));
+            Assert.True(doc.SetCustomUnitSystem(false, "Chain", 20.1168, false));
+            Assert.True(doc.WriteFile(source, new FileWriteOptions()));
+        }
+        finally { doc.Dispose(); }
+        string target = Path.Combine(folder, "out.3dm");
+        using var d = Build(folder, source, target);
+        var file = d.Write.Files[0];
+        Assert.Equal(FileStatus.Error, file.Plan.Status);
+        Assert.Contains("custom page", file.Plan.Summary);
+        Assert.Contains(file.Model.Losses, l => l.Contains("custom page units"));
+        d.Write.ClickWrite();
+        Gh.Idle();
+        Assert.False(File.Exists(target));
+    });
+
+    /// <summary>
+    /// Round 4, item 3 (Sol's repro): a named view changed in the open document after the review, which no change event
+    /// counts (here deleted: a headless document can't add one), makes the write wait: the commit compares everything the
+    /// fingerprint compares, recomputed from the document.
+    /// </summary>
+    [RhinoFact]
+    public void ALiveModelWhoseNamedViewsChangedIsNotWritten() => host.Run(() =>
+    {
+        Gh.Load();
+        string folder = Folder("live-views");
+        string source = Path.Combine(folder, "a.3dm");
+        using (var f = File3dm.Read(Small(folder, "base.3dm")))
+        {
+            f.AllNamedViews.Add(new ViewInfo { Name = "Front door" });
+            Assert.True(f.Write(source, 8));
+        }
+        var rhino = RhinoDoc.OpenHeadless(source);
+        var previous = RhinoDoc.ActiveDoc;
+        RhinoDoc.ActiveDoc = rhino;
+        try
+        {
+            Assert.Equal(1, rhino.NamedViews.Count);
+            using var d = Build(folder, "", "b.3dm");
+            Assert.True(d.Write.Summary.CanWrite, d.Write.Summary.Blocked);
+            Assert.True(rhino.NamedViews.Delete(0));
+            Assert.False(d.Write.Files[0].Model.OutOfDate); // no event counted it
+            d.Write.ClickWrite();
+            Gh.Idle();
+            Assert.False(File.Exists(Path.Combine(folder, "b.3dm")));
+            Assert.Contains("Model changed since this review", d.Write.Status);
+            Gh.Solve(d.Doc); // a new review of the document as it is
+            d.Write.ClickWrite();
+            Gh.Idle();
+            Assert.True(File.Exists(Path.Combine(folder, "b.3dm")), d.Write.Status);
+            using var back = File3dm.Read(Path.Combine(folder, "b.3dm"));
+            Assert.Null(back.AllNamedViews.FindName("Front door"));
+        }
+        finally
+        {
+            RhinoDoc.ActiveDoc = previous;
+            rhino.Dispose();
+        }
+    });
 }

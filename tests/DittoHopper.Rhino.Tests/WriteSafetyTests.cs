@@ -234,12 +234,17 @@ public sealed class WriteSafetyTests(RhinoHost host, ITestOutputHelper output)
         Assert.False(Assert.Single(outcomes).Written);
         Assert.Contains("appeared", outcomes[0].Message);
         Assert.Equal("created by someone else", File.ReadAllText(target));
-        // And in the moment just before the move: the same.
+        // In the moment just before the move, the name is reserved (round 4): the other program's save fails instead.
         File.Delete(target);
-        Hook(ref ModelWrite.BeforePublish, _ => File.WriteAllText(target, "created just before the move"),
-            () => outcomes = ModelWrite.WriteAll([job], backup: false, 8));
-        Assert.False(Assert.Single(outcomes).Written);
-        Assert.Equal("created just before the move", File.ReadAllText(target));
+        string? other = null;
+        Hook(ref ModelWrite.BeforePublish, _ =>
+        {
+            try { File.WriteAllText(target, "created just before the move"); other = "saved"; }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { other = ex.GetType().Name; }
+        }, () => outcomes = ModelWrite.WriteAll([job], backup: false, 8));
+        Assert.NotEqual("saved", other);
+        Assert.True(Assert.Single(outcomes).Written, outcomes[0].Message);
+        Assert.Equal(m.Fingerprint.Value, ModelReader.FromFile(target).Fingerprint.Value);
         Assert.Empty(Leftovers(Path.GetDirectoryName(target)!));
     });
 
@@ -437,7 +442,7 @@ public sealed class WriteSafetyTests(RhinoHost host, ITestOutputHelper output)
         Assert.Contains("it replaced this file", one);
         Assert.Contains("writing 2 files", one);
         var two = Assert.Single(ModelWrite.Interrupted(second));
-        Assert.Contains("it stopped while replacing this file", two);
+        Assert.Contains("it stopped just after moving this file aside", two);
         Assert.Contains("the file here is missing", two);
         string recovery = Leftovers(folder).Single(f => f.Contains("second.dittohopper-old-"));
         Assert.Contains(recovery, two);
@@ -763,22 +768,163 @@ public sealed class WriteSafetyTests(RhinoHost host, ITestOutputHelper output)
     });
 
     /// <summary>
-    /// Round 3, item 7 (Sol's repro): a journal that can't be written once the old file is aside puts the original back,
-    /// instead of leaving the target missing.
+    /// Round 3, item 7, and round 4, item 5: the journal is written ahead. One that can't record where the old file is
+    /// about to go stops that file before it moves: untouched.
     /// </summary>
     [RhinoFact]
-    public void AJournalFailureAfterTheOldFileMovedPutsItBack() => host.Run(() =>
+    public void AJournalFailureBeforeTheMoveAsideLeavesTheFileUntouched() => host.Run(() =>
     {
-        var (m, target) = Target("journal-after");
+        var (m, target) = Target("journal-ahead");
         IReadOnlyList<WriteOutcome> outcomes = [];
-        Hook(ref ModelWrite.JournalWrite, state => { if (state == "aside") throw new IOException("disk full (injected)"); },
+        Hook(ref ModelWrite.JournalWrite, state => { if (state == "moving-aside") throw new IOException("disk full (injected)"); },
             () => outcomes = ModelWrite.WriteAll([new WriteJob(m, target, FileVersion.Of(target))], backup: false, 8));
         var outcome = Assert.Single(outcomes);
         Assert.False(outcome.Written);
         Assert.Contains("journal couldn't be written", outcome.Message);
-        Assert.Contains("the original file was put back", outcome.Message);
+        Assert.Contains("it is untouched", outcome.Message);
         Assert.Equal("the file on disk before the write", File.ReadAllText(target));
         Assert.Empty(Leftovers(Path.GetDirectoryName(target)!));
+    });
+
+    /// <summary>
+    /// Round 4, item 5 (Sol's repro): "written" reaches the journal before the old file is deleted. When it can't, the old
+    /// file is kept where the journal already says it is, and the outcome is a partial success that says so: never a clean one.
+    /// </summary>
+    [RhinoFact]
+    public void AWrittenThatCantBeJournaledKeepsTheOldFile() => host.Run(() =>
+    {
+        var (m, target) = Target("journal-written");
+        IReadOnlyList<WriteOutcome> outcomes = [];
+        Hook(ref ModelWrite.JournalWrite, state => { if (state == "written") throw new IOException("disk full (injected)"); },
+            () => outcomes = ModelWrite.WriteAll([new WriteJob(m, target, FileVersion.Of(target))], backup: false, 8));
+        var outcome = Assert.Single(outcomes);
+        Assert.True(outcome.Written);
+        Assert.Contains("journal couldn't be updated", outcome.Message);
+        Assert.NotNull(outcome.Recovery);
+        Assert.Contains(outcome.Recovery!, outcome.Message);
+        Assert.Equal("the file on disk before the write", File.ReadAllText(outcome.Recovery!));
+        Assert.Equal(m.Fingerprint.Value, ModelReader.FromFile(target).Fingerprint.Value);
+        Assert.Contains(ModelWrite.Interrupted(target), n => n.Contains(outcome.Recovery!));
+    });
+
+    /// <summary>
+    /// Round 4, item 5 (Sol's repro): an interruption right after the old file moves aside leaves a journal that names
+    /// where it is, so the next review says so.
+    /// </summary>
+    [RhinoFact]
+    public void AnInterruptionRightAfterTheMoveAsideIsReported() => host.Run(() =>
+    {
+        var (m, target) = Target("aside-crash");
+        Hook(ref ModelWrite.AfterAside, _ => throw new Interruption("Rhino stopped (injected)"),
+            () => Assert.Throws<Interruption>(() => ModelWrite.WriteAll([new WriteJob(m, target, FileVersion.Of(target))], backup: false, 8)));
+        string recovery = Leftovers(Path.GetDirectoryName(target)!).Single(f => f.Contains("-old-"));
+        var note = Assert.Single(ModelWrite.Interrupted(target));
+        output.WriteLine(note);
+        Assert.Contains($"the original file is at {recovery}", note);
+        Assert.Equal("the file on disk before the write", File.ReadAllText(recovery));
+    });
+
+    /// <summary>
+    /// Round 4, item 5 (Sol's repro): any exception anywhere in a write ends in an outcome and removes the staging files;
+    /// here an InvalidOperationException once everything is staged.
+    /// </summary>
+    [RhinoFact]
+    public void AnyExceptionBeforeTheFirstReplacementEndsCleanly() => host.Run(() =>
+    {
+        var (m, target) = Target("unexpected-staged");
+        string absent = Path.Combine(Path.GetDirectoryName(target)!, "absent.3dm");
+        IReadOnlyList<WriteOutcome> outcomes = [];
+        Hook(ref ModelWrite.AfterStaging, _ => throw new InvalidOperationException("something unforeseen (injected)"),
+            () => outcomes = ModelWrite.WriteAll([new WriteJob(m, target, FileVersion.Of(target)), new WriteJob(m, absent, null)], backup: false, 8));
+        Assert.All(outcomes, o => Assert.False(o.Written));
+        Assert.All(outcomes, o => Assert.Contains("no file was changed", o.Message));
+        Assert.Equal("the file on disk before the write", File.ReadAllText(target));
+        Assert.False(File.Exists(absent));
+        Assert.Empty(Leftovers(Path.GetDirectoryName(target)!));
+    });
+
+    /// <summary>
+    /// Round 4, item 4 (Sol's repro): a concurrent save to an absent target before the first replacement fails for the
+    /// other program (the name is reserved, held empty), so the write stays all or nothing: both files are written.
+    /// </summary>
+    [RhinoFact]
+    public void AConcurrentSaveBeforeTheFirstReplacementCantSplitTheWrite() => host.Run(() =>
+    {
+        var (m, first) = Target("reserved");
+        string absent = Path.Combine(Path.GetDirectoryName(first)!, "absent.3dm");
+        string? other = null;
+        IReadOnlyList<WriteOutcome> outcomes = [];
+        Hook(ref ModelWrite.BeforePublish, p =>
+        {
+            if (p != first) return;
+            try { File.WriteAllText(absent, "saved by someone else"); other = "saved"; }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { other = ex.GetType().Name; }
+        }, () => outcomes = ModelWrite.WriteAll([new WriteJob(m, first, FileVersion.Of(first)), new WriteJob(m, absent, null)], backup: false, 8));
+        output.WriteLine($"the other save: {other}");
+        Assert.NotEqual("saved", other);
+        Assert.All(outcomes, o => Assert.True(o.Written, o.Message));
+        Assert.Equal(m.Fingerprint.Value, ModelReader.FromFile(absent).Fingerprint.Value);
+        Assert.Empty(Leftovers(Path.GetDirectoryName(first)!));
+        // A crash with the name reserved leaves an empty placeholder, and its journal says so.
+        string again = Path.Combine(Path.GetDirectoryName(first)!, "again.3dm");
+        Hook(ref ModelWrite.BeforePublish, _ => throw new Interruption("Rhino stopped (injected)"),
+            () => Assert.Throws<Interruption>(() => ModelWrite.WriteAll([new WriteJob(m, again, null)], backup: false, 8)));
+        Assert.Equal(0, new FileInfo(again).Length);
+        Assert.Contains(ModelWrite.Interrupted(again), n => n.Contains("placeholder"));
+    });
+
+    /// <summary>Round 4, item 6: a stream that can't be flushed to disk stops the write before any replacement.</summary>
+    [RhinoFact]
+    public void AStreamThatCantBeFlushedStopsTheWrite() => host.Run(() =>
+    {
+        var (m, target) = Target("stream-flush");
+        File.WriteAllText(target + ":note", "a stream to keep");
+        NativeFile.FailStreamFlush = true;
+        IReadOnlyList<WriteOutcome> outcomes;
+        try { outcomes = ModelWrite.WriteAll([new WriteJob(m, target, FileVersion.Of(target))], backup: false, 8); }
+        finally { NativeFile.FailStreamFlush = false; }
+        Assert.False(Assert.Single(outcomes).Written);
+        Assert.Contains("flushed", outcomes[0].Message);
+        Assert.Equal("the file on disk before the write", File.ReadAllText(target));
+        Assert.Empty(Leftovers(Path.GetDirectoryName(target)!));
+    });
+
+    /// <summary>
+    /// Round 4, item 2: every ModelSettings field is checked against the file a write builds (a field added later fails
+    /// this test until it is), and the current layer is read, carried and written; one the Model doesn't hold is listed.
+    /// </summary>
+    [RhinoFact]
+    public void EveryModelSettingIsCheckedAndTheCurrentLayerSurvives() => host.Run(() =>
+    {
+        var fields = typeof(ModelSettings).GetProperties(BindingFlags.Public | BindingFlags.Instance).Select(p => p.Name).Order();
+        Assert.Equal(fields, ModelFingerprint.SettingsChecks.Keys.Order());
+        string folder = Folder("current-layer");
+        string source = Path.Combine(folder, "source.3dm");
+        Guid current;
+        using (var f = new File3dm())
+        {
+            Base(f);
+            int roofs = Model.Layer(f, "Roofs", Color.Green);
+            current = f.AllLayers.FindIndex(roofs)!.Id;
+            typeof(File3dmSettings).GetProperty("CurrentLayerId")!.SetValue(f.Settings, current);
+            f.Settings.ModelAbsoluteTolerance = 0.0123;
+            f.Settings.ModelRelativeTolerance = 0.0456;
+            Assert.True(f.Write(source, 8));
+        }
+        var m = ModelReader.FromFile(source);
+        Assert.Equal(current, m.Settings.CurrentLayer);
+        Assert.DoesNotContain(m.Losses, l => l.Contains("current layer") || l.Contains("tolerance"));
+        string target = Path.Combine(folder, "written.3dm");
+        ModelWriter.Write(m, target, 8);
+        using (var back = File3dm.Read(target))
+        {
+            Assert.Equal(current, typeof(File3dmSettings).GetProperty("CurrentLayerId")!.GetValue(back.Settings));
+            Assert.Equal(0.0123, back.Settings.ModelAbsoluteTolerance);
+            Assert.Equal(0.0456, back.Settings.ModelRelativeTolerance);
+        }
+        // A filtered Model without the current layer: listed, not silent.
+        var walls = ModelFilter.Layers(m, new LayerPatterns(["Walls"]));
+        Assert.Contains(walls.Losses, l => l.Contains("current layer isn't in this Model"));
     });
 
     /// <summary>Round 3, item 7: no exception escapes the commit without an outcome, at any step.</summary>
@@ -810,11 +956,14 @@ public sealed class WriteSafetyTests(RhinoHost host, ITestOutputHelper output)
     {
         var (m, target) = Target("lookalikes");
         string folder = Path.GetDirectoryName(target)!;
-        string empty = Path.Combine(folder, "~target.dittohopper-journal-1.json"), array = Path.Combine(folder, "~target.dittohopper-journal-2.json");
-        string other = Path.Combine(folder, "~target.dittohopper-journal-3.json");
+        string Named() => Path.Combine(folder, $"~target.dittohopper-journal-{Guid.NewGuid():N}.json");
+        string empty = Named(), array = Named(), other = Named();
         File.WriteAllText(empty, "{}");
         File.WriteAllText(array, "[]");
         File.WriteAllText(other, """{"magic":"DittoHopper write journal","schema":2,"target":"other.3dm","state":"aside"}""");
+        // Round 4, item 7: a journal's own content under a name whose suffix isn't a GUID isn't a journal: never read, never deleted.
+        string unnamed = Path.Combine(folder, "~target.dittohopper-journal-mine.json");
+        File.WriteAllText(unnamed, """{"magic":"DittoHopper write journal","schema":2,"target":"target.3dm","state":"done"}""");
         var notes = ModelWrite.Interrupted(target);
         Assert.Equal(3, notes.Count);
         Assert.All(notes, n => Assert.Contains("isn't one for this file", n));
@@ -822,6 +971,7 @@ public sealed class WriteSafetyTests(RhinoHost host, ITestOutputHelper output)
         Assert.True(outcome.Written, outcome.Message);
         Assert.True(File.Exists(empty) && File.Exists(array) && File.Exists(other));
         Assert.Equal("[]", File.ReadAllText(array));
+        Assert.True(File.Exists(unnamed), "a file whose name isn't a journal's was deleted");
     });
 
     /// <summary>Round 3, item 9: a folder's journal names only that folder's files, by leaf name: no other folder, no full path.</summary>

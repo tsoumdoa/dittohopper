@@ -34,6 +34,17 @@ public sealed class CarriedTables
         Lights = lights;
     }
 
+    /// <summary>The source's page (layout) unit system, from the carried settings.</summary>
+    public global::Rhino.UnitSystem PageUnits => pageUnits.Value;
+
+    private Lazy<global::Rhino.UnitSystem>? pageUnitsLazy;
+    private Lazy<global::Rhino.UnitSystem> pageUnits => pageUnitsLazy ??= new(() =>
+    {
+        if (archive is null) return global::Rhino.UnitSystem.None;
+        using var carrier = File3dm.FromByteArray(archive);
+        return carrier?.Settings.PageUnitSystem ?? global::Rhino.UnitSystem.None;
+    });
+
     /// <summary>What the source held that can't be carried: warnings on each file it affects.</summary>
     public IReadOnlyList<string> Lost { get; }
 
