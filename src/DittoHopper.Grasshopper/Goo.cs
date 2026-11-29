@@ -1,6 +1,7 @@
 using System.Drawing;
 using DittoHopper.Core;
 using Core = DittoHopper.Core;
+using Model = DittoHopper.Rhino.Model;
 using DittoHopper.Rhino;
 using Grasshopper.Kernel;
 using Grasshopper.Kernel.Types;
@@ -13,7 +14,7 @@ public abstract class DittoComponent(string name, string nickname, string descri
     : GH_Component(name, nickname, description, Tab, subcategory)
 {
     public const string Tab = "DittoHopper";
-    public const string DiffPanel = "Diff", ReviewPanel = "Review", WritePanel = "Write";
+    public const string ModelPanel = "Model", DiffPanel = "Diff", ReviewPanel = "Review", WritePanel = "Write";
 
     private Bitmap? icon;
 
@@ -68,6 +69,9 @@ public abstract class DittoComponent(string name, string nickname, string descri
     /// <summary>The top-level start of a solution of this component's document, before anything is computed.</summary>
     protected virtual void SolutionStarted(GH_Document document) { }
 
+    /// <summary>The end of a solution of this component's document: no solution is running any more (Write Model writes here).</summary>
+    protected virtual void SolutionEnded(GH_Document document) { }
+
     private void Bind(GH_Document? document)
     {
         if (ReferenceEquals(bound, document)) return;
@@ -92,7 +96,9 @@ public abstract class DittoComponent(string name, string nickname, string descri
 
     private void OnSolutionEnd(object sender, GH_SolutionEventArgs e)
     {
-        if (ReferenceEquals(sender, bound)) InRecordedSolution = false;
+        if (!ReferenceEquals(sender, bound)) return;
+        InRecordedSolution = false;
+        if (sender is GH_Document doc && ReferenceEquals(OnPingDocument(), doc)) SolutionEnded(doc);
     }
 
     /// <summary>The value inside a goo, a wrapper or a script variable.</summary>
@@ -122,22 +128,20 @@ public abstract class DittoComponent(string name, string nickname, string descri
     }
 }
 
-public sealed class SnapshotGoo : GH_Goo<RhinoSnapshot>
+/// <summary>
+/// The Model wire: a whole .3dm in memory (<see cref="Model"/>). Immutable, so duplicating it costs nothing. Its type name
+/// is "DittoHopper Model", so it isn't confused with Rhino 8's own Model Object and Model Layer types.
+/// </summary>
+public sealed class ModelGoo : GH_Goo<Model>
 {
-    public SnapshotGoo() { }
-    public SnapshotGoo(RhinoSnapshot value) : base(value) { }
+    public ModelGoo() { }
+    public ModelGoo(Model value) : base(value) { }
 
     public override bool IsValid => Value is not null;
-    public override string TypeName => "Model Snapshot";
-    public override string TypeDescription => "One Rhino model, captured for diffing";
-    public override IGH_Goo Duplicate() => new SnapshotGoo(Value); // immutable
-
-    public override string ToString()
-    {
-        if (Value is null) return "No snapshot";
-        var m = Value.Model;
-        return $"{m.Info.Source} · {Describe.Plural(m.Objects.Count, "object")} · {Describe.Plural(m.Layers.Count, "layer")} · {m.Info.Units}";
-    }
+    public override string TypeName => "DittoHopper Model";
+    public override string TypeDescription => "A whole Rhino model in memory: objects, layers, blocks, materials and the rest";
+    public override IGH_Goo Duplicate() => new ModelGoo(Value); // immutable
+    public override string ToString() => Value?.ToString() ?? "No model";
 }
 
 public sealed class SettingsGoo : GH_Goo<DiffSettings>

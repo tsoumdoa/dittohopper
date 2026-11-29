@@ -261,7 +261,7 @@ public sealed class ModelDiffPanelTests(RhinoHost host, ITestOutputHelper output
                 Model.Transform(b2, "column", Transform.Translation(0.03, 0, 0));
                 Assert.True(b2.Write(revised, 8));
             }
-            var snapB = reopened.Objects.OfType<SnapshotComponent>().Single(s => Gh.Out(s, 0).OfType<SnapshotGoo>().Single().Value.Model.Info.Source == "B.3dm");
+            var snapB = reopened.Objects.OfType<SnapshotComponent>().Single(s => Gh.Out(s, 0).OfType<ModelGoo>().Single().Value.Label == "B.3dm");
             Gh.Set(snapB.Params.Input[0], new GH_String(revised));
             Gh.Solve(reopened);
             Assert.StartsWith("Moved 0.08 mm", again.Review!.Rows.Single(r => r.Name == "C-01").Description);
@@ -464,7 +464,7 @@ public sealed class ModelDiffPanelTests(RhinoHost host, ITestOutputHelper output
         other.Doc.Dispose();
 
         Assert.Contains("Model Diff compares one A with one B; B has 2 items. Using the first.", Gh.Errors(d.Diff));
-        Assert.Same(((SnapshotGoo)firstB).Value, d.Diff.Run!.B);
+        Assert.Same(((ModelGoo)firstB).Value.Snapshot, d.Diff.Run!.B);
         // Raw counts, nulls included: one entry each, not one per input item.
         Assert.Single(d.Diff.Params.Output[0].VolatileData.AllData(false));
         Assert.Single(d.Diff.Params.Output[1].VolatileData.AllData(false));

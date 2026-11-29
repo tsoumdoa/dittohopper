@@ -22,7 +22,11 @@ public sealed class ComponentTests(RhinoHost host, ITestOutputHelper output)
     /// <summary>Component GUIDs are stable forever: renaming a class must not change them.</summary>
     private static readonly Dictionary<string, (Guid Id, string Panel)> Expected = new()
     {
+        // v3a: Snapshot is obsolete and hidden, but keeps its GUID so v2 files open; Open Model and Filter Model replace it.
         ["Snapshot"] = (new("5b0f7e21-3c4a-4f6e-9a51-2d8c1b7e0a01"), "Diff"),
+        ["Open Model"] = (new("5b0f7e21-3c4a-4f6e-9a51-2d8c1b7e0a0b"), "Model"),
+        ["Filter Model"] = (new("5b0f7e21-3c4a-4f6e-9a51-2d8c1b7e0a0c"), "Model"),
+        ["Write Model"] = (new("5b0f7e21-3c4a-4f6e-9a51-2d8c1b7e0a0d"), "Write"),
         ["Diff Settings"] = (new("5b0f7e21-3c4a-4f6e-9a51-2d8c1b7e0a02"), "Diff"),
         // The diff is the panel (2026-11-29): 0a0a. Retired, never reused: 0a03 the earlier Model Diff, 0a06 Assert
         // Unchanged, 0a08 Open Review, 0a09 Review.
@@ -62,6 +66,11 @@ public sealed class ComponentTests(RhinoHost host, ITestOutputHelper output)
         // The library version Grasshopper (and Yak) read is the release version, pre-release tag included.
         Assert.Equal(System.Diagnostics.FileVersionInfo.GetVersionInfo(typeof(AssemblyInfo).Assembly.Location).ProductVersion, info.Version);
         Assert.Equal(GH_LoadingInstruction.Proceed, new DittoHopperPriority().PriorityLoad());
+        // v2 files still open on the old Snapshot, but it is off the tab and marked obsolete.
+        var snapshot = components.Single(c => c.Name == "Snapshot");
+        Assert.True(snapshot.Obsolete);
+        Assert.Equal(GH_Exposure.hidden, snapshot.Exposure);
+        Assert.Equal(["Source", "Layers", "Saved"], snapshot.Params.Input.Select(p => p.Name));
     });
 
     /// <summary>
@@ -395,8 +404,8 @@ public sealed class ComponentTests(RhinoHost host, ITestOutputHelper output)
             Gh.Set(stamp.Params.Input[2], new GH_Boolean(true)); // saved as True, with nothing connected yet
             Gh.Solve(doc);
 
-            var snapshot = (SnapshotGoo)Assert.Single(Gh.Out(snap, 0));
-            Assert.Equal(4, snapshot.Value.Model.Objects.Count);
+            var snapshot = (ModelGoo)Assert.Single(Gh.Out(snap, 0));
+            Assert.Equal(4, snapshot.Value.Objects.Count);
             Assert.Equal("Live", snap.Message);
             Assert.Equal("Not run", stamp.Message);
 
@@ -465,12 +474,12 @@ public sealed class ComponentTests(RhinoHost host, ITestOutputHelper output)
             using var doc = new GH_Document { Enabled = true };
             var snap = Gh.Add<SnapshotComponent>(doc);
             Gh.Solve(doc);
-            var first = ((SnapshotGoo)Assert.Single(Gh.Out(snap, 0))).Value;
+            var first = ((ModelGoo)Assert.Single(Gh.Out(snap, 0))).Value.Snapshot;
             ulong Hash(RhinoSnapshot s) => s.Model.Objects.Single(o => o.Id == light).Geometry.Hash;
 
             snap.ExpireSolution(false);
             Gh.Solve(doc);
-            Assert.Same(first, ((SnapshotGoo)Assert.Single(Gh.Out(snap, 0))).Value);
+            Assert.Same(first, ((ModelGoo)Assert.Single(Gh.Out(snap, 0))).Value.Snapshot);
 
             var brighter = rhino.Lights[index].LightGeometry;
             brighter.Intensity = 0.9;
@@ -479,7 +488,7 @@ public sealed class ComponentTests(RhinoHost host, ITestOutputHelper output)
             DocumentChanges.Note(rhino);
             snap.ExpireSolution(false);
             Gh.Solve(doc);
-            var second = ((SnapshotGoo)Assert.Single(Gh.Out(snap, 0))).Value;
+            var second = ((ModelGoo)Assert.Single(Gh.Out(snap, 0))).Value.Snapshot;
             Assert.NotSame(first, second);
             Assert.NotEqual(Hash(first), Hash(second));
             Assert.Equal(DocumentChanges.Count(rhino), second.DocumentVersion);

@@ -236,16 +236,16 @@ public static class ModelWrite
     /// <summary>
     /// Why <paramref name="path"/> must not be written now, or null: it is open as a document in this Rhino (Rhino's next
     /// save would overwrite the write), a Rhino lock file sits beside it (another Rhino session has it open), or another
-    /// program holds it.
+    /// program holds it (checked only with <paramref name="held"/>: it opens the file for a moment).
     /// </summary>
-    public static string? Refusal(string path)
+    public static string? Refusal(string path, bool held = true)
     {
         foreach (var doc in RhinoDoc.OpenDocuments(true))
             if (doc.Path is { Length: > 0 } open && string.Equals(Path.GetFullPath(open), path, StringComparison.OrdinalIgnoreCase))
                 return "open in Rhino: close it or write elsewhere";
         foreach (string lockFile in LockFiles(path))
             if (File.Exists(lockFile)) return $"another Rhino has it open ({Path.GetFileName(lockFile)} beside it): close it there or write elsewhere";
-        if (File.Exists(path))
+        if (held && File.Exists(path))
         {
             try
             {

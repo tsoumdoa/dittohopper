@@ -2,21 +2,22 @@ using DittoHopper.Core;
 using DittoHopper.Rhino;
 using Grasshopper.Kernel;
 using Rhino;
-using Rhino.FileIO;
 
 namespace DittoHopper.Grasshopper;
 
 /// <summary>
-/// The snapshots a component takes itself, shared by Snapshot and Model Diff (its A as a path, its B as a path or the
-/// open document). File reads are cached per file version (<see cref="FileVersion"/>: length and last write time), so
-/// re-solving never re-reads an unchanged file; a change on disk expires the owner (<see cref="FileWatch"/>, and the
-/// owner's solution-start <see cref="Preflight"/>). A live snapshot is cached per document version
-/// (<see cref="DocumentChanges"/>), so it is taken again after any change it would see; the owner is expired once edits
-/// have paused for <see cref="RefreshDelay"/>. A last-saved snapshot follows the document's saves.
+/// The models a component reads itself, shared by Open Model, the obsolete Snapshot, Model Diff (its A as a path, its B as
+/// a path or the open document) and Write Model (the files on disk). Files are read through <see cref="ModelFiles"/>, the
+/// one cache keyed by path and <see cref="FileVersion"/> (length and last write time) that every reader shares, so
+/// re-solving never re-reads an unchanged file and two components reading one file read it once; a change on disk expires
+/// the owner (<see cref="FileWatch"/>, and the owner's solution-start <see cref="Preflight"/>). A live copy of the open
+/// document is cached per document version (<see cref="DocumentChanges"/>), so it is taken again after any change it would
+/// see; the owner is expired once edits have paused for <see cref="RefreshDelay"/>. A last-saved model follows the
+/// document's saves.
 /// <para>
 /// Use: <see cref="Begin"/> before a solve, the readers during it, <see cref="End"/> after it; <see cref="Removed"/> and
-/// <see cref="ContextChanged"/> from the owner's overrides. Snapshots it hands out are never disposed by it, because
-/// downstream data may still use them after the cache moves on: dropping an entry lets the GC finalize the geometry.
+/// <see cref="ContextChanged"/> from the owner's overrides. Models and snapshots it hands out are never disposed by it,
+/// because downstream data may still use them after the cache moves on: dropping an entry lets the GC finalize them.
 /// </para>
 /// </summary>
 public sealed class SnapshotSource(GH_Component owner) : FileWatch.IConsumer
@@ -28,10 +29,11 @@ public sealed class SnapshotSource(GH_Component owner) : FileWatch.IConsumer
     /// </summary>
     public const int RefreshDelay = 400;
 
-    private readonly Dictionary<string, RhinoSnapshot> cache = [];
-    private readonly Dictionary<(RhinoSnapshot, string), RhinoSnapshot> filtered = [];
+    /// <summary>Live copies of the open document (snapshots for Model Diff's empty B, Models for Open Model).</summary>
+    private readonly Dictionary<string, object> cache = [];
     private readonly HashSet<string> used = [];
-    private readonly HashSet<(RhinoSnapshot, string)> usedViews = [];
+    /// <summary>The <see cref="ModelFiles"/> entries this solve used.</summary>
+    private readonly HashSet<string> usedFiles = new(StringComparer.Ordinal);
     /// <summary>Serial numbers of the documents this solution captured live, and read the last save of.</summary>
     private uint? liveDoc, savedDoc;
     private bool watching, tracking, refreshScheduled;
@@ -71,21 +73,24 @@ public sealed class SnapshotSource(GH_Component owner) : FileWatch.IConsumer
 
     /// <summary>
     /// This solve read a file whose version differs from the one it had at the solution's start (it changed during the
-    /// solution): what it read isn't the model as of the start. Both owners ask for a follow-up solution that reads it
-    /// again; Model Diff also treats its result as stale. Snapshot passes the newer file on (file semantics).
+    /// solution): what it read isn't the model as of the start. Every owner asks for a follow-up solution that reads it
+    /// again; Model Diff also treats its result as stale. Open Model passes the newer file on (file semantics).
     /// </summary>
     public bool StaleRead { get; private set; }
 
     /// <summary>True while it watches the files the last solve read.</summary>
     public bool WatchingFiles => tracking;
 
-    /// <summary>How many snapshots were actually taken (files read, documents captured): for tests of the caching.</summary>
+    /// <summary>How many models were actually taken by this owner (files read, documents captured): for tests of the caching.</summary>
     public int Taken { get; private set; }
+
+    /// <summary>The files the last solve read, and the version each had then (null: missing).</summary>
+    public IReadOnlyDictionary<string, FileVersion?> Files => files;
 
     public void Begin()
     {
         used.Clear();
-        usedViews.Clear();
+        usedFiles.Clear();
         files.Clear();
         StaleRead = false;
         liveDoc = savedDoc = null;
@@ -98,9 +103,8 @@ public sealed class SnapshotSource(GH_Component owner) : FileWatch.IConsumer
     public void End()
     {
         foreach (var key in cache.Keys.Where(k => !used.Contains(k)).ToList())
-            Forget(key);
-        foreach (var key in filtered.Keys.Where(k => !usedViews.Contains(k)).ToList())
-            filtered.Remove(key);
+            cache.Remove(key);
+        ModelFiles.Retain(this, usedFiles);
         bool inContext = InContext();
         Watch((liveDoc is not null || savedDoc is not null) && inContext);
         TrackFiles(inContext);
@@ -128,8 +132,9 @@ public sealed class SnapshotSource(GH_Component owner) : FileWatch.IConsumer
     private bool InContext() => owner.OnPingDocument() is { } doc && doc.Context is not (GH_DocumentContext.Unloaded or GH_DocumentContext.Close);
 
     /// <summary>
-    /// The owner's Rhino document (the active one without), live or as last saved. Throws InvalidOperationException when
-    /// there is no document, or no last save. <paramref name="label"/> is "Live" or "Last saved".
+    /// The owner's Rhino document (the active one without), live or as last saved, as a snapshot for the diff: v2's live
+    /// path, which copies no Model. Throws InvalidOperationException when there is no document, or no last save.
+    /// <paramref name="label"/> is "Live" or "Last saved".
     /// </summary>
     public RhinoSnapshot Document(bool saved, out string label)
     {
@@ -141,43 +146,72 @@ public sealed class SnapshotSource(GH_Component owner) : FileWatch.IConsumer
             DocumentChanges.Start();
             return Cached($"doc:{doc.RuntimeSerialNumber}:{DocumentChanges.Count(doc)}", () => RhinoSnapshot.FromDocument(doc));
         }
+        return LastSaved(doc, out label).Snapshot;
+    }
+
+    /// <summary>
+    /// The owner's Rhino document as a Model: a copy taken at its current change count (live), or its file as last saved.
+    /// Throws InvalidOperationException when there is no document, or no last save.
+    /// </summary>
+    public Model DocumentModel(bool saved, out string label)
+    {
+        var doc = OpenDocument(owner) ?? throw new InvalidOperationException("There is no active Rhino document.");
+        if (!saved)
+        {
+            liveDoc = doc.RuntimeSerialNumber;
+            label = "Live";
+            DocumentChanges.Start();
+            return Cached($"model:{doc.RuntimeSerialNumber}:{DocumentChanges.Count(doc)}", () => ModelReader.FromDocument(doc));
+        }
+        return LastSaved(doc, out label);
+    }
+
+    private Model LastSaved(RhinoDoc doc, out string label)
+    {
         savedDoc = doc.RuntimeSerialNumber;
         label = "Last saved";
         string? path = doc.Path;
         if (string.IsNullOrEmpty(path) || !System.IO.File.Exists(path))
             throw new InvalidOperationException(
                 "This document has not been saved yet, so there is no last save to compare with. Save it once, then try again.");
-        return FromFile(path, Path.GetFileName(path) + " (last saved)");
+        return Read(Path.GetFullPath(path), Path.GetFileName(path) + " (last saved)") ?? throw new IOException($"File not found: {path}");
     }
 
-    /// <summary>A .3dm file, read without opening it; a relative path is relative to the owner's .gh file. Throws IOException.</summary>
-    public RhinoSnapshot File(string source, out string label)
+    /// <summary>A .3dm file's snapshot, read without opening it; a relative path is relative to the owner's .gh file. Throws IOException.</summary>
+    public RhinoSnapshot File(string source, out string label) => FileModel(source, out label).Snapshot;
+
+    /// <summary>A .3dm file as a Model, read without opening it; a relative path is relative to the owner's .gh file. Throws IOException.</summary>
+    public Model FileModel(string source, out string label)
     {
         var path = Resolve(source);
         label = Path.GetFileName(path);
-        return FromFile(path, null);
+        return Read(path, null) ?? throw new IOException($"File not found: {source}");
     }
 
-    private RhinoSnapshot FromFile(string path, string? label)
+    /// <summary>
+    /// The file at <paramref name="fullPath"/> as a Model, or null when it doesn't exist; either way it is watched, so its
+    /// creation or a change expires the owner. Throws IOException when it exists but can't be read.
+    /// </summary>
+    public Model? TryFileModel(string fullPath) => Read(fullPath, null);
+
+    private Model? Read(string fullPath, string? label)
     {
-        var file = new FileInfo(path);
-        if (FileVersion.Of(file.FullName) is not { } version)
+        if (FileVersion.Of(fullPath) is not { } version)
         {
             // Still watched and checked: when the file comes back, the next solution reads it.
-            files[file.FullName] = null;
-            throw new IOException($"File not found: {path}");
+            files[fullPath] = null;
+            return null;
         }
-        if (atStart.TryGetValue(file.FullName, out var start) && start != version) StaleRead = true;
-        files[file.FullName] = version;
-        string key = $"file:{file.FullName.ToUpperInvariant()}:{version.Length}:{version.WrittenTicks}:{label}";
-        return Cached(key, () =>
-        {
-            using var model = File3dm.Read(file.FullName) ?? throw new IOException($"Could not read '{path}' as a Rhino file.");
-            return RhinoSnapshot.FromFile(model, label ?? file.Name);
-        });
+        if (atStart.TryGetValue(fullPath, out var start) && start != version) StaleRead = true;
+        files[fullPath] = version;
+        int reads = ModelFiles.Reads;
+        var model = ModelFiles.Get(fullPath, version, label, out string key);
+        usedFiles.Add(key);
+        if (ModelFiles.Reads != reads) Taken++;
+        return model;
     }
 
-    private RhinoSnapshot Cached(string key, Func<RhinoSnapshot> create)
+    private T Cached<T>(string key, Func<T> create) where T : class
     {
         used.Add(key);
         if (!cache.TryGetValue(key, out var s))
@@ -185,55 +219,40 @@ public sealed class SnapshotSource(GH_Component owner) : FileWatch.IConsumer
             cache[key] = s = create();
             Taken++;
         }
-        return s;
+        return (T)s;
     }
 
-    /// <summary>Strips the quotes Explorer's "Copy as path" adds, and resolves relative paths against the owner's .gh file.</summary>
-    private string Resolve(string source)
+    /// <summary>
+    /// Strips the quotes Explorer's "Copy as path" adds, and resolves a relative path against the owner's .gh file. A
+    /// relative path while the .gh file is unsaved is an error (InvalidOperationException), as for every v3 path input.
+    /// </summary>
+    public string Resolve(string source)
     {
-        string path = source.Trim().Trim('"');
-        if (!Path.IsPathRooted(path) && owner.OnPingDocument()?.FilePath is { Length: > 0 } gh)
-            path = Path.Combine(Path.GetDirectoryName(gh)!, path);
-        return path;
-    }
-
-    /// <summary>Keeps matching layers (and their parents, so paths stay whole) and the objects on matching layers.</summary>
-    public RhinoSnapshot Filter(RhinoSnapshot s, LayerPatterns glob)
-    {
-        var key = (s, string.Join("\n", glob.Text.Select(t => $"{t.Length}:{t}")));
-        usedViews.Add(key);
-        if (filtered.TryGetValue(key, out var hit)) return hit;
-
-        var model = s.Model;
-        var paths = DiffRun.LayerPaths(model);
-        var byId = model.Layers.GroupBy(l => l.Id).ToDictionary(g => g.Key, g => g.First());
-        var matching = model.Layers.Where(l => glob.Matches(paths.GetValueOrDefault(l.Id))).Select(l => l.Id).ToHashSet();
-        var keep = new HashSet<Guid>(matching);
-        foreach (var id in matching)
-            for (var p = byId[id].ParentId; p is Guid parent && byId.ContainsKey(parent) && keep.Add(parent);)
-                p = byId[parent].ParentId;
-
-        var view = s.WithModel(model with
+        try
         {
-            Layers = [.. model.Layers.Where(l => keep.Contains(l.Id))],
-            Objects = [.. model.Objects.Where(o => matching.Contains(o.LayerId))],
-        });
-        filtered[key] = view;
-        return view;
+            string path = WritePaths.Clean(source);
+            if (!Path.IsPathRooted(path))
+            {
+                if (GhFolder(owner) is not { } folder)
+                    throw new InvalidOperationException($"'{path}' is relative, and this Grasshopper file isn't saved yet: save it, or give a full path.");
+                path = Path.Combine(folder, path);
+            }
+            return Path.GetFullPath(path);
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            throw new IOException($"'{source}' is not a valid path: {ex.Message}");
+        }
     }
 
-    /// <summary>Drops a cache entry. Never disposes: published data may still use the snapshot.</summary>
-    private void Forget(string key)
-    {
-        if (!cache.Remove(key, out var s)) return;
-        foreach (var k in filtered.Keys.Where(k => ReferenceEquals(k.Item1, s)).ToList())
-            filtered.Remove(k);
-    }
+    /// <summary>The folder of the owner's .gh file, or null while it is unsaved.</summary>
+    public static string? GhFolder(GH_Component owner) =>
+        owner.OnPingDocument()?.FilePath is { Length: > 0 } gh ? Path.GetDirectoryName(gh) : null;
 
     private void ForgetAll()
     {
         cache.Clear();
-        filtered.Clear();
+        ModelFiles.Release(this);
     }
 
     private void Watch(bool on)

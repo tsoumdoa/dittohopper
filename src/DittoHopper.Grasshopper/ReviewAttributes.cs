@@ -19,12 +19,41 @@ namespace DittoHopper.Grasshopper;
 /// right at any zoom. Below <see cref="ReviewPanel.DetailZoom"/> the panel is a summary, the names are left out, and
 /// clicks fall through to the canvas.
 /// </summary>
-public sealed class ReviewAttributes(ModelDiffComponent owner) : GH_ComponentAttributes(owner)
+/// <summary>
+/// What the panel's attributes need from the component they draw: Model Diff, or Write Model (whose body is the review of
+/// each write). Write Model's file list, Write button and back arrow act through the last three members.
+/// </summary>
+public interface IReviewHost
+{
+    bool Compact { get; }
+    SizeF PanelSize { get; set; }
+    SizeF CompactPanelSize { get; }
+    ReviewPanel.View View { get; }
+    int PanelRevision { get; }
+    Verdict Verdict { get; }
+    bool Stale { get; }
+    Review? Review { get; }
+    global::Rhino.RhinoDoc? BDocument { get; }
+    void Focus(ReviewRow? row);
+    void Move(int delta);
+    void ToggleFilter(RowFilter filter);
+    void SetTab(ReviewTab tab);
+    bool ZoomToFocus();
+    int SelectInRhino();
+    /// <summary>Expands a file's review (an index into the file list), or goes back to the list (null).</summary>
+    void OpenFile(int? index);
+    /// <summary>The Write button.</summary>
+    void ClickWrite();
+    /// <summary>A file row's or the verdict's tooltip; null for the review's own.</summary>
+    (string Title, string Text)? Tooltip(ReviewPanel.Part part, int index);
+}
+
+public sealed class ReviewAttributes(GH_Component owner) : GH_ComponentAttributes(owner)
 {
     /// <summary>Where the first grip sits below the card's top, the grips' spacing, and each parameter's name box.</summary>
     private const float ParamTop = 50, CompactTop = 26, ParamStep = 26, ParamHeight = 20, NameGap = 7, GripRadius = 3.5f;
 
-    private new ModelDiffComponent Owner => (ModelDiffComponent)base.Owner;
+    private IReviewHost Host => (IReviewHost)base.Owner;
 
     public ReviewPanel Panel { get; } = new();
 
@@ -48,7 +77,7 @@ public sealed class ReviewAttributes(ModelDiffComponent owner) : GH_ComponentAtt
 
     protected override void Layout()
     {
-        var size = Owner.Compact ? ModelDiffComponent.CompactSize : Owner.PanelSize;
+        var size = Host.Compact ? Host.CompactPanelSize : Host.PanelSize;
         var card = new RectangleF((float)Math.Round(Pivot.X), (float)Math.Round(Pivot.Y), size.Width, size.Height);
         var extent = card;
         Place(Owner.Params.Input, card, input: true, ref extent);
@@ -67,7 +96,7 @@ public sealed class ReviewAttributes(ModelDiffComponent owner) : GH_ComponentAtt
         for (int i = 0; i < ps.Count; i++)
         {
             var p = ps[i];
-            float y = card.Y + (Owner.Compact ? CompactTop : ParamTop) + i * ParamStep;
+            float y = card.Y + (Host.Compact ? CompactTop : ParamTop) + i * ParamStep;
             float name = global::Grasshopper.Kernel.GH_FontServer.StringWidth(p.NickName, NameFont) + NameGap + GripRadius + 2;
             var r = input ? new RectangleF(card.Left - name, y - ParamHeight / 2, name, ParamHeight)
                 : new RectangleF(card.Right, y - ParamHeight / 2, name, ParamHeight);
@@ -114,7 +143,7 @@ public sealed class ReviewAttributes(ModelDiffComponent owner) : GH_ComponentAtt
             zoom = (float)Math.Sqrt(m[0] * m[0] + m[1] * m[1]);
         }
         float scroll = Scroll;
-        Panel.Paint(graphics, Body, Owner.View with { Frame = FrameOf(Owner) }, ref scroll, hover, zoom);
+        Panel.Paint(graphics, Body, Host.View with { Frame = FrameOf((GH_Component)Owner) }, ref scroll, hover, zoom);
         RenderGrips(graphics, names: zoom >= ReviewPanel.DetailZoom);
         if (reveal && !Panel.Summary)
         {
@@ -136,7 +165,7 @@ public sealed class ReviewAttributes(ModelDiffComponent owner) : GH_ComponentAtt
     /// The state GH's capsule would show, for the card's border: an error or warning (with its message, shown in the
     /// card), selected, and faded when the component is disabled; and whether its preview is off.
     /// </summary>
-    public static ReviewPanel.Frame FrameOf(ModelDiffComponent c)
+    public static ReviewPanel.Frame FrameOf(GH_Component c)
     {
         var level = c.RuntimeMessageLevel;
         bool message = level is GH_RuntimeMessageLevel.Warning or GH_RuntimeMessageLevel.Error;
@@ -209,7 +238,8 @@ public sealed class ReviewAttributes(ModelDiffComponent owner) : GH_ComponentAtt
         var hit = HitAt(sender, e.CanvasLocation);
         // A row as painted. If the component solved since that paint (a new result, a new focus), the row under the
         // mouse may be another one now: the click only repaints, and the next click acts on what is shown.
-        if (hit.Row is not null && Panel.PaintedRevision != Owner.PanelRevision)
+        // So is a file row, and the Write button: what it would write is what was painted, or nothing.
+        if ((hit.Row is not null || hit.Part is Part.File or Part.Write or Part.Open) && Panel.PaintedRevision != Host.PanelRevision)
         {
             sender.Invalidate();
             return GH_ObjectResponse.Handled;
@@ -221,7 +251,7 @@ public sealed class ReviewAttributes(ModelDiffComponent owner) : GH_ComponentAtt
                 Owner.RecordUndoEvent("Resize Review");
                 drag = Drag.Resize;
                 dragFrom = e.CanvasLocation;
-                sizeFrom = Owner.PanelSize;
+                sizeFrom = Host.PanelSize;
                 return GH_ObjectResponse.Capture;
             case Part.Thumb:
                 drag = Drag.Thumb;
@@ -233,24 +263,40 @@ public sealed class ReviewAttributes(ModelDiffComponent owner) : GH_ComponentAtt
                 sender.Invalidate();
                 return GH_ObjectResponse.Handled;
             case Part.Chip:
-                Owner.ToggleFilter((RowFilter)hit.Index);
+                Host.ToggleFilter((RowFilter)hit.Index);
                 return GH_ObjectResponse.Handled;
             case Part.Tab:
                 Scroll = 0;
-                Owner.SetTab((ReviewTab)hit.Index);
+                Host.SetTab((ReviewTab)hit.Index);
                 return GH_ObjectResponse.Handled;
             case Part.Row when Row() is { } row:
-                Owner.Focus(row);
+                Host.Focus(row);
                 return GH_ObjectResponse.Handled;
             case Part.Zoom:
-                Owner.ZoomToFocus();
+                Host.ZoomToFocus();
                 return GH_ObjectResponse.Handled;
             case Part.Select:
-                Owner.SelectInRhino();
+                Host.SelectInRhino();
                 return GH_ObjectResponse.Handled;
             case Part.Prev or Part.Next:
                 reveal = true;
-                Owner.Move(hit.Part == Part.Next ? +1 : -1);
+                Host.Move(hit.Part == Part.Next ? +1 : -1);
+                sender.Invalidate();
+                return GH_ObjectResponse.Handled;
+            case Part.File:
+                Scroll = 0;
+                Host.OpenFile(hit.Index);
+                return GH_ObjectResponse.Handled;
+            case Part.Open:
+                Scroll = 0;
+                Host.OpenFile(-1);
+                return GH_ObjectResponse.Handled;
+            case Part.Back:
+                Scroll = 0;
+                Host.OpenFile(null);
+                return GH_ObjectResponse.Handled;
+            case Part.Write:
+                Host.ClickWrite();
                 sender.Invalidate();
                 return GH_ObjectResponse.Handled;
             default:
@@ -261,10 +307,10 @@ public sealed class ReviewAttributes(ModelDiffComponent owner) : GH_ComponentAtt
     public override GH_ObjectResponse RespondToMouseDoubleClick(GH_Canvas sender, GH_CanvasMouseEvent e)
     {
         var hit = HitAt(sender, e.CanvasLocation);
-        if (hit is { Part: Part.Row, Row: { } row } && Panel.PaintedRevision == Owner.PanelRevision)
+        if (hit is { Part: Part.Row, Row: { } row } && Panel.PaintedRevision == Host.PanelRevision)
         {
-            Owner.Focus(row);
-            Owner.ZoomToFocus();
+            Host.Focus(row);
+            Host.ZoomToFocus();
             return GH_ObjectResponse.Handled;
         }
         // Anywhere else in the panel a double-click does nothing, rather than open an editor.
@@ -276,7 +322,7 @@ public sealed class ReviewAttributes(ModelDiffComponent owner) : GH_ComponentAtt
         switch (drag)
         {
             case Drag.Resize:
-                Owner.PanelSize = new SizeF(sizeFrom.Width + e.CanvasX - dragFrom.X, sizeFrom.Height + e.CanvasY - dragFrom.Y);
+                Host.PanelSize = new SizeF(sizeFrom.Width + e.CanvasX - dragFrom.X, sizeFrom.Height + e.CanvasY - dragFrom.Y);
                 ExpireLayout();
                 sender.Refresh();
                 return GH_ObjectResponse.Handled;
@@ -306,7 +352,7 @@ public sealed class ReviewAttributes(ModelDiffComponent owner) : GH_ComponentAtt
     }
 
     public override bool IsTooltipRegion(PointF canvasPoint) =>
-        Body.Contains(canvasPoint) ? Panel.HitAt(canvasPoint).Part is Part.Row or Part.Verdict or Part.Select or Part.Message
+        Body.Contains(canvasPoint) ? Panel.HitAt(canvasPoint).Part is Part.Row or Part.Verdict or Part.Select or Part.Message or Part.File or Part.Write or Part.Auto
         : NameAt(canvasPoint) is not null || base.IsTooltipRegion(canvasPoint);
 
     /// <summary>The parameter whose name, outside the card, is under a canvas point.</summary>
@@ -322,7 +368,12 @@ public sealed class ReviewAttributes(ModelDiffComponent owner) : GH_ComponentAtt
             return;
         }
         var hit = Body.Contains(canvasPoint) ? Panel.HitAt(canvasPoint) : default;
-        var review = Owner.Review;
+        var review = Host.Review;
+        if (hit.Part != Part.None && Host.Tooltip(hit.Part, hit.Index) is { } own)
+        {
+            (e.Title, e.Text) = own;
+            return;
+        }
         switch (hit.Part)
         {
             case Part.Row when hit.Row is { } row:
@@ -331,9 +382,9 @@ public sealed class ReviewAttributes(ModelDiffComponent owner) : GH_ComponentAtt
                     Environment.NewLine + "Matched by " + row.Badge + ". Click to focus, double-click to zoom to it.";
                 return;
             case Part.Verdict:
-                e.Title = Owner.Verdict.Badge + (Owner.Verdict.Pass is bool pass ? " · Pass = " + (pass ? "true" : "false") : "");
-                e.Text = Owner.Stale ? "B is the open document and it changed after this diff, so the diff and its gate no longer describe it, and Pass is False. It clears when the diff is computed again."
-                    : review?.Gate is { } gate ? string.Join(Environment.NewLine, gate.Why) : Owner.Verdict.Text;
+                e.Title = Host.Verdict.Badge + (Host.Verdict.Pass is bool pass ? " · Pass = " + (pass ? "true" : "false") : "");
+                e.Text = Host.Stale ? "B is the open document and it changed after this diff, so the diff and its gate no longer describe it, and Pass is False. It clears when the diff is computed again."
+                    : review?.Gate is { } gate ? string.Join(Environment.NewLine, gate.Why) : Host.Verdict.Text;
                 return;
             case Part.Message:
                 e.Title = Owner.RuntimeMessageLevel.ToString();
@@ -341,7 +392,7 @@ public sealed class ReviewAttributes(ModelDiffComponent owner) : GH_ComponentAtt
                 return;
             case Part.Select:
                 e.Title = "Select in Rhino";
-                e.Text = Owner.BDocument is null ? "B is a file: there is nothing in the document to select." : "Selects the focused row's objects in the open document.";
+                e.Text = Host.BDocument is null ? "B is a file: there is nothing in the document to select." : "Selects the focused row's objects in the open document.";
                 return;
         }
         base.SetupTooltip(canvasPoint, e);
