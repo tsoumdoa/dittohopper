@@ -21,8 +21,13 @@ public static class DocumentChanges
     private static readonly Dictionary<uint, (string Units, double Tolerance, double Angle)> settings = [];
     private static bool started;
 
+    private static readonly HashSet<uint> closed = [];
+
     /// <summary>Raised after a change to a document is counted.</summary>
     public static event Action<RhinoDoc>? Changed;
+
+    /// <summary>Raised when a document closes, after it is recorded as closed (<see cref="IsClosed"/>).</summary>
+    public static event Action<RhinoDoc>? Closed;
 
     /// <summary>Subscribes once; later calls do nothing.</summary>
     public static void Start()
@@ -42,6 +47,7 @@ public static class DocumentChanges
         RhinoDoc.HatchPatternTableEvent += (_, e) => Note(e.Document);
         RhinoDoc.DimensionStyleTableEvent += (_, e) => Note(e.Document);
         RhinoDoc.InstanceDefinitionTableEvent += (_, e) => Note(e.Document);
+        RhinoDoc.CloseDocument += (_, e) => NoteClosed(e.Document);
         RhinoDoc.DocumentPropertiesChanged += (_, e) =>
         {
             // Only the settings a snapshot reads count: other document properties don't change a diff.
@@ -64,6 +70,19 @@ public static class DocumentChanges
         settings[sn] = Read(doc);
         Changed?.Invoke(doc);
     }
+
+    /// <summary>
+    /// Records that <paramref name="doc"/> is closing: a live snapshot of it no longer describes anything open. The
+    /// CloseDocument event calls it, while the document still exists; tests on headless documents call it themselves.
+    /// </summary>
+    public static void NoteClosed(RhinoDoc? doc)
+    {
+        if (doc is null || !closed.Add(doc.RuntimeSerialNumber)) return;
+        Closed?.Invoke(doc);
+    }
+
+    /// <summary>True once the document with this runtime serial number has closed (serial numbers are never reused).</summary>
+    public static bool IsClosed(uint serialNumber) => closed.Contains(serialNumber);
 
     private static (string, double, double) Read(RhinoDoc doc) =>
         (doc.ModelUnitSystem.ToString(), doc.ModelAbsoluteTolerance, doc.ModelAngleToleranceRadians);

@@ -89,12 +89,17 @@ public sealed class ReviewComponent : DittoComponent
     /// <summary>The diff under review: Model Diff's, or the same snapshots diffed again with this component's Scope.</summary>
     public DiffRun? Run { get; private set; }
 
-    /// <summary>The panel's size in canvas units, saved with the component; at least <see cref="MinimumSize"/>.</summary>
+    /// <summary>The panel's size in canvas units, saved with the component; finite, and at least <see cref="MinimumSize"/>.</summary>
     public SizeF PanelSize
     {
         get => size;
-        set => size = new SizeF(Math.Max(MinimumSize.Width, value.Width), Math.Max(MinimumSize.Height, value.Height));
+        set => size = new SizeF(Clamp(value.Width, MinimumSize.Width, DefaultSize.Width), Clamp(value.Height, MinimumSize.Height, DefaultSize.Height));
     }
+
+    /// <summary>The most the panel grows, in canvas units: far beyond any screen, short of breaking the layout's arithmetic.</summary>
+    public const float MaximumSide = 20000;
+
+    private static float Clamp(float v, float min, float fallback) => float.IsFinite(v) ? Math.Clamp(v, min, MaximumSide) : fallback;
 
     /// <summary>
     /// B is the open document and it changed since the review, or it has closed: the review no longer describes the
@@ -103,20 +108,58 @@ public sealed class ReviewComponent : DittoComponent
     public bool Stale => Run is { } run && (run.BOutOfDate || run.BDocumentClosed);
 
     /// <summary>The last action's note for the card: what Select in Rhino could not select, say.</summary>
-    public string? Status { get; private set; }
+    public string? Status
+    {
+        get => status;
+        private set
+        {
+            if (status == value) return;
+            status = value;
+            revision++;
+        }
+    }
 
-    public Verdict Verdict => Checklist.Verdict(Stale);
+    private string? status;
+    private int revision;
+
+    /// <summary>The verdict line; "No result" while Result is empty, whatever was reviewed before.</summary>
+    public Verdict Verdict => Run is null ? ReviewChecklist.NoResult : Checklist.Verdict(Stale);
 
     /// <summary>The open document that B is, live, or null when B is a file. Select in Rhino works only then.</summary>
     public RhinoDoc? BDocument => Run?.BDocument;
 
-    protected override void BeforeSolveInstance()
+    /// <summary>
+    /// Changes whenever what the panel shows changes: a solve, a tick, a chip, the tab, the focus, a note. A click on a
+    /// part painted under another revision is ignored, so it can never act on a row that has since moved.
+    /// </summary>
+    public int PanelRevision => unchecked(Checklist.Revision * 397 + revision);
+
+    /// <summary>What the panel paints: everything it reads from this component, in one place.</summary>
+    public ReviewPanel.View View => new(
+        Review, Checklist, Verdict,
+        Run is { } run ? $"{Source(run.Result.A.Source)} → {(run.B.DocumentSerialNumber is null ? Source(run.Result.B.Source) : "this document")}" : "",
+        BDocument is not null, Status, PanelRevision);
+
+    private static string Source(string s) => string.IsNullOrEmpty(s) ? "(unnamed)" : s;
+
+    /// <summary>
+    /// Runs on every expiry. The last result stays shown until the solve that follows (so a stale review keeps saying
+    /// so), unless Result has nothing connected or stored: then nothing will be solved, and it goes now.
+    /// </summary>
+    public override void ClearData()
     {
-        Message = null;
-        base.BeforeSolveInstance();
+        revision++;
+        if (Params.Input.Count > 0 && Params.Input[0] is GH_PersistentParam<global::Grasshopper.Kernel.Types.IGH_Goo> { SourceCount: 0 } result
+            && result.PersistentData.IsEmpty)
+            Forget();
+        base.ClearData();
     }
 
-    protected override void SolveInstance(IGH_DataAccess da)
+    /// <summary>
+    /// Drops the last result: its verdict, Ok and preview. The ticks stay in <see cref="Checklist"/>, for when a result
+    /// comes back.
+    /// </summary>
+    private void Forget()
     {
         Run = null;
         lastOk = false;
@@ -124,33 +167,57 @@ public sealed class ReviewComponent : DittoComponent
         ghostLines = [];
         ghostThin = [];
         focusBox = BoundingBox.Empty;
+        revision++;
+    }
+
+    protected override void BeforeSolveInstance()
+    {
+        Message = null;
+        solved = null;
+        base.BeforeSolveInstance();
+    }
+
+    /// <summary>A solve that reviewed nothing (Result empty, or not a result) leaves nothing of the last one shown.</summary>
+    protected override void AfterSolveInstance()
+    {
+        if (solved is null) Forget();
+        base.AfterSolveInstance();
+    }
+
+    /// <summary>The run this solve reviewed; null until (or unless) it reviews one.</summary>
+    private DiffRun? solved;
+
+    protected override void SolveInstance(IGH_DataAccess da)
+    {
+        // One Review shows one result. Further items (or branches) get no output, and nothing of theirs reaches the
+        // checklist, the watch or Ok.
+        if (da.Iteration > 0) return;
+        Forget();
         da.SetData(2, false);
+        int items = Params.Input[0].VolatileDataCount;
+        if (items > 1)
+            AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, $"Review shows one result; this input has {items}. Showing the first.");
         var source = Input<DiffRun>(da, 0, "a Model Diff Result");
-        if (source is null)
-        {
-            Watch(null);
-            return;
-        }
-        string scope = string.Join(", ", new LayerPatterns(Texts(da, 1)).Text);
-        var gatePatterns = new LayerPatterns(Texts(da, 2));
-        string gate = string.Join(", ", gatePatterns.Text);
+        if (source is null) return;
+        var scope = new LayerPatterns(Texts(da, 1));
+        var gate = new LayerPatterns(Texts(da, 2));
         DiffRun run;
         try
         {
-            run = Scoped(source, scope);
+            run = Scoped(source, scope.Text);
         }
         catch (Exception ex) when (ex is InvalidDataException or ArgumentException or ObjectDisposedException)
         {
             AddRuntimeMessage(GH_RuntimeMessageLevel.Error, ex.Message);
             return;
         }
-        var review = Built(run, gate);
+        var review = Built(run, gate.Text);
         if (!ReferenceEquals(Checklist.Review, review) && Checklist.Attach(review) is int cleared and > 0)
             AddRuntimeMessage(GH_RuntimeMessageLevel.Remark,
-                $"{Describe.Plural(cleared, "tick")} cleared: {(cleared == 1 ? "its change is" : "their changes are")} different now, or gone.");
-        Run = run;
+                $"{Describe.Plural(cleared, "ticked change")} cleared: {(cleared == 1 ? "it is" : "they are")} different now, or gone.");
+        Run = solved = run;
         Watch(run);
-        if (!gatePatterns.MatchesAll && Gate.Unmatched(run, gatePatterns) is { Count: > 0 } unmatched)
+        if (!gate.MatchesAll && Gate.Unmatched(run, gate) is { Count: > 0 } unmatched)
             AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, $"No layer in A or B matches {string.Join(", ", unmatched)}.");
         if (run.BDocumentClosed)
             AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, "B's document was closed, so this review is out of date. Diff the model again.");
@@ -170,21 +237,27 @@ public sealed class ReviewComponent : DittoComponent
         Message = lastOk ? "Ok" : null;
     }
 
-    /// <summary>Diffs the snapshots again when this component's Scope differs from the result's; cached per result and scope.</summary>
-    private DiffRun Scoped(DiffRun source, string scope)
+    /// <summary>
+    /// Diffs the snapshots again when this component's Scope differs from the result's; cached per result and scope.
+    /// Each Scope item is one pattern, so a layer name with a comma in it still matches literally.
+    /// </summary>
+    private DiffRun Scoped(DiffRun source, IReadOnlyList<string> scope)
     {
-        if (scope.Length == 0 || string.Equals(scope, source.Result.Settings.ScopeGlob?.Trim(), StringComparison.Ordinal)) return source;
-        if (scoped is { } c && ReferenceEquals(c.Source, source) && c.Scope == scope) return c.Run;
-        var run = new DiffRun(RhinoDiff.Diff(source.A, source.B, source.Result.Settings with { ScopeGlob = scope }), source.A, source.B);
-        scoped = (source, scope, run);
+        if (scope.Count == 0 || scope.SequenceEqual(source.Result.Settings.ScopePatterns, StringComparer.Ordinal)) return source;
+        string key = string.Join("\n", scope);
+        if (scoped is { } c && ReferenceEquals(c.Source, source) && c.Scope == key) return c.Run;
+        var settings = source.Result.Settings with { ScopeGlob = null, ScopeGlobs = [.. scope] };
+        var run = new DiffRun(RhinoDiff.Diff(source.A, source.B, settings), source.A, source.B);
+        scoped = (source, key, run);
         return run;
     }
 
-    private Review Built(DiffRun run, string gate)
+    private Review Built(DiffRun run, IReadOnlyList<string> gate)
     {
-        if (built is { } c && ReferenceEquals(c.Run, run) && c.Gate == gate) return c.Review;
+        string key = string.Join("\n", gate);
+        if (built is { } c && ReferenceEquals(c.Run, run) && c.Gate == key) return c.Review;
         var review = Core.Review.Build(run, gate);
-        built = (run, gate, review);
+        built = (run, key, review);
         return review;
     }
 
@@ -232,6 +305,8 @@ public sealed class ReviewComponent : DittoComponent
     public IReadOnlyList<DiffScene.Item> FocusItems => focusItems;
 
     // ---- Actions from the panel. Each expires only this component, or only redraws the canvas. ----
+    // Ticks and resizing are recorded for undo and mark the file modified. Tab, chips, focus and scrolling are view
+    // state, like a GH Panel's scroll: saved with the next save, deliberately without making the file dirty.
 
     public void ToggleTick(ReviewRow row)
     {
@@ -298,7 +373,7 @@ public sealed class ReviewComponent : DittoComponent
     /// <summary>Selects the focused row's objects in the document; only when B is the open document, since removed objects aren't in it.</summary>
     public int SelectInRhino()
     {
-        if (Checklist.Focused is not { } row) return 0;
+        if (Run is null || Checklist.Focused is not { } row) return 0;
         if (BDocument is not { } doc)
         {
             Status = "B is a file, so there is nothing in the document to select.";
@@ -324,48 +399,89 @@ public sealed class ReviewComponent : DittoComponent
     {
         uint? sn = run?.B.DocumentSerialNumber;
         if (sn == watched) return;
-        if (watched is not null) DocumentChanges.Changed -= OnDocumentChanged;
+        if (watched is not null)
+        {
+            DocumentChanges.Changed -= OnDocumentChanged;
+            DocumentChanges.Closed -= OnDocumentChanged;
+        }
         watched = sn;
         if (sn is null) return;
         DocumentChanges.Start();
         DocumentChanges.Changed += OnDocumentChanged;
+        DocumentChanges.Closed += OnDocumentChanged;
     }
 
     /// <summary>
-    /// B's document changed after the review: redraw the panel (it reads <see cref="Stale"/> live) and solve this
-    /// component again, so Ok turns False at once even if the snapshot upstream is held back.
+    /// B's document changed or closed after the review: redraw the panel (it reads <see cref="Stale"/> live) and expire
+    /// this component, so Ok turns False on the next solution, whichever triggers it, even when the snapshot upstream is
+    /// held back.
     /// </summary>
     private void OnDocumentChanged(RhinoDoc doc)
     {
-        if (doc.RuntimeSerialNumber != watched || Run is null || Locked) return;
+        if (doc.RuntimeSerialNumber != watched) return;
         global::Grasshopper.Instances.InvalidateCanvas();
-        // Only a True Ok needs a new solve: the other outputs don't depend on it.
-        if (lastOk && Stale) OnPingDocument()?.ScheduleSolution(5, _ => ExpireSolution(false));
+        ExpireIfStale();
+    }
+
+    /// <summary>
+    /// When the last solve output a True Ok that no longer holds, expires this component now (or right after the
+    /// solution in progress) and asks for a solution. The other outputs don't depend on staleness.
+    /// </summary>
+    private void ExpireIfStale()
+    {
+        if (!lastOk || !Stale || Locked || OnPingDocument() is not { } doc) return;
+        if (doc.SolutionState == GH_ProcessStep.Process)
+        {
+            doc.ScheduleSolution(5, _ => ExpireSolution(false));
+            return;
+        }
+        ExpireSolution(false);
+        doc.ScheduleSolution(5);
+    }
+
+    public override void AddedToDocument(GH_Document document)
+    {
+        document.SolutionStart += OnSolutionStart;
+        base.AddedToDocument(document);
     }
 
     public override void RemovedFromDocument(GH_Document document)
     {
+        document.SolutionStart -= OnSolutionStart;
         Watch(null);
         scoped = null;
         built = null;
         base.RemovedFromDocument(document);
     }
 
+    /// <summary>A safety net: any solution of this definition first re-checks a True Ok against B's document.</summary>
+    private void OnSolutionStart(object sender, GH_SolutionEventArgs e)
+    {
+        if (lastOk && Stale && !Locked) ExpireSolution(false);
+    }
+
     public override void DocumentContextChanged(GH_Document document, GH_DocumentContext context)
     {
         if (context is GH_DocumentContext.Close or GH_DocumentContext.Unloaded) Watch(null);
-        else if (context == GH_DocumentContext.Loaded && Run is not null) Watch(Run);
+        else if (context == GH_DocumentContext.Loaded && Run is not null)
+        {
+            // Edits (or a close) while this definition was in the background weren't heard: check now.
+            Watch(Run);
+            global::Grasshopper.Instances.InvalidateCanvas();
+            ExpireIfStale();
+        }
         base.DocumentContextChanged(document, context);
     }
 
-    // ---- Preview: the focused row only. ----
+    // ---- Preview: the focused row only, and nothing when the component's preview is off. ----
 
     public override bool IsPreviewCapable => true;
 
-    public override BoundingBox ClippingBox => focusBox;
+    public override BoundingBox ClippingBox => Hidden ? BoundingBox.Empty : focusBox;
 
     public override void DrawViewportMeshes(IGH_PreviewArgs args)
     {
+        if (Hidden) return;
         foreach (var item in focusItems)
             if (item.Status != SceneStatus.Previous)
                 DiffScene.DrawShaded(args.Display, item, DiffScene.ColorOf(item.Status), item.Status == SceneStatus.Removed ? 0.7 : 0.5);
@@ -373,6 +489,7 @@ public sealed class ReviewComponent : DittoComponent
 
     public override void DrawViewportWires(IGH_PreviewArgs args)
     {
+        if (Hidden) return;
         int bold = Attributes.Selected ? 4 : 3;
         var ghost = Color.FromArgb(210, DiffScene.Removed);
         foreach (var item in focusItems)
@@ -386,48 +503,84 @@ public sealed class ReviewComponent : DittoComponent
 
     private const string Chunk = "DittoReview";
 
+    /// <summary>The saved state's format. 1 (never released) stored whole-row ticks, which are not carried over.</summary>
+    public const int SavedVersion = 2;
+
     public override bool Write(GH_IWriter writer)
     {
         var chunk = writer.CreateChunk(Chunk);
-        chunk.SetInt32("Version", 1);
+        chunk.SetInt32("Version", SavedVersion);
         chunk.SetSingle("Width", PanelSize.Width);
         chunk.SetSingle("Height", PanelSize.Height);
         chunk.SetInt32("Tab", (int)Checklist.Tab);
         chunk.SetString("Hidden", string.Join(",", Checklist.Hidden.Order()));
         if (Checklist.FocusKey is { } focus) chunk.SetString("Focus", focus);
-        var ticks = Checklist.Ticks.OrderBy(t => t.Key, StringComparer.Ordinal).ToList();
-        chunk.SetInt32("TickCount", ticks.Count);
-        for (int i = 0; i < ticks.Count; i++)
+        int i = 0;
+        foreach (var (key, print) in Checklist.Ticks.OrderBy(t => t.Key, StringComparer.Ordinal))
         {
-            chunk.SetString("TickRow", i, ticks[i].Key);
-            chunk.SetString("TickChange", i, ticks[i].Value);
+            chunk.SetString("AckKey", i, key);
+            chunk.SetString("AckPrint", i, print);
+            i++;
         }
         return base.Write(writer);
     }
 
     public override bool Read(GH_IReader reader)
     {
-        if (reader.FindChunk(Chunk) is { } chunk)
-        {
-            float w = DefaultSize.Width, h = DefaultSize.Height;
-            chunk.TryGetSingle("Width", ref w);
-            chunk.TryGetSingle("Height", ref h);
-            PanelSize = new SizeF(w, h);
-            int tab = 0, count = 0;
-            chunk.TryGetInt32("Tab", ref tab);
-            chunk.TryGetInt32("TickCount", ref count);
-            string hidden = "", focus = "";
-            chunk.TryGetString("Hidden", ref hidden);
-            chunk.TryGetString("Focus", ref focus);
-            var ticks = new List<KeyValuePair<string, string>>();
-            for (int i = 0; i < count; i++)
-                if (chunk.ItemExists("TickRow", i) && chunk.ItemExists("TickChange", i))
-                    ticks.Add(new(chunk.GetString("TickRow", i), chunk.GetString("TickChange", i)));
-            var filters = hidden.Split(',', StringSplitOptions.RemoveEmptyEntries)
-                .Select(f => Enum.TryParse<RowFilter>(f, out var x) ? x : (RowFilter?)null).OfType<RowFilter>();
-            Checklist.Restore(ticks, filters, Enum.IsDefined(typeof(ReviewTab), tab) ? (ReviewTab)tab : ReviewTab.Changes, focus);
-            Attributes?.ExpireLayout();
-        }
+        var saved = SavedState.Read(reader.FindChunk(Chunk));
+        PanelSize = saved.Size;
+        Checklist.Restore(saved.Ticks, saved.Hidden, saved.Tab, saved.Focus);
+        Attributes?.ExpireLayout();
         return base.Read(reader);
+    }
+}
+
+/// <summary>
+/// The Review component's saved state, read defensively: a missing, newer, older or corrupt chunk loads as defaults
+/// (or whatever of it is sound) and never throws. Items are read by their stored type, and only the items actually in
+/// the chunk are iterated, whatever count it claims.
+/// </summary>
+public sealed record SavedState(SizeF Size, ReviewTab Tab, IReadOnlyList<RowFilter> Hidden, string? Focus, IReadOnlyList<KeyValuePair<string, string>> Ticks)
+{
+    public static SavedState Defaults => new(ReviewComponent.DefaultSize, ReviewTab.Changes, [], null, []);
+
+    public static SavedState Read(GH_IReader? chunk)
+    {
+        if (chunk is null) return Defaults;
+        try
+        {
+            var items = chunk.Items ?? [];
+            GH_IO.Types.GH_Item? Find(string name) => items.FirstOrDefault(x => x is not null && x.Name == name && x.Index <= 0);
+            int version = Find("Version") is { Type: GH_IO.Types.GH_Types.gh_int32 } v ? v._int32 : 0;
+            float Single(string name, float fallback) => Find(name) is { Type: GH_IO.Types.GH_Types.gh_single } x && float.IsFinite(x._single) ? x._single : fallback;
+            string? Text(string name) => Find(name) is { Type: GH_IO.Types.GH_Types.gh_string } x ? x._string : null;
+
+            var size = new SizeF(Single("Width", ReviewComponent.DefaultSize.Width), Single("Height", ReviewComponent.DefaultSize.Height));
+            var tab = Find("Tab") is { Type: GH_IO.Types.GH_Types.gh_int32 } t && Enum.IsDefined(typeof(ReviewTab), t._int32) ? (ReviewTab)t._int32 : ReviewTab.Changes;
+            var hidden = (Text("Hidden") ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries)
+                .Select(f => Enum.TryParse<RowFilter>(f, out var x) && Enum.IsDefined(x) ? x : (RowFilter?)null).OfType<RowFilter>().Distinct().ToList();
+            string? focus = Text("Focus");
+
+            // Ticks only in the format this build writes: anything else would never match a member anyway.
+            var ticks = new List<KeyValuePair<string, string>>();
+            if (version == ReviewComponent.SavedVersion)
+            {
+                var keys = new Dictionary<int, string>();
+                var prints = new Dictionary<int, string>();
+                foreach (var item in items)
+                {
+                    if (item is not { Type: GH_IO.Types.GH_Types.gh_string } || item._string is not { Length: > 0 } text) continue;
+                    if (item.Name == "AckKey") keys[item.Index] = text;
+                    else if (item.Name == "AckPrint") prints[item.Index] = text;
+                }
+                foreach (var (index, key) in keys.OrderBy(k => k.Key))
+                    if (prints.TryGetValue(index, out var print)) ticks.Add(new(key, print));
+            }
+            return new SavedState(size, tab, hidden, focus, ticks);
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            return Defaults;
+        }
     }
 }

@@ -43,9 +43,15 @@ finally { Remove-Item Env:DITTOHOPPER_RHINO_TESTS -ErrorAction SilentlyContinue 
 `ReviewComponentTests` solves the Review component on generated pairs: its groups and outputs, Changes falling back
 to the visible rows when nothing is ticked (and Diff Filter taking it), Ok with a gate, ticks and needs-a-look rows,
 Ok turning False on a stale review of the open document while the result is held back, ticks, chips, tab, focus and
-size through a saved and reopened `.gh` file (a changed change comes back unticked), and the panel's hit regions at
-several zooms. Headless documents raise no `RhinoDoc` events, so those tests count a change themselves
+size through a saved and reopened `.gh` file (a changed change comes back unticked), the panel's hit regions at
+several zooms, and the review fixes: a held True Ok turning False by itself when live B changes, closes or changed
+while the definition was unloaded (no test step expires the Review); one result per Review; a click on a row painted
+before a new result being ignored; malformed saved state loading as defaults; an empty Result clearing the verdict and
+preview but keeping the ticks. Headless documents raise no `RhinoDoc` events, so those tests count a change themselves
 (`DocumentChanges.Note`); the screenshot run checks the real events.
+
+`PanelPerformanceTests` always runs: it paints a 5,000-row review without Rhino and bounds the cost of a warm repaint
+(the layout is kept, only visible rows are drawn).
 
 `PrivacyTests` always runs: it reads the shipped assemblies' metadata and fails on any networking reference, on reading
 the user's or machine's name, or on starting a process.

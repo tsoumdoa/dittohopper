@@ -76,6 +76,7 @@
       "b": "00000000-0000-0000-0000-000000000002",
       "level": "edited",
       "detail": "1 of 7 control points moved: #2 by 50 mm",
+      "summary": "1 of 7 control points moved 50 mm in Z",
       "maxDeviation": 50,
       "movedIndices": [
         2
@@ -86,6 +87,7 @@
       "b": "00000000-0000-0000-0000-000000000003",
       "level": "edited",
       "detail": "1 of 16 control points moved: #5 by 50 mm",
+      "summary": "1 of 16 control points moved 50 mm in Z",
       "maxDeviation": 50,
       "movedIndices": [
         5

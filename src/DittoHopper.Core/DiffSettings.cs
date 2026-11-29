@@ -1,3 +1,5 @@
+using System.Text.Json.Serialization;
+
 namespace DittoHopper.Core;
 
 public sealed record DiffSettings
@@ -34,6 +36,22 @@ public sealed record DiffSettings
     /// character, case ignored). Changes on other layers are flagged <see cref="Detectors.OutsideScope"/>. Null = no scope.
     /// </summary>
     public string? ScopeGlob { get; init; }
+
+    /// <summary>
+    /// Several "I meant to change" patterns, any of which puts a layer in scope; when set, they replace
+    /// <see cref="ScopeGlob"/>. Each item is one glob, so a layer name with a comma in it still matches literally.
+    /// </summary>
+    public IReadOnlyList<string>? ScopeGlobs { get; init; }
+
+    /// <summary>The scope's patterns, blanks removed: <see cref="ScopeGlobs"/> when given, else <see cref="ScopeGlob"/>.</summary>
+    [JsonIgnore]
+    public IReadOnlyList<string> ScopePatterns =>
+        ScopeGlobs is { } many ? [.. many.Where(p => !string.IsNullOrWhiteSpace(p)).Select(p => p.Trim())]
+        : string.IsNullOrWhiteSpace(ScopeGlob) ? [] : [ScopeGlob.Trim()];
+
+    /// <summary>The scope for display, "Facade::*, Site"; null without one.</summary>
+    [JsonIgnore]
+    public string? ScopeText => ScopePatterns is { Count: > 0 } p ? string.Join(", ", p) : null;
 
     public PropertyToggles Toggles { get; init; } = new();
 }

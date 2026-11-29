@@ -36,7 +36,7 @@ public sealed class DiffSettingsComponent : DittoComponent
         p.AddTextParameter("Scope", "Scope",
             "I meant to change: a layer pattern such as Facade::* (every layer under Facade). Changes on any other layer are " +
             "flagged outside-scope and come first, and the summary says what changed outside it. * matches any text, :: " +
-            "included; ? one character; case is ignored. Several, separated by commas: any of them. Empty: no scope.",
+            "included; ? one character; case is ignored. Empty: no scope.",
             GH_ParamAccess.item);
         p[3].Optional = true;
     }

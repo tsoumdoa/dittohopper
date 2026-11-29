@@ -75,25 +75,18 @@ public static class LayerGlob
 {
     /// <summary>
     /// True when the full layer path (e.g. <c>Facade::Panels</c>) matches the glob: <c>*</c> is any text, including
-    /// <c>::</c>, <c>?</c> is one character, and case is ignored. Several patterns separated by commas or semicolons
-    /// match when any of them does.
+    /// <c>::</c>, <c>?</c> is one character, and case is ignored.
     /// </summary>
     public static bool IsMatch(string glob, string path) => Compile(glob)(path);
 
-    /// <summary>The patterns in a glob: split on commas and semicolons, trimmed, blanks dropped.</summary>
-    public static IReadOnlyList<string> Patterns(string glob) =>
-        glob.Split([',', ';'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-
     internal static Func<string, bool> Compile(string glob)
     {
-        var patterns = Patterns(glob).Select(p => "^" + string.Concat(p.Select(c => c switch
+        string pattern = "^" + string.Concat(glob.Trim().Select(c => c switch
         {
             '*' => ".*",
             '?' => ".",
             _ => Regex.Escape(c.ToString()),
-        })) + "$").ToList();
-        if (patterns.Count == 0) return _ => false;
-        string pattern = patterns.Count == 1 ? patterns[0] : "(?:" + string.Join("|", patterns) + ")";
+        })) + "$";
         return new Regex(pattern, RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Singleline).IsMatch;
     }
 }
@@ -123,8 +116,11 @@ internal sealed class Flagger
         foreach (var e in ctx.Layers.Entries) layerBToA[e.B] = e.A;
         foreach (var (a, split) in ctx.Splits)
             foreach (var (b, _) in split.Targets) layerBToA.TryAdd(b, a);
-        if (!string.IsNullOrWhiteSpace(ctx.Settings.ScopeGlob))
-            inScope = LayerGlob.Compile(ctx.Settings.ScopeGlob);
+        if (ctx.Settings.ScopePatterns is { Count: > 0 } scope)
+        {
+            var globs = scope.Select(LayerGlob.Compile).ToList();
+            inScope = path => globs.Any(g => g(path));
+        }
     }
 
     public IEnumerable<string> ForRow(ChangeRow row)

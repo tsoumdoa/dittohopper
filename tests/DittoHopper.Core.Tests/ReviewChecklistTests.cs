@@ -12,7 +12,7 @@ public class ReviewChecklistTests
     {
         var (a, b) = ReviewModelTests.Revision(nudge, removePanel);
         var (ma, mb) = (a.Build(), b.Build());
-        return Review.Build(new DiffIndex(ModelDiff.Diff(ma, mb, settings ?? Scoped), ma, mb), gate);
+        return Review.Build(new DiffIndex(ModelDiff.Diff(ma, mb, settings ?? Scoped), ma, mb), gate is null ? null : [gate]);
     }
 
     private static ReviewRow Row(ReviewChecklist c, string name) => c.Review!.Rows.Single(r => r.Name == name);
@@ -32,7 +32,7 @@ public class ReviewChecklistTests
         Assert.Equal(2, c.Ticked);
 
         // A scope that takes Grid in: Grid-C's flags and group change, but not its change.
-        Assert.Equal(0, c.Attach(Build(new DiffSettings { ScopeGlob = "Facade::*, Grid, Default" })));
+        Assert.Equal(0, c.Attach(Build(new DiffSettings { ScopeGlobs = ["Facade::*", "Grid", "Default"] })));
         var grid = Row(c, "Grid-C");
         Assert.DoesNotContain("Outside scope", grid.Flags);
         Assert.True(c.IsTicked(grid));
@@ -186,16 +186,108 @@ public class ReviewChecklistTests
     }
 
     [Fact]
-    public void AScopeOfSeveralPatternsMatchesAnyOfThem()
+    public void AScopeOfSeveralPatternsMatchesAnyOfThemAndACommaIsPartOfAName()
     {
-        Assert.True(LayerGlob.IsMatch("Facade::*, Grid", "Grid"));
-        Assert.True(LayerGlob.IsMatch("Facade::*; Grid", "facade::panels"));
-        Assert.False(LayerGlob.IsMatch("Facade::*, Grid", "Default"));
-        Assert.Equal(["A", "B::*"], new LayerPatterns(["A, B::*", " "]).Text);
+        // One pattern per item: a comma is a character of a layer name, never a separator.
+        Assert.True(LayerGlob.IsMatch("Facade, East", "Facade, East"));
+        Assert.False(LayerGlob.IsMatch("Facade, East", "Facade"));
+        Assert.Equal(["Facade, East", "B::*"], new LayerPatterns(["Facade, East", " ", "B::*"]).Text);
 
         // Grid-C moved from Grid to Default: in scope only when both layers are.
-        var review = Build(new DiffSettings { ScopeGlob = "Facade::*, Grid, Default" });
+        var settings = new DiffSettings { ScopeGlobs = ["Facade::*", "Grid", "Default"] };
+        Assert.Equal("Facade::*, Grid, Default", settings.ScopeText);
+        var review = Build(settings);
         Assert.DoesNotContain("Outside scope", review.Rows.Single(r => r.Name == "Grid-C").Flags);
         Assert.Contains("Outside scope", Build().Rows.Single(r => r.Name == "Grid-C").Flags);
+        Assert.Equal("In scope · Facade::*, Grid, Default", review.Groups.Last().Label);
+    }
+
+    /// <summary>
+    /// An object added outside the scope, ticked, then edited in place (same GUID, same layer, new geometry): the tick
+    /// was for the object as it was, so it clears, and Ok with it.
+    /// </summary>
+    [Fact]
+    public void ATickOnAnAddedObjectClearsWhenItsGeometryChangesInPlace()
+    {
+        static Review Revision(ulong hash)
+        {
+            var a = new SnapshotBuilder();
+            var grid = a.Layer("Grid");
+            a.Layer("Facade");
+            a.Object(grid, o => o with { Name = "Grid-A" });
+            var b = a.Clone();
+            b.Object(grid, o => o with { Name = "Grid-X" }, hash: hash);
+            var (ma, mb) = (a.Build(), b.Build());
+            return Review.Build(new DiffIndex(ModelDiff.Diff(ma, mb, Scoped), ma, mb));
+        }
+        var c = new ReviewChecklist();
+        c.Attach(Revision(0x111));
+        var added = Row(c, "Grid-X");
+        Assert.Equal(ReviewStatus.Added, added.Status);
+        Assert.Equal(ReviewGroupKind.NeedsLook, added.Group);
+        c.SetTicked(added, true);
+        Assert.True(c.Verdict(false).Ok);
+
+        Assert.Equal(0, c.Attach(Revision(0x111)));
+        Assert.True(c.IsTicked(Row(c, "Grid-X")));
+
+        Assert.Equal(1, c.Attach(Revision(0x222)));
+        Assert.False(c.IsTicked(Row(c, "Grid-X")));
+        Assert.False(c.Verdict(false).Ok);
+    }
+
+    /// <summary>
+    /// Two objects on two layers got the same edit: one row. A scope that takes only one layer in splits it into two
+    /// rows by their flags; both stay ticked, since each object's change was acknowledged.
+    /// </summary>
+    [Fact]
+    public void ATickSurvivesAScopeThatSplitsItsRow()
+    {
+        var a = new SnapshotBuilder();
+        var east = a.Layer("East");
+        var west = a.Layer("West");
+        var e = a.Object(east, o => o with { Name = "Door" });
+        var w = a.Object(west, o => o with { Name = "Door" });
+        var b = a.Clone();
+        b.Edit(e, o => o with { Color = new Sourced<int>(Fixtures.Red, ValueSource.ByObject) });
+        b.Edit(w, o => o with { Color = new Sourced<int>(Fixtures.Red, ValueSource.ByObject) });
+        var (ma, mb) = (a.Build(), b.Build());
+        Review Diff(DiffSettings s) => Review.Build(new DiffIndex(ModelDiff.Diff(ma, mb, s), ma, mb));
+
+        var c = new ReviewChecklist();
+        c.Attach(Diff(new DiffSettings()));
+        var row = Assert.Single(c.Review!.Rows);
+        Assert.Equal(2, row.Objects.Count);
+        c.SetTicked(row, true);
+
+        Assert.Equal(0, c.Attach(Diff(new DiffSettings { ScopeGlob = "East" })));
+        Assert.Equal(2, c.Review!.Rows.Count);
+        Assert.All(c.Review.Rows, r => Assert.True(c.IsTicked(r), r.Description));
+
+        // Unticking one of the two withdraws only its object: back on one row, it reads unticked.
+        c.SetTicked(c.Review.Rows.Single(r => r.Layer == "West"), false);
+        c.Attach(Diff(new DiffSettings()));
+        Assert.False(c.IsTicked(Assert.Single(c.Review!.Rows)));
+    }
+
+    [Fact]
+    public void EveryChangeToWhatIsShownMovesTheRevision()
+    {
+        var c = new ReviewChecklist();
+        int r0 = c.Revision;
+        c.Attach(Build());
+        int r1 = c.Revision;
+        c.SetTicked(c.Review!.Rows[0], true);
+        int r2 = c.Revision;
+        c.ToggleFilter(RowFilter.Added);
+        int r3 = c.Revision;
+        c.Focus(c.Review.Rows[1]);
+        int r4 = c.Revision;
+        c.Tab = ReviewTab.Unchanged;
+        int r5 = c.Revision;
+        c.Detach();
+        Assert.True(r0 < r1 && r1 < r2 && r2 < r3 && r3 < r4 && r4 < r5 && r5 < c.Revision);
+        Assert.Null(c.Review);
+        Assert.Single(c.Ticks); // kept for when the result comes back
     }
 }

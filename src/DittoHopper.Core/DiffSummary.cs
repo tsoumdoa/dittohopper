@@ -27,9 +27,8 @@ public static class DiffSummary
         var look = r.ChangeSets.Where(s => s.NeedsLook && s.Change?.Property != PropertyKind.Pairing).ToList();
         int pairings = r.Matches.Count(m => m.NeedsReview);
         string review = pairings == 0 ? "" : pairings == 1 ? " 1 pairing needs review." : $" {Number(pairings)} pairings need review.";
-        if (r.Settings.ScopeGlob is { } scope && !string.IsNullOrWhiteSpace(scope))
+        if (r.Settings.ScopeText is { } scope)
         {
-            scope = scope.Trim();
             var outside = look.Where(s => s.Flags.Contains(Detectors.OutsideScope)).ToList();
             var outsideEvents = r.TableEvents.Where(e => e.NeedsLook && e.Flags.Contains(Detectors.OutsideScope)).ToList();
             int layerEvents = outsideEvents.Count(e => e.Table == TableKind.Layer);

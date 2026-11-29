@@ -58,6 +58,8 @@ public sealed class ComponentTests(RhinoHost host, ITestOutputHelper output)
         var info = new AssemblyInfo();
         Assert.Equal(new Guid("e59805d1-fcad-4d4f-b916-57b439bf9d91"), info.Id);
         Assert.Equal(new Size(24, 24), info.Icon.Size);
+        // The library version Grasshopper (and Yak) read is the release version, pre-release tag included.
+        Assert.Equal(System.Diagnostics.FileVersionInfo.GetVersionInfo(typeof(AssemblyInfo).Assembly.Location).ProductVersion, info.Version);
         Assert.Equal(GH_LoadingInstruction.Proceed, new DittoHopperPriority().PriorityLoad());
     });
 

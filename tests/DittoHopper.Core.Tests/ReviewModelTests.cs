@@ -41,7 +41,7 @@ public class ReviewModelTests
         return (a, b);
     }
 
-    private static Review Build(DiffSettings? settings = null, string? gate = null)
+    private static Review Build(DiffSettings? settings = null, params string[] gate)
     {
         var (a, b) = Revision();
         var (ma, mb) = (a.Build(), b.Build());
@@ -87,18 +87,23 @@ public class ReviewModelTests
 
         Assert.Equal(ReviewStatus.Modified, grid.Status);
         Assert.Equal("Layer Grid → Default", grid.Description);
+        Assert.Equal("Default", grid.Layer);
         Assert.Equal(["Default layer", "Outside scope"], grid.Flags);
         Assert.Equal("key", grid.Badge); // names are unique on both sides: matching pass 1
 
         var nudge = review.Rows.Single(r => r.Name == "C-08");
         Assert.Contains("Tiny nudge", nudge.Flags);
         Assert.StartsWith("Moved 0.05 mm in X", nudge.Description);
-        Assert.EndsWith(" · Structure::Columns", nudge.Description);
+        // The layer is the row's Layer, shown beside the description, so the description doesn't repeat it.
+        Assert.DoesNotContain("Structure::Columns", nudge.Description);
+        Assert.Equal("Structure::Columns", nudge.Layer);
 
         var removed = review.Rows.Single(r => r.Status == ReviewStatus.Removed);
-        Assert.Equal("1 object removed from Facade::Panels", removed.Description);
+        Assert.Equal("1 object removed", removed.Description);
+        Assert.Equal("Facade::Panels", removed.Layer);
         Assert.Equal("—", removed.Badge);
-        Assert.Equal("1 object added on Facade::Panels", review.Rows.Single(r => r.Status == ReviewStatus.Added).Description);
+        Assert.Equal("1 object added", review.Rows.Single(r => r.Status == ReviewStatus.Added).Description);
+        Assert.Equal("layer table", review.Rows.Single(r => r.Status == ReviewStatus.Event).Layer);
     }
 
     [Fact]
@@ -187,7 +192,7 @@ public class ReviewModelTests
         Assert.Equal("Structure::*", structure.Layers);
         Assert.StartsWith("1 object on Structure::Columns: moved 0.05 mm in X", Assert.Single(structure.Why));
 
-        var slabs = Build(Scoped, "Structure::Slabs; Grid").Gate!;
+        var slabs = Build(Scoped, "Structure::Slabs", "Grid").Gate!;
         Assert.False(slabs.Pass); // Grid-C left Grid
         Assert.True(Build(Scoped, "Structure::Slabs").Gate!.Pass);
         Assert.StartsWith("No layer in A or B matches Strcture::*", Assert.Single(Build(Scoped, "Strcture::*").Gate!.Why));

@@ -75,10 +75,14 @@ public sealed class ReviewAttributes(ReviewComponent owner) : GH_ComponentAttrib
         // The component box, its grips and parameter names; no name or icon box: the panel is the body.
         RenderComponentCapsule(canvas, graphics, true, false, false, true, true, false);
         // The drawn scale, not the canvas's viewport: an image tile draws through a viewport of its own.
-        var m = graphics.Transform.Elements;
-        float zoom = (float)Math.Sqrt(m[0] * m[0] + m[1] * m[1]);
+        float zoom;
+        using (var transform = graphics.Transform)
+        {
+            var m = transform.Elements;
+            zoom = (float)Math.Sqrt(m[0] * m[0] + m[1] * m[1]);
+        }
         float scroll = Scroll;
-        Panel.Paint(graphics, Body, Owner, ref scroll, hover, zoom);
+        Panel.Paint(graphics, Body, Owner.View, ref scroll, hover, zoom);
         if (reveal && !Panel.Summary)
         {
             reveal = false;
@@ -103,8 +107,14 @@ public sealed class ReviewAttributes(ReviewComponent owner) : GH_ComponentAttrib
     {
         if (e.Button != MouseButtons.Left) return base.RespondToMouseDown(sender, e);
         var hit = HitAt(sender, e.CanvasLocation);
-        var review = Owner.Review;
-        ReviewRow? Row() => review is not null && hit.Index >= 0 && hit.Index < review.Rows.Count ? review.Rows[hit.Index] : null;
+        // A row as painted. If the component solved since that paint (a new result, a tick elsewhere), the row under the
+        // mouse may be another one now: the click only repaints, and the next click acts on what is shown.
+        if (hit.Row is not null && Panel.PaintedRevision != Owner.PanelRevision)
+        {
+            sender.Invalidate();
+            return GH_ObjectResponse.Handled;
+        }
+        ReviewRow? Row() => hit.Row;
         switch (hit.Part)
         {
             case Part.Grip:
@@ -154,9 +164,9 @@ public sealed class ReviewAttributes(ReviewComponent owner) : GH_ComponentAttrib
     public override GH_ObjectResponse RespondToMouseDoubleClick(GH_Canvas sender, GH_CanvasMouseEvent e)
     {
         var hit = HitAt(sender, e.CanvasLocation);
-        if (hit.Part == Part.Row && Owner.Review is { } review && hit.Index < review.Rows.Count)
+        if (hit is { Part: Part.Row, Row: { } row } && Panel.PaintedRevision == Owner.PanelRevision)
         {
-            Owner.Focus(review.Rows[hit.Index]);
+            Owner.Focus(row);
             Owner.ZoomToFocus();
             return GH_ObjectResponse.Handled;
         }
@@ -180,7 +190,7 @@ public sealed class ReviewAttributes(ReviewComponent owner) : GH_ComponentAttrib
                 return GH_ObjectResponse.Handled;
         }
         var hit = HitAt(sender, e.CanvasLocation);
-        var row = hit.Part is Part.Row or Part.Tick && Owner.Review is { } r && hit.Index < r.Rows.Count ? r.Rows[hit.Index] : null;
+        var row = hit.Part is Part.Row or Part.Tick ? hit.Row : null;
         sender.Cursor = hit.Part == Part.Grip ? Cursors.SizeNWSE : hit.Part is Part.None or Part.Verdict ? Cursors.Default : Cursors.Hand;
         if (!ReferenceEquals(row, hover))
         {
@@ -207,8 +217,7 @@ public sealed class ReviewAttributes(ReviewComponent owner) : GH_ComponentAttrib
         var review = Owner.Review;
         switch (hit.Part)
         {
-            case Part.Row when review is not null && hit.Index < review.Rows.Count:
-                var row = review.Rows[hit.Index];
+            case Part.Row when hit.Row is { } row:
                 e.Title = row.Name;
                 e.Text = row.Description + (row.Flags.Count > 0 ? Environment.NewLine + "Flagged: " + string.Join(", ", row.Flags) : "") +
                     Environment.NewLine + "Matched by " + row.Badge + ". Click to focus, double-click to zoom to it.";

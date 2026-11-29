@@ -74,6 +74,6 @@ public static class Vocabulary
         var ignored = Properties.Where(p => !p.Get(s.Toggles)).Select(p => p.Name).ToList();
         string tol = s.ShapeTolerance is double t ? t.ToString("G4", CultureInfo.InvariantCulture) : "auto";
         return $"Key {s.StableKey} · Tolerance {tol} · Ignoring {(ignored.Count == 0 ? "nothing" : string.Join(", ", ignored))}" +
-            (s.ScopeGlob is { } scope ? $" · Scope {scope}" : "");
+            (s.ScopeText is { } scope ? $" · Scope {scope}" : "");
     }
 }

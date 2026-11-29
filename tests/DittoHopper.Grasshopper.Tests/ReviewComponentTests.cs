@@ -68,7 +68,7 @@ public sealed class ReviewComponentTests(RhinoHost host, ITestOutputHelper outpu
 
         // Scope overrides the result's (none) for the review only: Model Diff's own result has no scope.
         Assert.Null(d.Diff.Params.Output[4].VolatileData.AllData(true).OfType<ResultGoo>().Single().Value.Result.Settings.ScopeGlob);
-        Assert.Equal("Walls", d.Review.Run!.Result.Settings.ScopeGlob);
+        Assert.Equal("Walls", d.Review.Run!.Result.Settings.ScopeText);
         Assert.Equal(["Needs a look", "In scope · Walls"], review.Groups.Select(g => g.Label));
         Assert.Equal("C-01", Assert.Single(review.Groups[0].Rows).Name);
 
@@ -269,7 +269,7 @@ public sealed class ReviewComponentTests(RhinoHost host, ITestOutputHelper outpu
             Assert.Equal(1, again.Checklist.Ticked);
             Assert.True(again.Checklist.IsTicked(again.Review!.Rows.Single(r => r.Name == "W-01")));
             Assert.False(again.Checklist.IsTicked(again.Review.Rows.Single(r => r.Name == "C-01")));
-            Assert.Contains(again.RuntimeMessages(GH_RuntimeMessageLevel.Remark), m => m.StartsWith("1 tick cleared", StringComparison.Ordinal));
+            Assert.Contains(again.RuntimeMessages(GH_RuntimeMessageLevel.Remark), m => m.StartsWith("1 ticked change cleared", StringComparison.Ordinal));
             Assert.False(((GH_Boolean)Assert.Single(Gh.Out(again, 2))).Value);
         }
         finally
@@ -308,7 +308,7 @@ public sealed class ReviewComponentTests(RhinoHost host, ITestOutputHelper outpu
             using var g = Graphics.FromImage(bitmap);
             g.ScaleTransform(zoom, zoom);
             float scroll = 0;
-            attributes.Panel.Paint(g, body, d.Review, ref scroll, null, zoom);
+            attributes.Panel.Paint(g, body, d.Review.View, ref scroll, null, zoom);
             return [.. attributes.Panel.Hits];
         }
         var at1 = Paint(1);
@@ -332,9 +332,11 @@ public sealed class ReviewComponentTests(RhinoHost host, ITestOutputHelper outpu
         var tick = at1.Single(h => h.Part == ReviewPanel.Part.Tick && h.Index == index);
         Assert.Equal(GH_ObjectResponse.Handled, attributes.RespondToMouseDown(canvas, Click(Centre(tick.Rect))));
         Assert.True(d.Review.Checklist.IsTicked(d.Row("C-01")));
+        at1 = Paint(1);
         var row = at1.Single(h => h.Part == ReviewPanel.Part.Row && h.Index == index);
         Assert.Equal(GH_ObjectResponse.Handled, attributes.RespondToMouseDown(canvas, Click(new PointF(row.Rect.X + row.Rect.Width * 0.6f, row.Rect.Y + 6))));
         Assert.Equal("C-01", d.Review.Checklist.Focused!.Name);
+        at1 = Paint(1);
         var chip = at1.Single(h => h.Part == ReviewPanel.Part.Chip && h.Index == (int)RowFilter.Added);
         attributes.RespondToMouseDown(canvas, Click(Centre(chip.Rect)));
         Assert.True(d.Review.Checklist.IsHidden(RowFilter.Added));
@@ -345,6 +347,254 @@ public sealed class ReviewComponentTests(RhinoHost host, ITestOutputHelper outpu
         Assert.True(d.Review.Checklist.IsHidden(RowFilter.Added));
         Paint(0.4f);
         Assert.True(attributes.Panel.Summary);
+    });
+
+    /// <summary>The result held back as a Data Dam would hold it: Review reads it from a parameter that keeps it.</summary>
+    private static global::Grasshopper.Kernel.Parameters.Param_GenericObject Hold(Definition d, params IGH_Goo[] results)
+    {
+        var held = new global::Grasshopper.Kernel.Parameters.Param_GenericObject();
+        held.CreateAttributes();
+        d.Doc.AddObject(held, false);
+        foreach (var r in results) held.PersistentData.Append(r);
+        d.Review.Params.Input[0].RemoveAllSources();
+        Gh.Wire(held, d.Review.Params.Input[0]);
+        Gh.Solve(d.Doc);
+        return held;
+    }
+
+    /// <summary>A solution that expires nothing itself: whatever it recomputes was expired by something else.</summary>
+    private static void Unrelated(GH_Document doc) => doc.NewSolution(false, GH_SolutionMode.Silent);
+
+    private static bool? OkOut(Definition d) => Gh.Out(d.Review, 2).OfType<GH_Boolean>().SingleOrDefault()?.Value;
+
+    /// <summary>
+    /// A True Ok from a held result turns False by itself when live B changes, closes, or changed while the definition
+    /// was unloaded: the Review expires itself, so the next solution, whatever triggers it, recomputes it. No test step
+    /// expires the Review.
+    /// </summary>
+    [RhinoFact]
+    public void AHeldOkTurnsFalseByItselfWhenLiveBChangesClosesOrChangedWhileUnloaded() => host.Run(() =>
+    {
+        Gh.Load();
+        var pair = FixturePair.Create("review-held-ok", BuildModel, _ => { });
+        var previous = RhinoDoc.ActiveDoc;
+
+        // 1. An edit.
+        var rhino = RhinoDoc.OpenHeadless(pair.A);
+        RhinoDoc.ActiveDoc = rhino;
+        try
+        {
+            Move(rhino, "wall", 500);
+            var d = Solve(pair.A, null, gate: "Structure::*");
+            using var doc = d.Doc;
+            Hold(d, d.DiffOutput);
+            Assert.Equal(true, OkOut(d));
+            Move(rhino, "column", 100); // counted as DocumentChanges' handlers count it
+            Unrelated(d.Doc);
+            Assert.Equal(false, OkOut(d));
+            Assert.Equal(VerdictTone.Stale, d.Review.Verdict.Tone);
+        }
+        finally
+        {
+            RhinoDoc.ActiveDoc = previous;
+            rhino.Dispose();
+        }
+
+        // 2. A close. Headless documents raise no RhinoDoc events, so close is counted as the CloseDocument handler does.
+        rhino = RhinoDoc.OpenHeadless(pair.A);
+        RhinoDoc.ActiveDoc = rhino;
+        try
+        {
+            var d = Solve(pair.A, null, gate: "Structure::*");
+            using var doc = d.Doc;
+            Hold(d, d.DiffOutput);
+            Assert.Equal(true, OkOut(d));
+            DocumentChanges.NoteClosed(rhino);
+            Unrelated(d.Doc);
+            Assert.Equal(false, OkOut(d));
+            Assert.True(d.Review.Stale);
+            Assert.Null(d.Review.BDocument);
+        }
+        finally
+        {
+            RhinoDoc.ActiveDoc = previous;
+            rhino.Dispose();
+        }
+
+        // 3. An edit while the definition was unloaded: nothing listened, so loading it checks again.
+        rhino = RhinoDoc.OpenHeadless(pair.A);
+        RhinoDoc.ActiveDoc = rhino;
+        try
+        {
+            var d = Solve(pair.A, null, gate: "Structure::*");
+            using var doc = d.Doc;
+            Hold(d, d.DiffOutput);
+            Assert.Equal(true, OkOut(d));
+            d.Doc.Context = GH_DocumentContext.Unloaded;
+            Move(rhino, "column", 100);
+            d.Doc.Context = GH_DocumentContext.Loaded;
+            Unrelated(d.Doc);
+            Assert.Equal(false, OkOut(d));
+        }
+        finally
+        {
+            RhinoDoc.ActiveDoc = previous;
+            rhino.Dispose();
+        }
+    });
+
+    /// <summary>One Review shows one result: with several, the first, a warning, and one set of outputs.</summary>
+    [RhinoFact]
+    public void ReviewShowsOneResultWhenGivenSeveral() => host.Run(() =>
+    {
+        Gh.Load();
+        var first = Pair("review-many-1");
+        var second = FixturePair.Create("review-many-2", BuildModel, b => Model.Transform(b, "slab", Transform.Translation(0, 0, 10)));
+        var d = Solve(first.A, first.B, gate: "Structure::Slabs");
+        using var doc = d.Doc;
+        var other = Solve(second.A, second.B);
+        var firstResult = d.DiffOutput;
+        Hold(d, firstResult, other.DiffOutput);
+        other.Doc.Dispose();
+
+        Assert.Contains("Review shows one result; this input has 2.", Gh.Errors(d.Review));
+        Assert.Same(((ResultGoo)firstResult).Value, d.Review.Run);
+        Assert.Single(Gh.Out(d.Review, 0));
+        Assert.Single(Gh.Out(d.Review, 2));
+        Assert.Contains(d.Review.Review!.Rows, r => r.Name == "C-01");
+        Assert.DoesNotContain(d.Review.Review.Rows, r => r.Name == "S-01");
+        Assert.Equal(VerdictTone.Pass, d.Review.Verdict.Tone); // the second result's slab move would fail this gate
+    });
+
+    /// <summary>A click on a part painted before the component solved again does nothing but repaint.</summary>
+    [RhinoFact]
+    public void AClickOnARowPaintedBeforeANewResultIsIgnored() => host.Run(() =>
+    {
+        Gh.Load();
+        var pair = Pair("review-stale-hit");
+        var swapped = FixturePair.Create("review-stale-hit-2", BuildModel, b =>
+        {
+            Model.Transform(b, "slab", Transform.Translation(0, 0, 10));
+            Model.Transform(b, "wall", Transform.Translation(500, 0, 0));
+        });
+        var d = Solve(pair.A, pair.B, scope: "Walls");
+        using var doc = d.Doc;
+        var attributes = (ReviewAttributes)d.Review.Attributes;
+        attributes.PerformLayout();
+        void Paint()
+        {
+            using var bitmap = new Bitmap(1200, 1000);
+            using var g = Graphics.FromImage(bitmap);
+            float scroll = 0;
+            attributes.Panel.Paint(g, attributes.Body, d.Review.View, ref scroll, null, 1);
+        }
+        Paint();
+        var first = attributes.Panel.Hits.First(h => h.Part == ReviewPanel.Part.Tick);
+        output.WriteLine($"painted: {first.Row!.Name}");
+
+        // A different result arrives before the panel repaints: the rows under the old tick boxes have moved.
+        Gh.Set(d.A.Params.Input[0], new GH_String(swapped.A));
+        Gh.Set(d.B.Params.Input[0], new GH_String(swapped.B));
+        Gh.Solve(d.Doc);
+        using var canvas = new GH_Canvas();
+        var at = new PointF(first.Rect.X + first.Rect.Width / 2, first.Rect.Y + first.Rect.Height / 2);
+        Assert.Equal(GH_ObjectResponse.Handled, attributes.RespondToMouseDown(canvas, new GH_CanvasMouseEvent(System.Drawing.Point.Round(at), at, MouseButtons.Left, 1, 0)));
+        Assert.Equal(0, d.Review.Checklist.Ticked);
+
+        // Once repainted, the same spot ticks the row now shown there.
+        Paint();
+        var now = attributes.Panel.HitAt(at);
+        Assert.Equal(ReviewPanel.Part.Tick, now.Part);
+        attributes.RespondToMouseDown(canvas, new GH_CanvasMouseEvent(System.Drawing.Point.Round(at), at, MouseButtons.Left, 1, 0));
+        Assert.True(d.Review.Checklist.IsTicked(now.Row!));
+        Assert.Equal(1, d.Review.Checklist.Ticked);
+    });
+
+    /// <summary>A corrupt, hostile or foreign saved state loads as defaults (or what of it is sound) and never throws.</summary>
+    [RhinoFact]
+    public void MalformedSavedStateLoadsWithDefaults() => host.Run(() =>
+    {
+        Gh.Load();
+        var review = new ReviewComponent();
+        review.CreateAttributes();
+        var root = new GH_LooseChunk("review");
+        Assert.True(review.Write(root));
+        root.RemoveChunk("DittoReview");
+        var bad = root.CreateChunk("DittoReview");
+        bad.SetString("Version", "two");
+        bad.SetSingle("Width", float.NaN);
+        bad.SetSingle("Height", float.PositiveInfinity);
+        bad.SetInt32("Tab", 99);
+        bad.SetString("Hidden", "Bogus,Added,,Added");
+        bad.SetInt32("TickCount", int.MaxValue);
+        bad.SetInt32("Focus", 7);
+        bad.SetString("AckKey", 0, "k");
+        var copy = new ReviewComponent();
+        copy.CreateAttributes();
+        Assert.True(copy.Read(root));
+        Assert.Equal(ReviewComponent.DefaultSize, copy.PanelSize);
+        Assert.Equal(ReviewTab.Changes, copy.Checklist.Tab);
+        Assert.Equal([RowFilter.Added], copy.Checklist.Hidden);
+        Assert.Null(copy.Checklist.FocusKey);
+        Assert.Empty(copy.Checklist.Ticks);
+
+        // The right version, but an ack without its print, a huge size and a wrong-typed width.
+        var odd = new GH_LooseChunk("odd");
+        odd.SetInt32("Version", ReviewComponent.SavedVersion);
+        odd.SetString("Width", "wide");
+        odd.SetSingle("Height", 1e9f);
+        odd.SetString("AckKey", 0, "a");
+        odd.SetString("AckPrint", 0, "p");
+        odd.SetString("AckKey", 5, "orphan");
+        odd.SetString("AckPrint", 9, "orphan print");
+        var state = SavedState.Read(odd);
+        Assert.Equal([new KeyValuePair<string, string>("a", "p")], state.Ticks);
+        copy.PanelSize = state.Size;
+        Assert.Equal(ReviewComponent.DefaultSize.Width, copy.PanelSize.Width);
+        Assert.Equal(ReviewComponent.MaximumSide, copy.PanelSize.Height);
+        Assert.Equal(SavedState.Defaults.Size, SavedState.Read(null).Size);
+    });
+
+    /// <summary>
+    /// When Result goes empty, the verdict, outputs and preview of the last result go too; the ticks stay and come back
+    /// with the result. The preview also stays off while the component's preview is off.
+    /// </summary>
+    [RhinoFact]
+    public void AnEmptyResultClearsTheVerdictAndPreviewButKeepsTheTicks() => host.Run(() =>
+    {
+        Gh.Load();
+        var pair = Pair("review-empty");
+        var d = Solve(pair.A, pair.B, scope: "Walls", gate: "Structure::Slabs");
+        using var doc = d.Doc;
+        d.Review.ToggleTick(d.Row("C-01"));
+        d.Review.Focus(d.Row("W-01"));
+        Assert.True(d.Ok);
+        Assert.True(d.Review.ClippingBox.IsValid);
+
+        // The preview toggle: nothing to draw, nothing in the clipping box.
+        d.Review.Hidden = true;
+        Assert.False(d.Review.ClippingBox.IsValid);
+        d.Review.DrawViewportWires(null!); // returns before touching the pipeline
+        d.Review.DrawViewportMeshes(null!);
+        d.Review.Hidden = false;
+        Assert.True(d.Review.ClippingBox.IsValid);
+
+        var source = d.Review.Params.Input[0].Sources.Single();
+        d.Review.Params.Input[0].RemoveAllSources();
+        Gh.Solve(d.Doc);
+        Assert.Null(d.Review.Run);
+        Assert.Null(d.Review.Review);
+        Assert.Empty(Gh.Out(d.Review, 2));
+        Assert.Empty(d.Review.FocusItems);
+        Assert.False(d.Review.ClippingBox.IsValid);
+        Assert.Equal("No result", d.Review.Verdict.Text);
+        Assert.False(d.Review.Verdict.Ok);
+        Assert.NotEmpty(d.Review.Checklist.Ticks);
+
+        Gh.Wire(source, d.Review.Params.Input[0]);
+        Gh.Solve(d.Doc);
+        Assert.True(d.Review.Checklist.IsTicked(d.Row("C-01")));
+        Assert.True(d.Ok);
     });
 
     private static void Move(RhinoDoc doc, string truth, double dx)

@@ -13,9 +13,9 @@ public sealed class DiffRun(DiffResult result, RhinoSnapshot a, RhinoSnapshot b)
     public RhinoSnapshot B { get; } = b;
 
     /// <summary>The open document B is a live snapshot of, or null when B is a file (or that document is closed).</summary>
-    public RhinoDoc? BDocument => B.DocumentSerialNumber is uint sn ? RhinoDoc.FromRuntimeSerialNumber(sn) : null;
+    public RhinoDoc? BDocument => B.DocumentSerialNumber is uint sn && !DocumentChanges.IsClosed(sn) ? RhinoDoc.FromRuntimeSerialNumber(sn) : null;
 
-    /// <summary>B is a live snapshot whose document has since closed.</summary>
+    /// <summary>B is a live snapshot whose document has since closed (or is closing).</summary>
     public bool BDocumentClosed => B.DocumentSerialNumber is not null && BDocument is null;
 
     /// <summary>B is a live snapshot and its document has changed since: the diff no longer describes it.</summary>

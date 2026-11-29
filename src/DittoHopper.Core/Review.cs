@@ -23,7 +23,10 @@ public sealed record ReviewRow
     public required ReviewStatus Status { get; init; }
     /// <summary>The object's name, a few names, "212 objects", or the table entry's label.</summary>
     public required string Name { get; init; }
+    /// <summary>What changed, without the layer: that is <see cref="Layer"/>, shown beside it.</summary>
     public required string Description { get; init; }
+    /// <summary>Where the row's objects are: their layers ("Facade::Panels", "A, B and 2 more layers"), or "layer table" for an event.</summary>
+    public string Layer { get; init; } = "";
     /// <summary>Detector flags as short chip labels.</summary>
     public IReadOnlyList<string> Flags { get; init; } = [];
     /// <summary>How the objects were matched: "key", "fuzzy 0.81 · needs review", "id"; "—" when only one side has them.</summary>
@@ -95,10 +98,10 @@ public sealed class Review
         string.Join(" · ", Chips.Select(c => c.Text)) + (Gate is { } g ? $" · Gate {g.Layers} {(g.Pass ? "passes" : "fails")}" : "");
 
     /// <summary>
-    /// Builds the review of one diff. <paramref name="gate"/> is a QA gate as in Assert Unchanged: layer patterns, comma
-    /// or semicolon separated; empty means no gate (not the whole model, which every change would fail).
+    /// Builds the review of one diff. <paramref name="gate"/> is a QA gate as in Assert Unchanged: layer patterns, one
+    /// per item; none means no gate (not the whole model, which every change would fail).
     /// </summary>
-    public static Review Build(DiffIndex run, string? gate = null)
+    public static Review Build(DiffIndex run, IEnumerable<string>? gate = null)
     {
         var r = run.Result;
         var rows = new List<ReviewRow>();
@@ -108,7 +111,7 @@ public sealed class Review
         var groups = rows.GroupBy(x => x.Group).OrderBy(g => g.Key)
             .Select(g => new ReviewGroup(g.Key, GroupLabel(r, g.Key), [.. g])).ToList();
         int needs = groups.FirstOrDefault(g => g.Kind == ReviewGroupKind.NeedsLook)?.Rows.Count ?? 0;
-        var patterns = gate?.Split([',', ';'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries) ?? [];
+        var patterns = new LayerPatterns(gate ?? []);
         return new Review(run)
         {
             Header = Describe.Sides(r),
@@ -126,7 +129,7 @@ public sealed class Review
             Rows = [.. groups.SelectMany(g => g.Rows)],
             UnchangedSummary = UnchangedLine(run),
             Unchanged = UnchangedLayers(run),
-            Gate = patterns.Length == 0 ? null : Core.Gate.Check(run, new LayerPatterns(patterns)),
+            Gate = patterns.MatchesAll ? null : Core.Gate.Check(run, patterns),
         };
     }
 
@@ -134,11 +137,11 @@ public sealed class Review
     {
         ReviewGroupKind.NeedsLook => "Needs a look",
         ReviewGroupKind.TableEvents => "Table events",
-        ReviewGroupKind.InScope => $"In scope · {r.Settings.ScopeGlob!.Trim()}",
+        ReviewGroupKind.InScope => $"In scope · {r.Settings.ScopeText}",
         _ => "Changes",
     };
 
-    private static bool HasScope(DiffResult r) => !string.IsNullOrWhiteSpace(r.Settings.ScopeGlob);
+    private static bool HasScope(DiffResult r) => r.Settings.ScopeText is not null;
 
     private static ReviewRow EventRow(DiffIndex run, TableEvent e)
     {
@@ -151,6 +154,7 @@ public sealed class Review
             Status = ReviewStatus.Event,
             Name = e.Label,
             Description = description,
+            Layer = e.Table.ToString().ToLowerInvariant() + " table",
             Flags = [.. e.Flags.Select(Detectors.Label)],
             Badge = EventBadge(run.Result, e),
             Objects = objects,
@@ -169,15 +173,14 @@ public sealed class Review
             _ => Describe.IsPairing(s) ? ReviewStatus.Pairing : ReviewStatus.Modified,
         };
         var single = s.Objects.Count == 1 ? s.Objects[0] : (ObjectPair?)null;
+        // The layer is the row's Layer, shown beside the description, so the description leaves it out.
         string change = s.Kind switch
         {
             ChangeKind.Modified => s.Change is { } c ? Describe.Change(c, single is { } p ? run.GeometryOf(p) : null) : "changed",
-            _ => Describe.Set(s, s.Objects.Count, run.LayersOf(s), flags: false),
+            ChangeKind.Added => $"{Describe.Plural(s.Objects.Count, "object")} added",
+            _ => $"{Describe.Plural(s.Objects.Count, "object")} removed",
         };
         string description = Capital(change);
-        if (s.Kind == ChangeKind.Modified && s.Change?.Property is not (PropertyKind.Layer or PropertyKind.Pairing)
-            && Describe.Layers(run.LayersOf(s)) is { Length: > 0 } layers)
-            description += " · " + layers;
         if (s.RootCauseEventId is { } id && r.TableEvents.FirstOrDefault(e => e.Id == id) is { } cause)
             description += " · cause: " + Describe.Cause(cause);
         // A pairing's only flag is fuzzy-match, which its description already says.
@@ -190,6 +193,7 @@ public sealed class Review
             Status = status,
             Name = name,
             Description = description,
+            Layer = s.Layer ?? Describe.Layers(run.LayersOf(s)),
             Flags = flags,
             Badge = SetBadge(run, s),
             Objects = s.Objects,
@@ -282,7 +286,7 @@ public sealed class Review
             _ => s.Change is not { } c ? CardChange.Described("object", "changed") : c.Property switch
             {
                 PropertyKind.Transform or PropertyKind.Geometry =>
-                    CardChange.Described(Describe.Name(c.Property), Describe.Change(c, single is { } p ? Run.GeometryOf(p) : null)),
+                    CardChange.Described(Describe.Name(c.Property), Describe.Change(c, single is { } p ? Run.GeometryOf(p) : null, full: true)),
                 PropertyKind.UserText => new($"user text {c.Key}", c.From, c.To),
                 PropertyKind.BlockContent => CardChange.Described($"nested block {c.Key}", "edited"),
                 PropertyKind.Pairing => CardChange.Described("pairing", "needs review"),

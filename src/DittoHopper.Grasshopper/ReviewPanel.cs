@@ -19,8 +19,18 @@ public sealed class ReviewPanel
 
     public enum Part { None, Chip, Tab, Tick, Row, Zoom, Select, TickButton, Prev, Next, Thumb, Track, Grip, Verdict }
 
-    /// <summary>A clickable part: a row's index in <see cref="Review.Rows"/>, a chip's <see cref="RowFilter"/>, a tab's <see cref="ReviewTab"/>.</summary>
-    public readonly record struct Hit(Part Part, RectangleF Rect, int Index);
+    /// <summary>
+    /// A clickable part: a chip's <see cref="RowFilter"/> or a tab's <see cref="ReviewTab"/> as <see cref="Index"/>; for a
+    /// row, its tick box or its card's buttons, the row as painted. A row hit is only acted on while
+    /// <see cref="PaintedRevision"/> is still the component's revision.
+    /// </summary>
+    public readonly record struct Hit(Part Part, RectangleF Rect, int Index, ReviewRow? Row = null);
+
+    /// <summary>Everything the panel paints, read from the component once per paint.</summary>
+    /// <param name="Source">"A.3dm → this document"; empty without a result.</param>
+    /// <param name="CanSelect">B is the open document, so Select in Rhino can act.</param>
+    /// <param name="Revision">The component's <see cref="ReviewComponent.PanelRevision"/>.</param>
+    public sealed record View(Review? Review, ReviewChecklist Checklist, Verdict Verdict, string Source, bool CanSelect, string? Status, int Revision);
 
     // The mock's palette.
     public static readonly Color Paper = Rgb(0xfb, 0xfb, 0xfa), Ink = Rgb(0x1f, 0x23, 0x28), Muted = Rgb(0x6b, 0x72, 0x80), Line = Rgb(0xd9, 0xdc, 0xe1);
@@ -74,6 +84,8 @@ public sealed class ReviewPanel
     };
 
     public List<Hit> Hits { get; } = [];
+    /// <summary>The revision of what the last paint showed; a click on a row is ignored once it differs.</summary>
+    public int PaintedRevision { get; private set; } = -1;
     /// <summary>The scrolling list's area and its content height, from the last paint.</summary>
     public RectangleF ListArea { get; private set; }
     public float ContentHeight { get; private set; }
@@ -96,17 +108,21 @@ public sealed class ReviewPanel
         return default;
     }
 
-    // Row heights by width: measuring wrapped text every paint is the slow part.
+    // Row heights by width: measuring wrapped text is the slow part. The list's layout is kept per revision and width,
+    // so a repaint with nothing changed (hover, scrolling, panning the canvas) draws and hit-tests only the visible rows.
     private readonly Dictionary<ReviewRow, (float Width, float Height)> rowHeights = new(ReferenceEqualityComparer.Instance);
     private Review? measured;
+    private (int Revision, float Width, Review? Review) layoutKey = (-1, 0, null);
+    private List<Item> layout = [];
 
     /// <summary>
     /// Paints the panel into <paramref name="body"/> (canvas units). <paramref name="scroll"/> is the list's scroll offset,
     /// clamped here; <paramref name="hover"/> the row under the mouse. <paramref name="zoom"/> is the canvas zoom.
     /// </summary>
-    public void Paint(Graphics g, RectangleF body, ReviewComponent c, ref float scroll, ReviewRow? hover, float zoom)
+    public void Paint(Graphics g, RectangleF body, View c, ref float scroll, ReviewRow? hover, float zoom)
     {
         Hits.Clear();
+        PaintedRevision = c.Revision;
         var state = g.Save();
         try
         {
@@ -123,7 +139,7 @@ public sealed class ReviewPanel
         finally { g.Restore(state); }
     }
 
-    private void PaintSummary(Graphics g, RectangleF body, ReviewComponent c)
+    private void PaintSummary(Graphics g, RectangleF body, View c)
     {
         var v = c.Verdict;
         var list = c.Checklist;
@@ -150,7 +166,7 @@ public sealed class ReviewPanel
         Grip(g, body);
     }
 
-    private void PaintFull(Graphics g, RectangleF body, ReviewComponent c, ref float scroll, ReviewRow? hover)
+    private void PaintFull(Graphics g, RectangleF body, View c, ref float scroll, ReviewRow? hover)
     {
         var review = c.Review;
         var list = c.Checklist;
@@ -162,9 +178,7 @@ public sealed class ReviewPanel
         g.DrawImage(mark, new RectangleF(x + 10, y, 16, 16));
         Draw(g, "Review", Title, Ink, x + 32, y);
         float titleRight = x + 32 + Width(g, "Review", Title) + 12;
-        if (c.Run is { } run)
-            ClipRight(g, $"{Source(run.Result.A.Source)} → {(run.B.DocumentSerialNumber is null ? Source(run.Result.B.Source) : "this document")}",
-                Small, Muted, right - 10, y + 2, right - 10 - titleRight);
+        if (c.Source.Length > 0) ClipRight(g, c.Source, Small, Muted, right - 10, y + 2, right - 10 - titleRight);
         y += 22;
 
         // The verdict: the badge, the gate and its first reason (or why the review is stale), and Ok.
@@ -189,7 +203,7 @@ public sealed class ReviewPanel
         float chipH = 18;
         foreach (var f in Enum.GetValues<RowFilter>())
         {
-            string text = Label(f), count = Describe.Count(list.Count(f));
+            string text = Label(f), count = Describe.Count(review is null ? 0 : list.Count(f));
             float cw = 6 + 8 + 5 + Width(g, text, Small) + 4 + Width(g, count, Caps) + 8;
             if (cx > x + 10 && cx + cw > right - 10) { cx = x + 10; y += chipH + 5; }
             var rect = new RectangleF(cx, y, cw, chipH);
@@ -208,7 +222,7 @@ public sealed class ReviewPanel
 
         // Tabs.
         float tx = x + 8;
-        foreach (var (tab, text, n) in new[] { (ReviewTab.Changes, "Changes", list.Total), (ReviewTab.Unchanged, "Unchanged", review?.Run.Result.UnchangedObjects ?? 0) })
+        foreach (var (tab, text, n) in new[] { (ReviewTab.Changes, "Changes", review is null ? 0 : list.Total), (ReviewTab.Unchanged, "Unchanged", review?.Run.Result.UnchangedObjects ?? 0) })
         {
             bool on = list.Tab == tab;
             var font = on ? TabOn : Text11;
@@ -229,27 +243,31 @@ public sealed class ReviewPanel
         // Footer: progress and ▲ ▼.
         float footer = body.Bottom - 26;
         Rule(g, x, right, footer);
-        PaintFooter(g, x, right, footer, list);
+        PaintFooter(g, x, right, footer, review is null ? null : list);
 
         // The list, scrolled and clipped.
         var area = new RectangleF(x, y + 1, w, footer - y - 1);
         ListArea = area;
         if (!ReferenceEquals(measured, review)) { rowHeights.Clear(); measured = review; }
-        var items = list.Tab == ReviewTab.Changes ? ChangesItems(g, c, area.Width - 10) : UnchangedItems(g, review, area.Width - 10);
+        var key = (c.Revision, area.Width, review);
+        if (layoutKey != key)
+        {
+            layout = list.Tab == ReviewTab.Changes ? ChangesItems(g, c, area.Width - 10) : UnchangedItems(g, review, area.Width - 10);
+            layoutKey = key;
+        }
+        var items = layout;
         ContentHeight = items.Count == 0 ? 0 : items[^1].Bottom + 8;
         scroll = Math.Clamp(scroll, 0, MaxScroll);
+        // Items are in order and don't overlap: find the first one that reaches the view, draw until one starts below it.
+        int first = FirstVisible(items, scroll);
         var state = g.Save();
         g.SetClip(area, CombineMode.Intersect);
-        foreach (var item in items)
-        {
-            float top = area.Y + item.Top - scroll;
-            if (top > area.Bottom || top + item.Height < area.Y) continue;
-            item.Paint(g, area.X, top, hover);
-        }
+        for (int i = first; i < items.Count && items[i].Top - scroll <= area.Height; i++)
+            items[i].Paint(g, area.X, area.Y + items[i].Top - scroll, hover);
         g.Restore(state);
         // Hits inside the list only where the list shows them.
-        foreach (var item in items)
-            foreach (var hit in item.Hits)
+        for (int i = first; i < items.Count && items[i].Top - scroll <= area.Height; i++)
+            foreach (var hit in items[i].Hits)
             {
                 var r = hit.Rect;
                 r.Offset(area.X, area.Y - scroll);
@@ -274,9 +292,9 @@ public sealed class ReviewPanel
         Grip(g, body);
     }
 
-    private void PaintFooter(Graphics g, float x, float right, float y, ReviewChecklist list)
+    private void PaintFooter(Graphics g, float x, float right, float y, ReviewChecklist? list)
     {
-        string progress = list.Progress;
+        string progress = list?.Progress ?? "No result";
         Draw(g, progress, Small, Muted, x + 10, y + 7);
         float px = x + 10 + Width(g, progress, Small) + 10;
         // Prev ▲ ▼ Next, right-aligned, clear of the grip.
@@ -295,7 +313,18 @@ public sealed class ReviewPanel
             Hits.Add(new Hit(part, RectangleF.Inflate(rect, 2, 3), 0));
         }
         float barRight = up.X - 4 - pw - 10;
-        if (barRight - px > 20) Bar(g, new RectangleF(px, y + 11, barRight - px, 5), list.Total == 0 ? 0 : (float)list.Ticked / list.Total);
+        if (barRight - px > 20) Bar(g, new RectangleF(px, y + 11, barRight - px, 5), list is null || list.Total == 0 ? 0 : (float)list.Ticked / list.Total);
+    }
+
+    private static int FirstVisible(List<Item> items, float scroll)
+    {
+        int lo = 0, hi = items.Count;
+        while (lo < hi)
+        {
+            int mid = (lo + hi) / 2;
+            if (items[mid].Bottom < scroll) lo = mid + 1; else hi = mid;
+        }
+        return lo;
     }
 
     /// <summary>One thing in the scrolling list, at <see cref="Top"/> in content coordinates.</summary>
@@ -308,7 +337,7 @@ public sealed class ReviewPanel
         public void Paint(Graphics g, float x, float y, ReviewRow? hover) => Draw(g, x, y, hover);
     }
 
-    private List<Item> ChangesItems(Graphics g, ReviewComponent c, float width)
+    private List<Item> ChangesItems(Graphics g, View c, float width)
     {
         var items = new List<Item>();
         var list = c.Checklist;
@@ -351,8 +380,8 @@ public sealed class ReviewPanel
                 float h = RowHeight(g, review, row, width);
                 float rowTop = y;
                 var item = new Item { Top = rowTop, Height = h, Draw = (gg, x, yy, hover) => PaintRow(gg, c, review, row, x, yy, width, h, isFocused, ReferenceEquals(row, hover)) };
-                item.Hits.Add(new Hit(Part.Row, new RectangleF(0, rowTop, width, h), i));
-                item.Hits.Add(new Hit(Part.Tick, new RectangleF(3, rowTop, 26, h), i));
+                item.Hits.Add(new Hit(Part.Row, new RectangleF(0, rowTop, width, h), i, row));
+                item.Hits.Add(new Hit(Part.Tick, new RectangleF(3, rowTop, 26, h), i, row));
                 items.Add(item);
                 y += h;
                 shown++;
@@ -385,11 +414,7 @@ public sealed class ReviewPanel
         return h;
     }
 
-    /// <summary>Where a row's objects are: its layers, or "layer table" for a table event.</summary>
-    private static string LayerOf(Review review, ReviewRow row) => row.Event is { } e ? e.Table.ToString().ToLowerInvariant() + " table"
-        : row.Set is { } s ? s.Layer ?? Describe.Layers(review.Run.LayersOf(s)) : "";
-
-    private void PaintRow(Graphics g, ReviewComponent c, Review review, ReviewRow row, float x, float y, float width, float h, bool focused, bool hover)
+    private void PaintRow(Graphics g, View c, Review review, ReviewRow row, float x, float y, float width, float h, bool focused, bool hover)
     {
         if (focused) Fill(g, Focused, new RectangleF(x, y, width, h), 0);
         else if (hover) Fill(g, Hover, new RectangleF(x, y, width, h), 0);
@@ -416,7 +441,7 @@ public sealed class ReviewPanel
     /// <summary>A row's name, description (two lines at most), flags and layer. Draws when <paramref name="draw"/> is given; returns the height.</summary>
     private static float LayoutRow(Graphics measure, Graphics? draw, Review review, ReviewRow row, float x, float y, float width)
     {
-        string where = LayerOf(review, row);
+        string where = row.Layer;
         float layer = Math.Min(Width(measure, where, Tiny), width * 0.3f);
         float content = width - 44 - layer - 18;
         float left = x + 44, top = y;
@@ -450,7 +475,7 @@ public sealed class ReviewPanel
     }
 
     /// <summary>The focused row's card: from → to, why it is flagged, how it was matched, and its buttons.</summary>
-    private static Item Card(Graphics g, ReviewComponent c, ReviewRow row, int index, float width, ref float y)
+    private static Item Card(Graphics g, View c, ReviewRow row, int index, float width, ref float y)
     {
         var review = c.Review!;
         var card = review.Card(row);
@@ -458,7 +483,7 @@ public sealed class ReviewPanel
         float top = y;
         var hits = new List<Hit>();
         bool ticked = c.Checklist.IsTicked(row);
-        bool canSelect = c.BDocument is not null;
+        bool canSelect = c.CanSelect;
         string? status = c.Status;
 
         float Layout(Graphics? d, float x0, float y0)
@@ -481,7 +506,7 @@ public sealed class ReviewPanel
                 float bw = Width(g, text, Small) + 14;
                 var rect = new RectangleF(bx, cy, bw, 17);
                 if (d is not null) Button(d, rect, text, ButtonBorder, Color.White, enabled ? Ink : Unchanged, Small);
-                else hits.Add(new Hit(part, rect, index));
+                else hits.Add(new Hit(part, rect, index, row));
                 bx += bw + 6;
             }
             return cy + 17 + 7 - y0;
@@ -571,8 +596,6 @@ public sealed class ReviewPanel
         VerdictTone.Stale => Look,
         _ => Unchanged,
     };
-
-    private static string Source(string s) => string.IsNullOrEmpty(s) ? "(unnamed)" : s;
 
     // ---- Drawing helpers, all in canvas units. ----
 

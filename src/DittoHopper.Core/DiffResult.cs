@@ -140,7 +140,13 @@ public sealed record GeometryChange
     public required Guid A { get; init; }
     public required Guid B { get; init; }
     public required GeometryLevel Level { get; init; }
+    /// <summary>What changed, in full: an edit lists its first moved points one by one.</summary>
     public string? Detail { get; init; }
+    /// <summary>
+    /// The same in a few words, for a row or a report line: "12 of 24 control points moved 700 mm in Z" when they moved
+    /// together, else "12 of 24 control points moved, up to 700 mm". Null when <see cref="Detail"/> is already short.
+    /// </summary>
+    public string? Summary { get; init; }
     /// <summary>Moved: the transform. Edited: the rigid part of a "moved + edited" pair, else null.</summary>
     public Xform? Rigid { get; init; }
     /// <summary>Edited: the farthest moved point. Otherwise the shape deviation.</summary>

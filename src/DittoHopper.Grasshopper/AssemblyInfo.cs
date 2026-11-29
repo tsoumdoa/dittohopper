@@ -13,7 +13,12 @@ public sealed class AssemblyInfo : GH_AssemblyInfo
     public override string AuthorContact => "https://github.com/tsoumdoa/dittohopper";
     public override GH_LibraryLicense License => GH_LibraryLicense.opensource;
     public override Bitmap Icon => Icons.Logo(24);
-    public override string Version => typeof(AssemblyInfo).Assembly.GetName().Version?.ToString(3) ?? "";
+    /// <summary>The release version with its pre-release tag (0.2.0-beta.2), as the Yak manifest and package name have it.</summary>
+    public override string Version =>
+        typeof(AssemblyInfo).Assembly.GetCustomAttributes(typeof(System.Reflection.AssemblyInformationalVersionAttribute), false)
+            is [System.Reflection.AssemblyInformationalVersionAttribute { InformationalVersion: { Length: > 0 } v }, ..]
+            ? v
+            : typeof(AssemblyInfo).Assembly.GetName().Version?.ToString(3) ?? "";
 }
 
 /// <summary>Gives the DittoHopper tab its icon.</summary>

@@ -135,12 +135,16 @@ public static class Describe
         _ => "object",
     };
 
-    /// <summary>What one property change did: "layer Walls → Default", "moved 120 mm in X", "user text + supplier = FX-02".</summary>
-    public static string Change(PropertyChange c, GeometryChange? geometry = null) => c.Property switch
+    /// <summary>
+    /// What one property change did: "layer Walls → Default", "moved 120 mm in X", "user text + supplier = FX-02". A
+    /// shape edit gives the ladder's short summary ("12 of 24 control points moved 700 mm in Z"); with
+    /// <paramref name="full"/>, its detail, which lists the first points one by one.
+    /// </summary>
+    public static string Change(PropertyChange c, GeometryChange? geometry = null, bool full = false) => c.Property switch
     {
         PropertyKind.Transform => c.From is null && c.To is not null ? c.To : "transform changed",
         PropertyKind.Geometry => geometry is { Level: not (GeometryLevel.Unclassified or GeometryLevel.Unchanged) } g
-            ? Level(g.Level) + (string.IsNullOrEmpty(g.Detail) ? "" : ": " + g.Detail)
+            ? Level(g.Level) + ((full ? g.Detail : g.Summary ?? g.Detail) is { Length: > 0 } d ? ": " + d : "")
             : "shape changed",
         PropertyKind.UserText when c.From is null => $"user text + {c.Key} = {c.To}",
         PropertyKind.UserText when c.To is null => $"user text − {c.Key}",
