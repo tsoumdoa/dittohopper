@@ -148,8 +148,25 @@
       write would make in the chosen version;
     - the fingerprint normaliser parses only known framing (payloads stay byte for byte); fingerprints are
       immutable; a settings-only change says "settings changed".
+  - Sol's third review (round 3), under a stated threat model (ordinary concurrent saves, crashes, power loss, our
+    own bugs; not a hostile local process):
+    - staging files are held by handle from creation and published or discarded through it, never by path;
+    - a replaced file keeps the original's access rules (or isn't replaced), its owner where permitted, and its
+      alternate data streams;
+    - every target stays locked for the whole write, and absent ones are checked again before the first
+      replacement; each queued write's deadline is checked just before it runs;
+    - the fingerprint takes named views, embedded files, render content and plug-in data; named views are
+      carried; what the file on disk has that the write removes is listed;
+    - every file setting is carried and checked; a Model in custom units is never written (RhinoCommon can't
+      write their scale);
+    - journals: a GUID name, a magic field and schema, only this folder's leaf names; verified before they are
+      trusted or deleted; a journal failure puts the original back; no exception leaves a commit without an outcome;
+    - a drive that can't confirm file identity is noted on the row, and auto-write leaves its files alone; a
+      version-only change says "file version changes".
   - Limits found in RhinoCommon 8 (see design.md, "v3a as built"), each listed on the file it affects before Write:
-    - `File3dm.Read` lists no views or named views, so they aren't carried, and a file on disk is marked "not checked".
+    - `File3dm.AllViews` shares one table with `AllNamedViews` and, read first, empties both, so model views aren't
+      carried and a file on disk is marked "not checked" for them; named views are carried.
+    - Custom units' name and scale can't be written, so such a Model isn't written.
     - Text is written as plain text with its font, bold and italic, since `File3dm` has no way to add a `TextEntity`.
     - An open document's lights can't be written.
     - Render content, embedded files and other plug-ins' document data can't be carried, in the Model or in the file

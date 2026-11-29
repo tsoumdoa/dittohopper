@@ -147,12 +147,21 @@ reported by its journals; point, text and block-member user text, nested block d
 layer surviving a write; and the audit listing what the writer drops. `ModelTests` checks a failure after the first
 replacement saying what was written.
 
+Round 3 added to `WriteSafetyTests`: a staging file that can't be swapped before it is published; a replacement
+keeping the original's access rules (an explicit deny) and streams (a named one, `Zone.Identifier`), and refusing
+when the rules can't be copied; Sol's three-job repro (a file appearing at an absent target during the checks);
+named views and every file setting surviving a write; journal failures before and after the old file moves aside;
+an unexpected exception anywhere ending in an outcome; files named like a journal (`{}`, `[]`, another target's)
+left alone; and a journal naming only its own folder.
+
 `WriteSafetyGhTests` (Grasshopper): no write inside an outer solution; Run held True writing once per press; a live
 Model whose carried settings changed not written; the obsolete Snapshot keeping v2's projection (with a rename of an
 unused block); what a write would remove from the file on disk listed; a `\\localhost\C$` alias of a file being the
 same file (and `\\?\` rejected); a queued write dropped when an input, the component, its definition or the active
 document changed, or after 10 s; an interrupted write shown on its file; and a file skipped only when, read as it
-is, it equals what the write would make.
+is, it equals what the write would make. Round 3: each queued write checking its own deadline; an embedded PNG or a
+named view on disk never skipped (against a control that is); Sol's SurveyLink custom units never written; and a
+drive that can't confirm file identity noted and never auto-written.
 
 `AuthoringTests` (Core, always run) covers the token parser, rejected token values, partly qualified and extended
 paths, aliases (an administrative share included) and collisions, the plan and its quiet-change wording, the

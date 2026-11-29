@@ -144,9 +144,9 @@ file is written. A file Rhino saved is rewritten once (it holds views and other 
 carry); a file DittoHopper wrote is skipped while the Model is unchanged. A file holding SubD is rewritten
 every time (its data holds a counter that changes on every write), and its row says so.
 
-Each file goes to a staging file beside it first. When every one is written, each target is checked
-again and locked (no other program can open, change or move it until the write ends), then the new file
-is swapped in. No step ever overwrites a file. Until the first file is replaced the write is all or
+Each file goes to a staging file beside it first, held so no other program can touch it. When every
+one is written, each target is checked again and locked (no other program can open, change or move it
+until the write ends), then the new file is swapped in. No step ever overwrites a file. Until the first file is replaced the write is all or
 nothing; if something fails after that, the write stops there and each row says what happened and where
 the old file is. A write that was interrupted (Rhino closed, say) is reported on its files the next time
 you review them. **Backup** keeps the replaced file as `name.bak.3dm`, or `name.bak-2.3dm` and so on.
@@ -173,11 +173,16 @@ Some data can't be carried, and the body says so on each file it affects, before
 - a live document's lights (a file's lights are carried, each on its layer);
 - anything else the writer can't keep exactly (another plug-in's data on an object, a block's units):
   each such object or block definition is found by reading the built file back, and listed;
-- named views and view layouts (RhinoCommon's file reader doesn't list them, so they can't be checked
-  either: a file on disk is marked as not checked);
+- model views, the viewport layout (RhinoCommon's file reader can't list them, so a file on disk is marked
+  as not checked; named views are carried);
 - Rhino 8 render content, embedded files and other plug-ins' document data, in the Model or in the file
   on disk that the write would replace;
 - render meshes (Rhino rebuilds them).
+
+A Model in custom units (SurveyLink, say) isn't written at all: RhinoCommon's file writer can't write a
+custom unit's name and scale, so the file would be rescaled. A replaced file keeps the original's access
+rules (or isn't replaced) and its alternate data streams. On a drive that can't confirm file identity
+(FAT, exFAT, some network servers) the row says so, and Write on every change leaves that file alone.
 
 A write isn't on any undo stack.
 
