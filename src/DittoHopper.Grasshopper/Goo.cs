@@ -130,13 +130,7 @@ public sealed class SnapshotGoo : GH_Goo<RhinoSnapshot>
     public override bool IsValid => Value is not null;
     public override string TypeName => "Model Snapshot";
     public override string TypeDescription => "One Rhino model, captured for diffing";
-    /// <summary>
-    /// The file was read after it changed during the solution that read it: not the model as of that solution's start.
-    /// Model Diff treats a result from it as stale. The reading Snapshot reads it again in a follow-up solution.
-    /// </summary>
-    public bool StaleRead { get; init; }
-
-    public override IGH_Goo Duplicate() => new SnapshotGoo(Value) { StaleRead = StaleRead }; // immutable
+    public override IGH_Goo Duplicate() => new SnapshotGoo(Value); // immutable
 
     public override string ToString()
     {

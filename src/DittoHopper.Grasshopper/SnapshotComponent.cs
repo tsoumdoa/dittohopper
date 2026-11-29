@@ -56,8 +56,12 @@ public sealed class SnapshotComponent : DittoComponent
         base.BeforeSolveInstance();
     }
 
+    /// <summary>How many times it solved: for tests.</summary>
+    internal int Solves { get; private set; }
+
     protected override void SolveInstance(IGH_DataAccess da)
     {
+        Solves++;
         string? path = null;
         da.GetData(0, ref path);
         var glob = new LayerPatterns(Texts(da, 1));
@@ -87,19 +91,20 @@ public sealed class SnapshotComponent : DittoComponent
             if (snapshot.Model.Objects.Count == 0)
                 AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, $"No objects on layers matching {glob}.");
         }
-        // A file that changed during this solution before it was read: the snapshot says so, so Model Diff downstream
-        // treats its result as stale until the follow-up re-read.
-        da.SetData(0, new SnapshotGoo(snapshot) { StaleRead = source.StaleRead });
+        da.SetData(0, new SnapshotGoo(snapshot));
     }
 
     protected override void AfterSolveInstance()
     {
         source.End();
         // The file changed during this solution before it was read: the next solution, whose start includes the change,
-        // reads it again (and expires what is downstream).
-        if (source.StaleRead && OnPingDocument() is { } doc && !followUp)
+        // reads it again (and expires what is downstream). Once per change: tied to the versions read, never asked again
+        // for the same ones. What this solution passed on may reflect the newer file (Grasshopper's file semantics).
+        if (source.StaleRead && OnPingDocument() is { } doc && !followUp && source.ReadKey != followUpCause)
         {
             followUp = true;
+            followUpCause = source.ReadKey;
+            FollowUps++;
             doc.ScheduleSolution(SnapshotSource.RefreshDelay, scheduled =>
             {
                 followUp = false;
@@ -110,6 +115,10 @@ public sealed class SnapshotComponent : DittoComponent
     }
 
     private bool followUp;
+    private string? followUpCause;
+
+    /// <summary>How many follow-up solutions this component asked for: for tests of the bound.</summary>
+    internal int FollowUps { get; private set; }
 
     /// <summary>
     /// The top-level solution start: if the file this component read has changed on disk since (its length or last write
@@ -124,6 +133,7 @@ public sealed class SnapshotComponent : DittoComponent
     protected override void DocumentMoved()
     {
         followUp = false;
+        followUpCause = null;
         source.Moved();
     }
 

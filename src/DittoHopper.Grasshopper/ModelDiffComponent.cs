@@ -173,11 +173,12 @@ public sealed class ModelDiffComponent : DittoComponent
     /// <summary>B was the open document itself (nothing connected to B) in the last solve.</summary>
     private bool liveB;
 
-    /// <summary>An input snapshot was read from a file that changed during its solution (<see cref="SnapshotGoo.StaleRead"/>).</summary>
-    private bool inputStale;
-
-    /// <summary>Follow-ups asked for in a row because a solution had no start record: one is tried, then it stays STALE.</summary>
-    private int unrecordedFollowUps;
+    /// <summary>
+    /// What the last follow-up was asked for: B's document and change count, whether the solution had a start record,
+    /// and the files read with their versions. A follow-up is never asked for twice for the same cause, so with nothing
+    /// changing outside, follow-ups stop.
+    /// </summary>
+    private string? followUpCause;
 
     /// <summary>The last solve's diff was already stale against its own solution's start (an edit during the solution).</summary>
     private bool staleAtSolve;
@@ -288,7 +289,6 @@ public sealed class ModelDiffComponent : DittoComponent
         }
         Forget();
         liveB = false;
-        inputStale = false;
         var gate = new LayerPatterns(Texts(da, 4));
         // A with nothing connected or stored: nothing to diff, and no verdict.
         if (Params.Input[0].SourceCount == 0 && Params.Input[0].VolatileDataCount == 0)
@@ -354,15 +354,13 @@ public sealed class ModelDiffComponent : DittoComponent
             BuildFocus(run, focus, doc);
         }
         // Pass as of the start of this solution: a model edited since, or during it before B was read, is never a pass.
-        staleAtSolve = StaleAtStart(run) || sources.StaleRead || inputStale;
+        staleAtSolve = StaleAtStart(run) || sources.StaleRead;
         lastPass = State.Verdict(staleAtSolve).Pass is true;
-        // A live B read after an edit made during this solution, a file read after it changed during it, or a solution
-        // with no start record: the next solution, with a start that includes the change, reads it again. (A stale input
-        // snapshot is re-read by the Snapshot that made it.) Without a start record, one follow-up is tried, not more.
-        bool unrecorded = liveB && !InRecordedSolution;
-        unrecordedFollowUps = unrecorded ? unrecordedFollowUps + 1 : 0;
-        if (staleAtSolve && (liveB || sources.StaleRead) && (!unrecorded || unrecordedFollowUps <= 1) && OnPingDocument() is { } owner)
-            FollowUp(owner);
+        // A live B read after an edit made during this solution, a direct file read after it changed during it, or a
+        // solution with no start record: the next solution, with a start that includes the change, reads it again. One
+        // follow-up per cause; the same cause (nothing changed outside since) never asks again.
+        if (staleAtSolve && (liveB || sources.StaleRead) && OnPingDocument() is { } owner)
+            FollowUp(owner, $"{(InRecordedSolution ? "start" : "unrecorded")}:{run.B.DocumentSerialNumber}:{run.B.DocumentVersion}:{sources.ReadKey}");
         if (review.Gate is not null) da.SetData(3, lastPass);
         Message = review.Gate is null ? null : lastPass ? "Pass" : "Fail";
     }
@@ -389,11 +387,7 @@ public sealed class ModelDiffComponent : DittoComponent
                 : $"{name} holds no model: give it a Snapshot or the path of a .3dm file.");
             return null;
         }
-        if (Unwrap<RhinoSnapshot>(goo) is { } snapshot)
-        {
-            if (goo is SnapshotGoo { StaleRead: true }) inputStale = true;
-            return snapshot;
-        }
+        if (Unwrap<RhinoSnapshot>(goo) is { } snapshot) return snapshot;
         if (goo is GH_String text || (goo.ScriptVariable() is string))
             return sources.File(goo is GH_String s ? s.Value : (string)goo.ScriptVariable(), out _);
         AddRuntimeMessage(GH_RuntimeMessageLevel.Error, $"{name} needs a Snapshot or the path of a .3dm file, not {goo.TypeName}.");
@@ -649,10 +643,18 @@ public sealed class ModelDiffComponent : DittoComponent
 
     private bool expiryPending, followUpPending;
 
-    /// <summary>A solution after this one, to diff a live B again once the solution start includes the edit.</summary>
-    private void FollowUp(GH_Document doc)
+    /// <summary>How many follow-up solutions this component asked for: for tests of the bound.</summary>
+    internal int FollowUps { get; private set; }
+
+    /// <summary>
+    /// A solution after this one, to diff again once the solution start includes the change: at most one for each
+    /// <paramref name="cause"/>.
+    /// </summary>
+    private void FollowUp(GH_Document doc, string cause)
     {
-        if (followUpPending) return;
+        if (followUpPending || cause == followUpCause) return;
+        followUpCause = cause;
+        FollowUps++;
         followUpPending = true;
         doc.ScheduleSolution(SnapshotSource.RefreshDelay, scheduled =>
         {
@@ -688,7 +690,7 @@ public sealed class ModelDiffComponent : DittoComponent
         start = null;
         startOpen = null;
         expiryPending = followUpPending = false;
-        unrecordedFollowUps = 0;
+        followUpCause = null;
         sources.Moved();
         Watch(Run);
     }

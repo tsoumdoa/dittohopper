@@ -61,8 +61,9 @@ pause after the last edit; and the Compact verdict's tooltip; and round 5's: an 
 start, a file read through a Snapshot checked like a path, a file changed between the solution start and its read
 being stale, folder watchers shared and released (and retired by an error), and the card turning STALE when another
 document becomes the open one; and round 6's: a pasted Model Diff (through `MergeDocument`) judging its first
-solution as of its start, an undone delete and an opened file keeping the start record, a Snapshot's stale read
-making Model Diff stale, and a deleted file read again when it comes back. `DocumentChangesTests` checks that a
+solution as of its start, an undone delete and an opened file keeping the start record, and a deleted file read again when
+it comes back; and round 7's: a Snapshot re-reading a file changed during its solution in one follow-up, Sol's Data
+Dam setup settling, one follow-up per cause, and unrelated solutions with nothing changing scheduling nothing. `DocumentChangesTests` checks that a
 document that is gone is forgotten. Headless documents raise no `RhinoDoc` events, so those tests count a change themselves
 (`DocumentChanges.Note`); the screenshot run checks the real events.
 

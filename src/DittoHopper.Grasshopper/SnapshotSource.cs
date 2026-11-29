@@ -75,6 +75,13 @@ public sealed class SnapshotSource(GH_Component owner) : FileWatch.IConsumer
     /// </summary>
     public bool StaleRead { get; private set; }
 
+    /// <summary>
+    /// The files this solve read and their versions, as one key: what a follow-up for a file changed during the solution
+    /// is tied to, so the same change never asks for a second one.
+    /// </summary>
+    public string ReadKey => string.Join("|", files.OrderBy(f => f.Key, StringComparer.OrdinalIgnoreCase)
+        .Select(f => $"{f.Key}:{f.Value?.Length}:{f.Value?.WrittenTicks}"));
+
     /// <summary>True while it watches the files the last solve read.</summary>
     public bool WatchingFiles => tracking;
 

@@ -1816,16 +1816,19 @@ public sealed class ModelDiffPanelTests(RhinoHost host, ITestOutputHelper output
     });
 
     /// <summary>
-    /// Sol's repro (2): a Snapshot of a file that changed during the solution, before the Snapshot read it (written by a
-    /// component upstream), wired into Model Diff's A. The stale read travels on the snapshot: Model Diff is STALE with
-    /// Pass False, and the Snapshot's follow-up re-read clears it.
+    /// A file that changes during the solution, before the Snapshot reads it (written by a component upstream): the
+    /// Snapshot asks for one follow-up solution, which re-reads it, and that solution's verdict reflects the new file.
+    /// The verdict of the solution in which it changed may already reflect it too (Grasshopper's file semantics).
     /// </summary>
     [RhinoFact]
-    public void AStaleReadInASnapshotMakesModelDiffStale() => host.Run(() =>
+    public void ASnapshotReReadsAFileChangedDuringItsSolution() => host.Run(() =>
     {
         Gh.Load();
-        var pair = FixturePair.Create("r6-snap-stale", BuildModel, _ => { });
-        var five = FixturePair.Create("r6-snap-stale-5", BuildModel, b => Model.Transform(b, "column", Transform.Translation(0, 0, 5)));
+        var pair = FixturePair.Create("r7-snap-reread", BuildModel, _ => { });
+        // The folder watcher's refresh for the write waits for a quiet period: a clock the test moves past it.
+        long now = 0;
+        SnapshotSource.Clock = () => now;
+        var five = FixturePair.Create("r7-snap-reread-5", BuildModel, b => Model.Transform(b, "column", Transform.Translation(0, 0, 5)));
         string folder = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), "dittohopper-tests", Guid.NewGuid().ToString("N"))).FullName;
         try
         {
@@ -1843,22 +1846,169 @@ public sealed class ModelDiffPanelTests(RhinoHost host, ITestOutputHelper output
             Gh.Set(diff.Params.Input[4], new GH_String("Structure::*"));
             Gh.Solve(doc);
             Assert.Equal(false, PassOf(diff)); // the column moved 5 mm in B
+            Assert.Equal(0, snap.FollowUps);
 
             writer.Source = five.B; // A becomes B's copy, during the next solution, before the Snapshot reads it
             writer.ExpireSolution(false);
             Unrelated(doc);
-            Assert.True(((SnapshotGoo)Assert.Single(Gh.Out(snap, 0))).StaleRead);
-            Assert.True(diff.Stale);
-            Assert.Equal(false, PassOf(diff));
+            Assert.Equal(1, snap.FollowUps);
+            Assert.True(Pending(doc) >= 1);
+            int solves = snap.Solves;
 
-            Unrelated(doc); // the Snapshot's follow-up re-read
-            Assert.False(((SnapshotGoo)Assert.Single(Gh.Out(snap, 0))).StaleRead);
+            now = 10_000;
+            Unrelated(doc); // the follow-up: the Snapshot solves again, and the verdict is the new file's
+            Assert.Equal(solves + 1, snap.Solves);
             Assert.False(diff.Stale);
             Assert.Equal(true, PassOf(diff));
+            Assert.Equal(1, snap.FollowUps);
+            Unrelated(doc); // whatever the watcher's refresh expired, once
+            Assert.Equal(0, Pending(doc));
         }
         finally
         {
+            SnapshotSource.Clock = () => Environment.TickCount64;
             Directory.Delete(folder, true);
+        }
+    });
+
+    /// <summary>Solutions scheduled and not yet run in <paramref name="doc"/>.</summary>
+    private static int Pending(GH_Document doc) => ((System.Collections.IList)Field(doc, "m_scheduleDelegates")!).Count;
+
+    /// <summary>
+    /// Sol's round 7 setup (1), as it stands without the stale-read flag: Snapshot of a file → a Data Dam → Model Diff A,
+    /// B live, with a Gate. The file is replaced during a solution before the Snapshot reads it; the Dam forwards that
+    /// snapshot, then holds it ("Never"). Solutions after that must settle: no follow-up keeps rescheduling.
+    /// </summary>
+    [RhinoFact]
+    public void TheDataDamSetupSettlesWithoutEndlessFollowUps() => host.Run(() =>
+    {
+        Gh.Load();
+        var pair = FixturePair.Create("r7-dam", BuildModel, _ => { });
+        long now = 0;
+        SnapshotSource.Clock = () => now;
+        var five = FixturePair.Create("r7-dam-5", BuildModel, b => Model.Transform(b, "column", Transform.Translation(0, 0, 5)));
+        var rhino = RhinoDoc.OpenHeadless(five.B);
+        var previous = RhinoDoc.ActiveDoc;
+        RhinoDoc.ActiveDoc = rhino;
+        string folder = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), "dittohopper-tests", Guid.NewGuid().ToString("N"))).FullName;
+        try
+        {
+            string a = Path.Combine(folder, "A.3dm");
+            File.Copy(pair.B, a);
+            using var doc = new GH_Document { Enabled = true };
+            var writer = new FileWriter { Target = a };
+            writer.CreateAttributes();
+            doc.AddObject(writer, false);
+            var snap = Gh.Add<SnapshotComponent>(doc);
+            Gh.Wire(writer.Params.Output[0], snap.Params.Input[0]);
+            var dam = new global::Grasshopper.Kernel.Parameters.Param_GenericObject();
+            dam.CreateAttributes();
+            doc.AddObject(dam, false);
+            Gh.Wire(snap.Params.Output[0], dam);
+            var diff = Gh.Add<ModelDiffComponent>(doc);
+            Gh.Wire(dam, diff.Params.Input[0]);
+            Gh.Set(diff.Params.Input[4], new GH_String("Structure::*"));
+            Gh.Solve(doc);
+            Assert.True(diff.Sources.Live);
+
+            writer.Source = five.B; // replaced during the solution, before the Snapshot reads it
+            writer.ExpireSolution(false);
+            Unrelated(doc);
+            var forwarded = Assert.Single(Gh.Out(snap, 0));
+
+            // The Dam holds what it forwarded: "Never".
+            dam.RemoveAllSources();
+            dam.PersistentData.Clear();
+            dam.PersistentData.Append(forwarded);
+            dam.ExpireSolution(false);
+            now = 10_000; // past any refresh's quiet period
+            int diffFollowUps = diff.FollowUps;
+            for (int i = 0; i < 6; i++) Unrelated(doc);
+            Assert.Equal(0, Pending(doc));
+            Assert.True(diff.FollowUps - diffFollowUps <= 1, $"{diff.FollowUps - diffFollowUps} follow-ups from Model Diff");
+            Assert.True(snap.FollowUps <= 1, $"{snap.FollowUps} follow-ups from the Snapshot");
+        }
+        finally
+        {
+            SnapshotSource.Clock = () => Environment.TickCount64;
+            RhinoDoc.ActiveDoc = previous;
+            rhino.Dispose();
+            Directory.Delete(folder, true);
+        }
+    });
+
+    /// <summary>
+    /// Bounded follow-ups: a Model Diff (B live) that never hears its solutions start (a context that doesn't announce
+    /// them) fails closed and asks for a follow-up. It must ask once for that cause, not again in every solution after,
+    /// while nothing changes outside.
+    /// </summary>
+    [RhinoFact]
+    public void AFollowUpIsAskedForOncePerCause() => host.Run(() =>
+    {
+        Gh.Load();
+        var pair = FixturePair.Create("r7-cause", BuildModel, _ => { });
+        var rhino = RhinoDoc.OpenHeadless(pair.A);
+        var previous = RhinoDoc.ActiveDoc;
+        RhinoDoc.ActiveDoc = rhino;
+        try
+        {
+            var (doc, diff, _) = Minimal(pair.A, gate: "Structure::*");
+            using var _doc = doc;
+            Gh.Solve(doc);
+            Assert.Equal(true, PassOf(diff));
+            Assert.Equal(0, diff.FollowUps);
+
+            // Deaf to its solutions' starts from now on.
+            typeof(DittoComponent).GetMethod("Bind", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!
+                .Invoke(diff, [null]);
+            diff.ExpireSolution(false);
+            Unrelated(doc);
+            Assert.Equal(false, PassOf(diff)); // no start record: fails closed
+            Assert.Equal(1, diff.FollowUps);
+
+            for (int i = 0; i < 6; i++) Unrelated(doc);
+            Assert.Equal(1, diff.FollowUps);
+            Assert.Equal(0, Pending(doc));
+        }
+        finally
+        {
+            RhinoDoc.ActiveDoc = previous;
+            rhino.Dispose();
+        }
+    });
+
+    /// <summary>With nothing changing, solutions schedule nothing: no follow-ups, no refreshes, nothing pending.</summary>
+    [RhinoFact]
+    public void UnrelatedSolutionsWithNothingChangingScheduleNothing() => host.Run(() =>
+    {
+        Gh.Load();
+        var pair = FixturePair.Create("r7-quiet", BuildModel, _ => { });
+        var rhino = RhinoDoc.OpenHeadless(pair.A);
+        var previous = RhinoDoc.ActiveDoc;
+        RhinoDoc.ActiveDoc = rhino;
+        try
+        {
+            var (doc, diff, _) = Minimal(pair.A, gate: "Structure::*"); // a file in A, the live document in B
+            using var _doc = doc;
+            var snap = Gh.Add<SnapshotComponent>(doc);
+            Gh.Set(snap.Params.Input[0], new GH_String(pair.A));
+            Gh.Solve(doc);
+            Gh.Solve(doc);
+            int refreshes = diff.Sources.Refreshes, matches = diff.MatchRuns;
+            for (int i = 0; i < 10; i++)
+            {
+                Unrelated(doc);
+                Assert.Equal(0, Pending(doc));
+            }
+            Assert.Equal(0, diff.FollowUps);
+            Assert.Equal(0, snap.FollowUps);
+            Assert.Equal(refreshes, diff.Sources.Refreshes);
+            Assert.Equal(matches, diff.MatchRuns);
+        }
+        finally
+        {
+            RhinoDoc.ActiveDoc = previous;
+            rhino.Dispose();
         }
     });
 
