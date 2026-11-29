@@ -83,5 +83,9 @@
   stale file read travels on its snapshot to Model Diff. A missing file stays watched and checked, and is read again
   when it comes back. `DocumentChanges` forgets documents that are gone. The switch test now checks that the
   active-document event is heard.
+- Review fixes, round 7: the stale-read flag on Snapshot's output is removed (it could keep a held snapshot stale
+  forever, and a script round-trip dropped it). A file that changes during a solution is picked up by Snapshot's
+  automatic follow-up re-read; that solution's verdict may reflect the newer file. Follow-ups are bounded: each is
+  tied to its cause and never asked for twice for the same one, so solutions with nothing changing schedule nothing.
 - Privacy: a plain test checks that the shipped assemblies reference no networking, never read the user's or
   machine's name and start no process. The README says DittoHopper works offline with no telemetry.
