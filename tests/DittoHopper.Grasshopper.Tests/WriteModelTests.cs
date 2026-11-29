@@ -419,6 +419,7 @@ public sealed class WriteModelTests(RhinoHost host, ITestOutputHelper output)
         Gh.Solve(d.Doc);
         Assert.Contains("Version must be 8 or 7", Gh.Errors(d.Write));
         Assert.Equal(2, d.Write.FilesWritten);
+        Assert.Contains("Run was True, but Write Model had an error", d.Write.Status);
     });
 
     [RhinoFact]
@@ -519,8 +520,10 @@ public sealed class WriteModelTests(RhinoHost host, ITestOutputHelper output)
             rhino.Objects.AddPoint(new Point3d(1, 2, 3));
             DocumentChanges.Note(rhino);
             Assert.True(d.Write.Files[0].Model.OutOfDate);
-            // The review was of the model before the edit: Write waits.
-            Assert.False(new WriteSummary([.. d.Write.Files.Select(f => f.Plan)], d.Write.Files.Any(f => f.Model.OutOfDate), false).CanWrite);
+            // The review was of the model before the edit: Write waits for the next solution, and writes nothing now.
+            d.Write.ClickWrite();
+            Assert.False(File.Exists(Path.Combine(folder, "b.3dm")));
+            Assert.Contains("Write waits for the next solution", d.Write.Status);
             Gh.Solve(d.Doc);
             Assert.False(d.Write.Summary.Stale);
             d.Write.ClickWrite();

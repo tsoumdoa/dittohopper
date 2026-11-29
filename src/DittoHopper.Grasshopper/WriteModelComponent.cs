@@ -286,6 +286,8 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
         gateKey = string.Join("\n", gate.Text.Select(t => $"{t.Length}:{t}"));
         bool run = false;
         da.GetData(5, ref run);
+        // Run commits this solution's plan once it ends, unless this solve ends in an error (then it says so).
+        runRequested = run;
         da.GetData(6, ref backup);
         int v = 8;
         da.GetData(7, ref v);
@@ -353,7 +355,6 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
         da.SetDataList(0, files.Select(f => f.Run is null ? null : new ResultGoo(f.Run)));
         da.SetDataList(1, files.Select(f => f.Path));
         da.SetDataList(2, files.Select(f => written.Contains(f.Path)));
-        runRequested = run;
         Message = Summary.CanWrite ? Summary.Button : Summary.ToWrite == 0 && !Summary.AnyError ? "No change" : "Blocked";
     }
 
@@ -583,6 +584,12 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
         if (!Summary.CanWrite)
         {
             Say(Summary.Blocked ?? "Nothing to write.");
+            return;
+        }
+        // A live document's Model that changed since this review is stale now, even if it wasn't when the plan was made.
+        if (entries.Any(e => e.Model.OutOfDate))
+        {
+            Say("Model changed since this review: Write waits for the next solution.");
             return;
         }
         var targets = entries.Where(e => e.Plan.WillWrite).ToList();
