@@ -1,0 +1,272 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>DittoHopper v3: authoring models (mock)</title>
+<style>
+  :root { --canvas:#d4d4d4; --grid:#c9c9c9; --ink:#1f2328; --muted:#6b7280; --line:#e3e5e8; --paper:#fbfbfa;
+    --mod:#e8a33d; --add:#2e9e5b; --rem:#d0453a; --evt:#4b7bd8; --look:#b45309; }
+  * { box-sizing: border-box; }
+  body { margin:0; padding:12px; font:13px/1.35 "Segoe UI", system-ui, sans-serif; color:var(--ink); background:#fff; }
+  .wrap { width:1060px; zoom: var(--fit,1); }
+  @media (max-width:1100px) { .wrap { --fit:.67; } }
+  h1 { font-size:18px; margin:0 0 4px; }
+  p.lead { margin:0 0 10px; color:var(--muted); max-width:1000px; }
+  .tabs { display:flex; gap:6px; margin:8px 0; }
+  .tabs button, .sub button { font:inherit; border:1px solid #c9ccd1; background:#fff; border-radius:16px; padding:4px 12px; cursor:pointer; }
+  .tabs button.on, .sub button.on { background:#262a30; color:#fff; border-color:#262a30; }
+  .sub { position:absolute; left:20px; top:12px; display:flex; gap:6px; z-index:2; }
+  .sub button { font-size:11.5px; padding:2px 10px; }
+  .canvas { position:relative; width:1060px; height:560px; border:1px solid #a9a9a9; border-radius:4px; overflow:hidden;
+    background-color:var(--canvas); background-image:linear-gradient(var(--grid) 1px,transparent 1px),linear-gradient(90deg,var(--grid) 1px,transparent 1px); background-size:24px 24px; }
+  svg.w { position:absolute; inset:0; pointer-events:none; }
+  .card { position:absolute; background:var(--paper); border:1px solid #9aa0a6; border-radius:7px; box-shadow:0 1px 3px rgba(0,0,0,.18); font-size:11.5px; }
+  .card.err { border:2px solid var(--rem); }
+  .card .t { font-weight:600; font-size:12px; padding:6px 9px 2px; display:flex; gap:6px; align-items:center; }
+  .card .t .new { font-size:9.5px; font-weight:700; color:#fff; background:#4b7bd8; border-radius:6px; padding:0 5px; }
+  .card .b { padding:2px 9px 7px; color:#374151; }
+  .card .b .m { color:var(--muted); }
+  .strip { background:#fbe5e3; color:#7f1d1d; border-top:1px solid #f1b8b2; border-bottom:1px solid #f1b8b2; padding:4px 9px; font-size:11px; }
+  .strip code, .card code { font:10.5px Consolas,monospace; background:#eef0f3; border-radius:3px; padding:0 3px; color:#1f2328; }
+  .pin { position:absolute; font-size:10.5px; color:#333; background:var(--canvas); padding:0 3px; border-radius:6px; }
+  .txt { position:absolute; background:#fffbe0; border:1px solid #3a3a3a; padding:3px 6px; font:10.5px Consolas,monospace; white-space:pre; }
+  .txt .h { color:#6b7280; }
+  table.f { width:100%; border-collapse:collapse; margin-top:4px; }
+  table.f td { padding:3px 4px; border-top:1px solid var(--line); vertical-align:top; }
+  table.f td.n { font-weight:600; }
+  table.f td code { font-size:10.5px; }
+  .pill { display:inline-block; font-size:10px; border-radius:8px; padding:0 6px; margin-right:3px; font-weight:600; }
+  .a { background:#e3f4ea; color:#1d6b3f; } .r { background:#fbe5e3; color:#9b2c2c; } .mo { background:#fdefd9; color:#8a4b08; } .e { background:#e6edfb; color:#2c4f9b; } .z { background:#eef0f3; color:#6b7280; }
+  .btn { display:inline-block; border:1px solid #c9ccd1; border-radius:4px; padding:1px 8px; background:#fff; font-size:11px; margin-right:4px; }
+  .btn.pri { background:#262a30; color:#fff; border-color:#262a30; }
+  .btn.off { background:#e5e7eb; color:#9ca3af; border-color:#d1d5db; }
+  .badge { font-weight:700; font-size:10.5px; color:#fff; border-radius:8px; padding:0 6px; }
+  .pass { background:var(--add); } .fail { background:var(--rem); } .none { background:#9ca3af; }
+  .note { position:absolute; font-size:11px; color:#374151; background:rgba(255,255,255,.78); border-radius:4px; padding:3px 6px; max-width:240px; }
+  .below { display:grid; grid-template-columns:1fr 1fr 1fr; gap:12px; margin-top:12px; }
+  .box { background:#fff; border:1px solid #d5d8dc; border-radius:6px; padding:10px 12px; }
+  .box h3 { margin:0 0 6px; font-size:13px; } .box ul { margin:0; padding-left:17px; } .box li { margin:3px 0; }
+  .box code { font:11px Consolas,monospace; background:#eef0f3; border-radius:3px; padding:0 3px; }
+  .scene { display:none; } .scene.on { display:block; }
+  #split .fx { display:none; } #split.fixed .fx { display:block; } #split.fixed .er { display:none; }
+  #split span.fx { display:none; } #split.fixed span.fx { display:inline; }
+</style>
+</head>
+<body><div class="wrap">
+<h1>DittoHopper v3: author models as files, and check them with Diff</h1>
+<p class="lead">A <b>Model</b> wire carries a whole .3dm in memory: geometry, layers, blocks, materials, user text. Components build and reshape Models without touching the Rhino document. Nothing reaches disk until <b>Write Model</b>, and its body shows exactly what the write will change in each file.</p>
+<div class="tabs" id="tabs">
+  <button data-s="issue" class="on">1 · Issue one combined model</button>
+  <button data-s="split">2 · Split a model for consultants</button>
+  <button data-s="gh">3 · Write GH output to a file (no bake)</button>
+</div>
+
+<!-- Scenario 1 -->
+<div class="scene on" id="issue">
+<div class="canvas">
+  <svg class="w" width="1060" height="560">
+    <g stroke="#4a4a4a" stroke-width="2" fill="none">
+      <path d="M215 70 C 260 70, 250 150, 300 150"/><path d="M215 130 C 260 130, 250 160, 300 160"/><path d="M215 190 C 260 190, 250 170, 300 170"/><path d="M215 250 C 260 250, 250 180, 300 180"/>
+      <path d="M530 165 C 570 165, 560 150, 600 150"/>
+      <path d="M530 165 C 570 165, 540 420, 600 420"/>
+      <path d="M215 250 C 330 260, 420 460, 600 460" stroke-dasharray="5 3"/>
+    </g>
+  </svg>
+  <div class="txt" style="left:20px;top:58px">team/structure.3dm</div>
+  <div class="txt" style="left:20px;top:118px">team/facade.3dm</div>
+  <div class="txt" style="left:20px;top:178px">team/interiors.3dm</div>
+  <div class="txt" style="left:20px;top:238px">team/site.3dm</div>
+  <div class="card" style="left:300px;top:100px;width:230px;">
+    <div class="t">Merge Models <span class="new">NEW</span></div>
+    <div class="b">4 parts → 18,412 objects
+      <table class="f">
+        <tr><td class="n">Prefix</td><td>none <span class="m">(the default): layer paths kept as they are</span></td></tr>
+        <tr><td class="n">Clashes</td><td>Layer <code>Grid</code> in 2 parts, identical → merged<br><span style="color:var(--look)">Block <code>Door-A</code> differs → renamed <code>Door-A (facade)</code>, flagged</span></td></tr>
+      </table>
+    </div>
+  </div>
+  <div class="pin" style="left:262px;top:136px">Models</div><div class="pin" style="left:536px;top:150px">Model</div>
+  <div class="card" style="left:600px;top:40px;width:430px;">
+    <div class="t">Write Model <span class="new">NEW</span><span style="margin-left:auto;font-weight:400;color:var(--muted)">issue/combined.3dm</span></div>
+    <div class="b">
+      <div>This write changes <b>issue/combined.3dm</b> (last written 22 Nov):</div>
+      <div style="margin:5px 0"><span class="pill a">+46 added</span><span class="pill r">−12 removed</span><span class="pill mo">~131 modified</span><span class="pill e">3 layer events</span><span class="pill z">18,220 identical</span></div>
+      <div class="m">Changed by part: facade 121 · structure 52 · interiors 16 · site 0 · 1 block renamed on merge</div>
+      <div style="margin-top:6px"><span class="btn pri">Write</span><span class="btn">Open panel…</span><span class="m">keeps combined.bak.3dm · writes via temp file</span></div>
+    </div>
+  </div>
+  <div class="note" style="left:600px;top:192px">The body is the Model Diff summary <i>against the file on disk</i>. "Open panel" expands it to the full review list, so the issue sheet's "changes since last issue" comes for free.</div>
+  <div class="pin" style="left:420px;top:448px">the 4 parts → B</div>
+  <div class="pin" style="left:540px;top:404px">merged → A</div>
+  <div class="card" style="left:600px;top:380px;width:430px;">
+    <div class="t">Model Diff · tally <span style="margin-left:auto"><span class="badge pass">TALLY PASS</span></span></div>
+    <div class="b">Merged model vs its 4 parts: every object in exactly one part, nothing lost, nothing doubled.
+      <div style="margin-top:4px"><span class="pill z">18,412 accounted</span><span class="pill r">0 missing</span><span class="pill mo">0 in two parts</span><span class="pill a">0 extra</span></div>
+      <div class="m" style="margin-top:3px">1 table event (Door-A renamed on merge), which never fails a tally</div>
+    </div>
+  </div>
+  <div class="note" style="left:300px;top:300px;max-width:270px">Typical week: each person works in their own file. On issue day, merge, check, and write one combined model. Rhino's open document is never touched.</div>
+</div>
+</div>
+
+<!-- Scenario 2 -->
+<div class="scene" id="split">
+<div class="canvas">
+  <div class="sub" id="sub">
+    <button data-v="error" class="on">Leftovers: the error</button>
+    <button data-v="fixed">With a catch-all part</button>
+  </div>
+  <svg class="w" width="1060" height="560">
+    <g stroke="#4a4a4a" stroke-width="2" fill="none">
+      <path d="M222 82 C 262 82, 262 132, 300 132"/>
+      <path d="M100 172 C 200 172, 230 150, 300 150"/>
+      <path d="M128 262 C 220 262, 240 168, 300 168"/>
+      <path d="M530 132 C 570 132, 560 110, 600 110"/><path d="M530 150 C 570 150, 560 130, 600 130"/>
+      <path d="M530 132 C 570 132, 540 440, 600 440"/><path d="M222 82 C 400 82, 430 460, 600 460" stroke-dasharray="5 3"/>
+    </g>
+  </svg>
+  <div class="txt" style="left:20px;top:70px">received/consultant-full.3dm</div>
+  <div class="txt" style="left:20px;top:150px"><span class="h">Names</span>
+structure
+facade
+mep<span class="fx">
+rest</span></div>
+  <div class="txt" style="left:20px;top:240px"><span class="h">Patterns (one branch per part)</span>
+{0} Structure::*
+{1} Facade::*
+{2} MEP::*<span class="fx">
+{3} *</span></div>
+  <div class="pin" style="left:258px;top:116px">Model</div><div class="pin" style="left:258px;top:148px">Names</div><div class="pin" style="left:246px;top:178px">Patterns</div>
+
+  <div class="card err er" style="left:300px;top:96px;width:230px;">
+    <div class="t">Split Model <span class="new">NEW</span></div>
+    <div class="strip">17 objects match no part, so nothing was split:<br>&nbsp;&nbsp;<code>Default</code> 17<br>Add a catch-all part as the last branch, e.g. <code>rest ← *</code></div>
+    <div class="b">Rule: <b>named layer patterns</b> <span class="m">(the default)</span>
+      <table class="f">
+        <tr><td class="n">structure</td><td><code>Structure::*</code></td><td>9,012</td></tr>
+        <tr><td class="n">facade</td><td><code>Facade::*</code></td><td>6,240</td></tr>
+        <tr><td class="n">mep</td><td><code>MEP::*</code></td><td>2,901</td></tr>
+        <tr><td class="n" style="color:var(--rem)">no part</td><td><code>Default</code></td><td style="color:var(--rem)">17</td></tr>
+      </table>
+      <div class="m" style="margin-top:3px">Models and Names are empty. Leftovers lists <code>Default (17)</code>.</div>
+    </div>
+  </div>
+  <div class="card fx" style="left:300px;top:96px;width:230px;">
+    <div class="t">Split Model <span class="new">NEW</span></div>
+    <div class="b">Rule: <b>named layer patterns</b> <span class="m">(the default)</span>
+      <table class="f">
+        <tr><td class="n">structure</td><td><code>Structure::*</code></td><td>9,012</td></tr>
+        <tr><td class="n">facade</td><td><code>Facade::*</code></td><td>6,240</td></tr>
+        <tr><td class="n">mep</td><td><code>MEP::*</code></td><td>2,901</td></tr>
+        <tr><td class="n">rest</td><td><code>*</code></td><td>17 <span class="m">on Default</span></td></tr>
+      </table>
+      <div class="m" style="margin-top:3px">The first matching part wins, so <code>*</code> goes last. Block definitions are copied into each part that uses them.</div>
+    </div>
+  </div>
+  <div class="pin" style="left:536px;top:116px">Models</div><div class="pin" style="left:536px;top:152px">Names</div>
+
+  <div class="card er" style="left:600px;top:40px;width:430px;">
+    <div class="t">Write Model <span class="new">NEW</span><span style="margin-left:auto;font-weight:400;color:var(--muted)">out/{Name}.3dm</span></div>
+    <div class="b">
+      <div>No models in: Split Model has an error. <b>Nothing is written.</b></div>
+      <div style="margin-top:6px"><span class="btn off">Write</span><span class="m">files already in out/ are left alone</span></div>
+    </div>
+  </div>
+  <div class="card fx" style="left:600px;top:40px;width:430px;">
+    <div class="t">Write Model <span class="new">NEW</span><span style="margin-left:auto;font-weight:400;color:var(--muted)">out/{Name}.3dm · 4 files</span></div>
+    <div class="b">
+      <table class="f">
+        <tr><td class="n">structure.3dm</td><td><span class="pill mo">~38</span><span class="pill a">+4</span></td><td class="m">exists</td></tr>
+        <tr><td class="n">facade.3dm</td><td><span class="pill z">no change</span></td><td class="m">skipped</td></tr>
+        <tr><td class="n">mep.3dm</td><td><span class="pill a">new file</span></td><td class="m">2,901 objects</td></tr>
+        <tr><td class="n">rest.3dm</td><td><span class="pill a">new file</span></td><td class="m">17 objects</td></tr>
+      </table>
+      <div style="margin-top:6px"><span class="btn pri">Write 3 files</span><span class="btn">Open panel…</span><span class="m">unchanged files are not rewritten</span></div>
+    </div>
+  </div>
+
+  <div class="pin" style="left:420px;top:448px">whole → A</div>
+  <div class="pin" style="left:552px;top:300px">parts → B</div>
+  <div class="card er" style="left:600px;top:400px;width:430px;">
+    <div class="t">Model Diff · tally <span style="margin-left:auto"><span class="badge none">NO PARTS</span></span></div>
+    <div class="b m">B is empty: there is nothing to tally until the split has no leftovers.</div>
+  </div>
+  <div class="card fx" style="left:600px;top:400px;width:430px;">
+    <div class="t">Model Diff · tally <span style="margin-left:auto"><span class="badge pass">TALLY PASS</span></span></div>
+    <div class="b">consultant-full.3dm vs the 4 parts: 18,170 objects, each in exactly one part.
+      <div style="margin-top:4px"><span class="pill z">18,170 accounted</span><span class="pill r">0 missing</span><span class="pill mo">0 in two parts</span><span class="pill a">0 extra</span></div>
+      <div class="m" style="margin-top:3px">Block definitions used in several parts are copied into each, and counted once.</div>
+    </div>
+  </div>
+  <div class="note er" style="left:300px;top:330px;max-width:270px">One part per top-level layer, named your way. Leftovers are an error, never a surprise "Unassigned" file: here, 17 objects on <code>Default</code>.</div>
+  <div class="note fx" style="left:300px;top:330px;max-width:270px">A catch-all part makes the leftovers a deliberate file. The split → write → tally loop answers "did the split lose or duplicate anything?" before anything is sent out.</div>
+</div>
+</div>
+
+<!-- Scenario 3 -->
+<div class="scene" id="gh">
+<div class="canvas">
+  <svg class="w" width="1060" height="560">
+    <g stroke="#4a4a4a" stroke-width="2" fill="none">
+      <path d="M200 90 C 250 90, 250 140, 300 140"/><path d="M200 170 C 250 170, 250 155, 300 155"/><path d="M200 240 C 250 240, 250 170, 300 170"/>
+      <path d="M530 150 C 570 150, 560 110, 600 110"/>
+    </g>
+  </svg>
+  <div class="card" style="left:30px;top:70px;width:170px;"><div class="t">Panels (your GH)</div><div class="b m">1,240 surfaces</div></div>
+  <div class="txt" style="left:30px;top:158px">Facade::Panels::{Level}</div>
+  <div class="txt" style="left:30px;top:228px">user text: Type, Level, Panel-ID</div>
+  <div class="card" style="left:300px;top:110px;width:230px;">
+    <div class="t">Add to Model <span class="new">NEW</span></div>
+    <div class="b">Geometry + Layer + Name + Colour + User text → Model
+      <table class="f">
+        <tr><td class="n">Model</td><td>empty: a new model in the document's units</td></tr>
+        <tr><td class="n">Key</td><td><code>Panel-ID</code>: stable IDs, so the next run diffs as "modified", not removed + added</td></tr>
+      </table>
+    </div>
+  </div>
+  <div class="card" style="left:600px;top:40px;width:430px;">
+    <div class="t">Write Model <span class="new">NEW</span><span style="margin-left:auto;font-weight:400;color:var(--muted)">out/facade-panels.3dm</span></div>
+    <div class="b">
+      <div style="margin:2px 0 5px"><span class="pill mo">~212 modified</span><span class="pill a">+8</span><span class="pill r">−8</span><span class="pill z">1,020 identical</span></div>
+      <div class="m">Most modified: Level 12–14 moved 150 mm in −Y (204)</div>
+      <div style="margin-top:6px"><span class="btn pri">Write</span><span class="btn">Open panel…</span><span class="m">right-click: write on every change (opt-in, off)</span></div>
+    </div>
+  </div>
+  <div class="note" style="left:600px;top:190px;max-width:420px">Replaces "bake into the open document": no undo clutter, no stale baked copies. Every write says what changed, and an unchanged rerun writes nothing.</div>
+</div>
+</div>
+
+<div class="below">
+  <div class="box"><h3>New components</h3><ul>
+    <li><b>Open Model</b>: a path or this document → Model. It replaces Snapshot; <b>Filter Model</b> takes over its Layers filter</li>
+    <li><b>Merge Models</b>, <b>Split Model</b>, <b>Add to Model</b></li>
+    <li><b>Write Model</b>: its body is a diff against disk, with an explicit Write button</li>
+    <li><b>Model Diff</b>: a list of parts on B is a tally (one verdict per component)</li>
+  </ul></div>
+  <div class="box"><h3>Safety rules</h3><ul>
+    <li>Nothing writes until you press Write. Writing on every change is opt-in per component.</li>
+    <li>Writes happen after a solution, never during one. Unchanged files are never rewritten.</li>
+    <li>Writes go to a temp file, then swap in. A .bak copy is optional.</li>
+    <li>Name clashes on merge: merge if identical, otherwise rename and flag. Never silently overwrite.</li>
+    <li>A split never drops an object: leftovers are an error.</li>
+  </ul></div>
+  <div class="box"><h3>Decided (2026-11-29)</h3><ul>
+    <li><b>Merge prefixes:</b> customizable, none by default. One Prefix per model, with tokens <code>{File}</code>, <code>{Name}</code>, <code>{Index}</code>.</li>
+    <li><b>Split rules:</b> top-level layer, layer depth, named layer patterns (the default), user-text key. One pattern per list item; commas are part of layer names.</li>
+    <li><b>Leftovers:</b> an error listing them by layer, with a catch-all suggestion. Nothing is written.</li>
+    <li><b>Files only:</b> plain .3dm. Worksessions, attached blocks, Z bands and a custom GH key come later.</li>
+  </ul></div>
+</div>
+<script>
+document.getElementById('tabs').addEventListener('click', e => {
+  const b = e.target.closest('button'); if (!b) return;
+  document.querySelectorAll('#tabs button').forEach(x => x.classList.toggle('on', x === b));
+  document.querySelectorAll('.scene').forEach(s => s.classList.toggle('on', s.id === b.dataset.s));
+});
+document.getElementById('sub').addEventListener('click', e => {
+  const b = e.target.closest('button'); if (!b) return;
+  document.querySelectorAll('#sub button').forEach(x => x.classList.toggle('on', x === b));
+  document.getElementById('split').classList.toggle('fixed', b.dataset.v === 'fixed');
+});
+</script>
+</div></body></html>

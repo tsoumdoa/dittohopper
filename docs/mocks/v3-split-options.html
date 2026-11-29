@@ -1,0 +1,69 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>DittoHopper v3: split rules (mock)</title><style>
+  /* Host theme variables, with fallbacks so the page renders standalone. */
+  body { font-family: var(--font-sans, "Segoe UI", system-ui, sans-serif); color: var(--foreground, #1f2328); background: var(--background, #fff); margin: 0; padding: 12px; font-size: 13px; }
+  h1 { font-size: 17px; margin: 0 0 4px; }
+  p.lead { margin: 0 0 12px; color: var(--muted-foreground, #6b7280); max-width: 900px; }
+  .src { border: 1px solid var(--border, #d5d8dc); border-radius: var(--radius, 6px); padding: 10px 12px; margin-bottom: 12px; display: flex; gap: 24px; align-items: flex-start; flex-wrap: wrap; }
+  .src h3, .opt h3 { margin: 0 0 4px; font-size: 13px; }
+  pre { margin: 0; font-family: var(--font-mono, Consolas, "Cascadia Mono", monospace); font-size: 11.5px; line-height: 1.45; color: var(--foreground, #1f2328); }
+  .muted { color: var(--muted-foreground, #6b7280); font-size: 12px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(330px, 1fr)); gap: 10px; }
+  .opt { border: 1px solid var(--border, #d5d8dc); border-radius: var(--radius, 6px); padding: 10px 12px; background: var(--card, #fbfbfa); position: relative; }
+  .opt.chosen { border: 2px solid var(--success, #2e9e5b); }
+  .opt.default { box-shadow: 0 0 0 3px var(--success-subtle, #e3f4ea); }
+  .opt.later { opacity: .72; border-style: dashed; }
+  .opt .k { display: inline-block; font-weight: 700; font-family: var(--font-mono, Consolas, monospace); background: var(--secondary, #eef0f3); border-radius: 4px; padding: 0 6px; margin-right: 6px; }
+  .tag { position: absolute; top: 9px; right: 10px; font-size: 10.5px; font-weight: 700; border-radius: 8px; padding: 0 7px; }
+  .tag.v3 { background: var(--success, #2e9e5b); color: #fff; }
+  .tag.lt { background: var(--secondary, #eef0f3); color: var(--muted-foreground, #6b7280); }
+  .files { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 6px; }
+  .f { font-family: var(--font-mono, Consolas, monospace); font-size: 11px; border: 1px solid var(--border, #d5d8dc); border-radius: 5px; padding: 2px 6px; background: var(--background, #fff); }
+  .f.un { border: 1px solid var(--destructive, #d0453a); color: var(--destructive, #d0453a); }
+  .in { margin-top: 6px; font-size: 12px; }
+  .in code { font-family: var(--font-mono, Consolas, monospace); font-size: 11px; background: var(--code-background, var(--secondary, #eef0f3)); padding: 0 4px; border-radius: 3px; }
+  .good { color: var(--success, #1d7a46); } .bad { color: var(--destructive, #b42318); }
+  .legend { display: flex; gap: 14px; margin: 0 0 10px; font-size: 12px; flex-wrap: wrap; }
+  .sw { display: inline-block; width: 12px; height: 12px; border-radius: 3px; vertical-align: -2px; margin-right: 4px; }
+</style></head><body>
+<h1>Split Model: which rules</h1>
+<p class="lead">The split rules compared on one example model. Decided 2026-11-29: A to D are in v3, and C (named layer patterns) is the default. E and F come later. In every rule, objects that match no part are an <b>error</b>, and nothing is written.</p>
+<div class="legend">
+  <span><span class="sw" style="border:2px solid var(--success, #2e9e5b)"></span>In v3</span>
+  <span><span class="sw" style="border:2px solid var(--success, #2e9e5b);box-shadow:0 0 0 3px var(--success-subtle, #e3f4ea)"></span>The default</span>
+  <span><span class="sw" style="border:1px dashed var(--border, #9aa0a6)"></span>Later</span>
+  <span><span class="sw" style="border:1px solid var(--destructive, #d0453a)"></span>Leftovers: an error</span>
+</div>
+<div class="src">
+  <div><h3>Example source: tower.3dm</h3><pre>Structure
+  ::Columns      (412)
+  ::Slabs        (38)
+Facade
+  ::Panels       (1,240, user text Zone=N|S|E|W)
+  ::Mullions     (2,010)
+MEP::Ducts       (301)
+Site             (55)
+Default          (17)</pre></div>
+  <div class="muted" style="max-width:360px">Every rule ends the same way: the <b>Models + Names</b> outputs go into Write Model (<code>out/{Name}.3dm</code>), and a tally checks that every object landed in exactly one part. Block definitions are copied into each part that uses them. The rule is picked from Split Model's right-click menu, which swaps its inputs.</div>
+</div>
+<div class="grid">
+  <div class="opt chosen"><span class="tag v3">v3</span><h3><span class="k">A</span>Top-level layer</h3>
+    <div class="files"><span class="f">Structure</span><span class="f">Facade</span><span class="f">MEP</span><span class="f">Site</span><span class="f">Default</span></div>
+    <div class="in">No setup at all. Never has leftovers: <code>Default</code> is a part too. <span class="good">Simplest.</span> <span class="bad">Can't group across layers.</span></div></div>
+  <div class="opt chosen"><span class="tag v3">v3</span><h3><span class="k">B</span>Layer depth N</h3>
+    <div class="files"><span class="f">Structure-Columns</span><span class="f">Structure-Slabs</span><span class="f">Facade-Panels</span><span class="f">Facade-Mullions</span><span class="f">MEP-Ducts</span><span class="f">Site</span><span class="f">Default</span></div>
+    <div class="in">Input <code>Depth = 2</code>. A finer version of A. Part names are layer paths (<code>Structure::Columns</code>); Write Model makes them file names.</div></div>
+  <div class="opt chosen default"><span class="tag v3">v3 · default</span><h3><span class="k">C</span>Named layer patterns</h3>
+    <div class="files"><span class="f">structure</span><span class="f">envelope</span><span class="f">services</span><span class="f un">error: 17 on Default match no part</span></div>
+    <div class="in"><code>structure ← Structure::*</code><br><code>envelope ← Facade::*</code> <code>Site</code> <span class="muted">(two list items)</span><br><code>services ← MEP::*</code><br>A Names list plus a pattern tree, one branch per part, one pattern per item; commas are part of layer names. The first matching part wins. Add <code>rest ← *</code> last to catch the 17. <span class="good">Fits most deliverable lists.</span></div></div>
+  <div class="opt chosen"><span class="tag v3">v3</span><h3><span class="k">D</span>User-text key</h3>
+    <div class="files"><span class="f">N</span><span class="f">S</span><span class="f">E</span><span class="f">W</span><span class="f un">error: 2,833 without Zone</span></div>
+    <div class="in">Input <code>Key = Zone</code>. Splits on data, not layers. Needs tagged objects; untagged ones are leftovers, so the error lists them by layer.</div></div>
+  <div class="opt later"><span class="tag lt">later</span><h3><span class="k">E</span>Levels (Z bands)</h3>
+    <div class="files"><span class="f">L00</span><span class="f">L01</span><span class="f">…</span><span class="f">L24</span><span class="f">Roof</span></div>
+    <div class="in">Input a list of level heights and names. Objects split by the Z of their centre or base; anything spanning levels goes to its base level, or to a "Spanning" part.</div></div>
+  <div class="opt later"><span class="tag lt">later</span><h3><span class="k">F</span>Custom key from Grasshopper</h3>
+    <div class="files"><span class="f">whatever your logic says</span></div>
+    <div class="in">Model → <code>Model Objects</code> (attributes as a list) → your GH logic → <code>Keys</code> (one per object) → Split. <span class="good">Covers everything above and any rule you invent.</span> <span class="bad">More wiring.</span></div></div>
+</div>
+</body></html>

@@ -8,9 +8,10 @@ DittoHopper compares two Rhino models and shows what changed, and just as clearl
 
 - **Start here:** build the UI-free diff core first (Architecture through Geometry below), tested against fixture file pairs. Then build the Grasshopper components on top.
 - **Settled:** items under Decisions were agreed with the owner. Don't reopen them without asking.
-- **Unsettled:** nothing is open right now. Items marked proposed are suggestions and can still change.
-- **Mocks:** the interactive HTML mocks are listed under Sources. They show the intended look; this doc is the spec. The current UI is [v2-gh-panel.html](mocks/v2-gh-panel.html).
+- **Unsettled:** the v3 questions under Open questions. Items marked proposed are suggestions and can still change.
+- **Mocks:** the interactive HTML mocks are listed under Sources. They show the intended look; this doc is the spec. The current UI is [v2-gh-panel.html](mocks/v2-gh-panel.html); v3 is [v3-authoring.html](mocks/v3-authoring.html).
 - **Direction (2026-11-29):** Grasshopper first. The v1a Rhino plug-in and viewport HUD were tried and dropped. The diff is the panel: Model Diff runs the diff and its body is the review panel on the GH canvas (see Decisions).
+- **Next (v3, 2026-11-29):** DittoHopper also authors models as files: a Model wire, Open / Filter / Merge / Split / Add to / Write Model, with the diff as the check before every write. See Authoring (v3).
 - **Terms:** A is the baseline model, B the later one. A *pair* is one A object matched to one B object. *Added* exists only in B, *removed* only in A.
 
 ## Purpose and goals
@@ -35,6 +36,8 @@ Non-goals for v0 to v2:
 - Merging two models. A per-change "Restore from A" action is in scope later.
 - Writing to either model unless the user explicitly asks (Stamp IDs, Restore from A). The diff itself is read-only.
 
+From v3, a third job (decided 2026-11-29): **authoring.** Combine separate files into the model the team issues, split a model into files for consultants, and write Grasshopper output to files instead of baking it, each checked by the diff before it is written (see Authoring (v3)). Merge Models combines *parts*. Merging two *revisions* of one model (a three-way merge) is still a non-goal. The diff itself stays read-only, and files are written only when the user presses Write (or opts in to auto-write).
+
 ## Architecture
 
 Build one UI-free diff core (a plain .NET 8 library with no Rhino types; a separate Rhino adapter snapshots models into it) and put thin shells on it. Grasshopper is the shell: Model Diff runs the diff and is the review panel on the canvas, where people review the changes; the other components filter, draw and automate.
@@ -49,6 +52,7 @@ Any two inputs can be A and B. The core's result is plain data, so every shell s
 | --- | --- | --- | --- |
 | Grasshopper components | v0 | Computational designers | Automate diffs, filter results, run QA gates, bake, export reports |
 | Model Diff as the review panel on the GH canvas | v2 | Modelers, PMs, reviewers | Diff, browse, zoom to and gate, in one component |
+| Authoring components on the Model wire | v3 | Computational designers, whoever issues the model | Open, filter, merge, split, add to and write models as files, with Write Model's body as the review of each write |
 | ~~Rhino plug-in: `DittoReview` command, docked panel, viewport HUD~~ | ~~v1a~~ | | Tried and dropped (2026-11-29), see Decisions |
 | Headless (Rhino.Compute) | Later | Teams, CI | Diff on every save, or in CI on each commit |
 
@@ -234,14 +238,14 @@ The output people want is a sentence like "Outside `Facade::*`, only 28 objects 
 
 **Model Diff, the review panel (v2, see [v2-gh-panel.html](mocks/v2-gh-panel.html)).** Model Diff runs the diff and its body is the review panel (decided 2026-11-29: "the diff is the panel"; the separate Review and Assert Unchanged components were folded into it). On the DittoHopper tab's Diff panel: no grey capsule, the white card is the whole component (rounded, a thin neutral border, a faint shadow). Input grips sit on its left edge and output grips on its right, near the top; their names are drawn outside the card, just above each grip's line, so a wire doesn't strike through them. The border carries the state the capsule would: selected green, warning orange, error red (the message shows as a one-line strip under the header, the full text in its tooltip); a disabled component is faded, and "preview off" shows beside the title.
 
-- **Inputs:** *A*, a Snapshot or a .3dm path (read and cached like Snapshot's); *B*, a Snapshot, a path, or, with nothing connected, the open document, live (the shared `SnapshotSource`: the same cache, document watch and debounce as Snapshot: a live snapshot is taken again once edits have paused for 400 ms, each edit starting the pause again). A connected A or B that brings no model (a Snapshot of a missing file, say) is an error naming it: the result and preview go, Pass is False with a Gate, and B never falls back to the open document. A file is cached by its version, its length and last write time (`FileVersion`), as Grasshopper's own file components see it; *Settings*, optional; *Scope*, optional layer globs, "I meant to change", the one place for a scope; *Gate*, optional layer globs that must not change (`*` for the whole model). Scope and Gate are lists, one pattern per item; a comma is part of a layer name, never a separator. With several items on A or B, the first is used and a warning says so. Only the card and the names' own boxes pick the component; the canvas beside the card stays empty canvas, and a name's tooltip is its parameter's.
+- **Inputs:** *A*, a Snapshot or a .3dm path (read and cached like Snapshot's); *B*, a Snapshot, a path, or, with nothing connected, the open document, live (the shared `SnapshotSource`: the same cache, document watch and debounce as Snapshot: a live snapshot is taken again once edits have paused for 400 ms, each edit starting the pause again). A connected A or B that brings no model (a Snapshot of a missing file, say) is an error naming it: the result and preview go, Pass is False with a Gate, and B never falls back to the open document. A file is cached by its version, its length and last write time (`FileVersion`), as Grasshopper's own file components see it; *Settings*, optional; *Scope*, optional layer globs, "I meant to change", the one place for a scope; *Gate*, optional layer globs that must not change (`*` for the whole model). Scope and Gate are lists, one pattern per item; a comma is part of a layer name, never a separator. With several items on A or B, the first is used and a warning says so (from v3, two or more Models on B make a tally; see Authoring (v3)). Only the card and the names' own boxes pick the component; the canvas beside the card stays empty canvas, and a name's tooltip is its parameter's.
 - **Outputs:** *Result*, the whole diff (for Diff Filter and Diff Preview). *Changes*, the rows the filter chips show, as a result holding only their change sets and table events (the whole diff with every chip on). *Focus*, the focused row's geometry (B's, or A's for removed objects). *Pass*, the one verdict: true when the gate passes and the diff is current (not stale, judged as of the solution start; see Evaluation order), false when the gate fails or the diff is stale, no data without a Gate; its reasons are in the verdict line's tooltip. (Ok, which also needed every *Needs a look* row ticked, was removed with the ticks on 2026-11-29.) The added, removed and modified objects and the table events come from Diff Filter.
 - **Caching:** the diff is matched and compared (`ModelDiff.Match`) only when A, B or the settings change; Scope only flags and groups, so a new Scope re-flags the matched diff (`ModelDiff.Flag`) without matching again; a new Gate only re-checks the gate. Focus, chips, tabs and Compact never touch the diff. Tests count the computations.
 - **Compact:** right-click → Compact gives a small card with the verdict and "7 changes · 2 need a look", grips and names as normal; saved with the file. The full panel is the default.
 - **Panel:** the logo, title and A → B; the verdict line (PASS / FAIL / NO GATE / STALE badge, the gate and its first reason, and "2 need a look" on the right); the summary sentence; filter chips (Needs a look, Modified, Added, Removed, Events toggle rows; Unchanged shows its count); tabs Changes and Unchanged (identical objects per layer). Rows are grouped *Needs a look*, *Table events*, *In scope* (or *Changes*); causes first, objects second. Each row has a stripe in its kind's colour at the left padding, its name, a description of at most two lines (without the layer, which has its own column; a shape edit in a few words, "12 of 24 control points moved 700 mm in Z", with the per-point list in the card), flags and its layer. The focused row expands into a card: each property from → to, why it is flagged, "Matched by", and Zoom to and Select in Rhino. The footer shows "7 changes · 2 need a look", and Prev ▲ ▼ Next for the previous and next visible row.
 - **Interaction:** click a row to focus it, double-click to zoom to it. The mouse wheel zooms the canvas, so the list scrolls with its own scrollbar and ▲ ▼. Resize by dragging the bottom-right grip (default about 520 × 560 overall, minimum about 380 × 350); the size is saved. Hit regions are in canvas units, so clicks land at any canvas zoom. Below 60 % canvas zoom the panel draws only the verdict and the counts. A click expires only this component.
 - **Panel state:** the size, chips, tab, focus and Compact are saved in the .gh file (format 3; formats 1 and 2 also held ticks, which are ignored on read). The focus is kept by the row's identity (its event, or its kind, property and objects), so it survives a solve of the same change and a new Scope. The logic is Core's `PanelState`, unit tested. Resizing and Compact can be undone and mark the file modified; tab, chips, focus and scrolling are view state, saved with the next save without making the file dirty.
-- **One diff:** one Model Diff compares one A with one B, and outputs only for that one.
+- **One diff:** one Model Diff compares one A with one B, and outputs only for that one. From v3 the rule is one verdict per component: a diff, or a tally of A against a list of parts on B (see Tally).
 - **Saved state** is read defensively: a missing, older, newer or corrupt chunk loads as defaults and never throws.
 - **Viewport:** the component's preview (it follows the preview toggle) draws only the focused row: bold in its kind's colour, and its A version as a thin dashed ghost. Diff Preview still colours everything.
 - **Zoom to** zooms the active view to the focused row. **Select in Rhino** works only when B is the open document (live); otherwise it says B is a file.
@@ -260,6 +264,235 @@ The output people want is a sentence like "Outside `Facade::*`, only 28 objects 
 | Diff Filter | Result, Kind (e.g. moved, added), Layer glob | Objects, Info, Events | The objects by kind, and the table events |
 | Diff Preview | Result, Ghost A | None (viewport preview) | Status colors |
 | Stamp IDs | Objects, Key, Run | Objects | Opt-in utility; writes `diff:uid` |
+
+## Authoring (v3)
+
+v3 grows DittoHopper from diffing models into writing them as files, with the diff as the check step (decided 2026-11-29). It stays one plug-in: the authoring components and the diff share the Model type, and the diff is how you check what you authored. The mock is [v3-authoring.html](mocks/v3-authoring.html); the split rules are compared in [v3-split-options.html](mocks/v3-split-options.html). Plain `.3dm` files only: no worksessions, and no attached or linked blocks (decided).
+
+**The workflows it serves** (owner, 2026-11-29):
+
+- **Issue one combined model.** People work in separate files for convenience, but the team issues one combined model. Open each file, Merge Models, check the result with a tally, then Write Model.
+- **Split a model for consultants.** One model goes out as one file per discipline: Split Model, then Write Model with `out/{Name}.3dm`, then a tally to prove nothing was lost or doubled.
+- **Write Grasshopper output to a file instead of baking.** Add to Model, then Write Model. Rhino's open document is never touched, and every write says what it changes.
+
+### The Model type
+
+A **Model** wire carries a whole `.3dm` in memory: objects (geometry and attributes, user text included), layers, block definitions, materials, linetypes, dimension styles, groups, named views, document user text, units and tolerances. Its type name is "DittoHopper Model", so it isn't confused with Rhino 8's own Model Object and Model Layer types.
+
+**Implementation (proposed): DittoHopper's own immutable model, with `File3dm` only at the edges.** v2's internal `ModelSource` grows into a public, immutable `Model` in `DittoHopper.Rhino`. `ModelSource` holds the RhinoCommon objects and tables gathered from a `File3dm` or a `RhinoDoc`.
+
+- A Model is a set of tables and a list of objects. Each entry is frozen once it is in a Model: nothing changes it afterwards. An entry is an object (its `GeometryBase` and `ObjectAttributes`), a layer, a block definition with its members, a material, and so on.
+- **Copy-on-write between components.** A component that changes a Model calls `model.Edit()`. That returns a builder that shares every entry with the input. The component replaces only the entries it changes (duplicating their geometry or attributes) and builds a new Model. The input Model is untouched, so two components wired to one output never see each other's edits, and `Duplicate()` on the Goo costs nothing. A Split into four parts shares the geometry of the whole; it doesn't copy 18,000 objects four times.
+- **Reading:** `File3dm.Read`, copy out, dispose. A Model never holds a `File3dm` open: `File3dm` is `IDisposable` and native, and Grasshopper data can sit in a cache for hours. Models read from files are cached by path and `FileVersion`. Every component that reads the same file shares the one cached Model: Open Model, Model Diff's paths, and Write Model's disk side. So each file version is read only once.
+- **Writing:** Write Model builds a fresh `File3dm` from the Model and writes it. A file that was read is never changed in place and written back.
+- **Why not wrap `File3dm` directly:** it has no cheap clone (a deep copy means serialising and reading it again). Changing a shared instance breaks Grasshopper's data sharing. Its table indexers return nulls in RhinoCommon 8 (see the Rhino tests README). The price of an own model is the fidelity work below.
+- **Fidelity.** The Model carries everything in the list above. A file can also hold tables that DittoHopper never edits: named construction planes, notes, render settings and environments, Rhino 8 render content, embedded files, the earth anchor. Each Model has one *base* source (the first model of a Merge, the whole of a Split). These tables are copied unchanged from the base and written back. Some data can't be carried: plug-in user data whose plug-in isn't loaded (if RhinoCommon drops it on copy), and render and analysis meshes, which are never written. Write Model's body lists that loss as a warning on each file it affects; it is never lost silently. Verify each item's RhinoCommon API against Rhino 8.20 before relying on it.
+- **Provenance.** Every Model records its sources: each file's path and `FileVersion`, or, for a live document, the document and its change count. Write Model uses this for the loop rule and for staleness (see Evaluation order for writes).
+- **Deterministic IDs.** Every ID a DittoHopper component creates is derived from its inputs, never random. That covers a layer made from a prefix or a path, an object from Add to Model, and an ID reassigned on a clash. Each is a name-based UUID in a fixed DittoHopper namespace. The same inputs give the same Model with the same IDs, so a rerun that changes nothing writes nothing.
+
+**Model Diff's snapshot comes from the Model.** The diff core still takes a `ModelSnapshot`, which has no Rhino types. A Model computes its snapshot (`RhinoSnapshot`) lazily, once, and keeps it. A Model never changes, so the cached snapshot is always valid. Per-object records (geometry signature and hash) are cached per entry. A Model made by copy-on-write therefore hashes only the entries it changed: a Split's parts, a Merge's result and an Add to Model all reuse the input's hashes. The snapshot's own normalising stays inside the snapshot (it diffs a Surface as a Brep and keeps its own copies of geometry); the Model keeps the original geometry. When Model Diff's B is empty, it keeps v2's live `SnapshotSource` for the open document and copies no Model, so a diff-only user pays nothing extra.
+
+**Open Model replaces Snapshot (decided here; a stated breaking change).** Open Model does what Snapshot's Source and Saved did, and Filter Model does what its Layers filter did. To hold a snapshot back, put a Data Dam on a Model. The Snapshot component stays registered, hidden and marked obsolete, with its GUID and inputs, and outputs a Model, so v2 `.gh` files open and still work. What breaks: the "Model Snapshot" wire type is gone (Model Diff, its only consumer, takes Models), and Snapshot is no longer on the tab. v2 wasn't published, so this breaks nobody outside the repo.
+
+### Components (v3)
+
+| Component | Inputs | Outputs | What it does |
+| --- | --- | --- | --- |
+| Open Model | Source, Saved | Model | Reads a `.3dm` path (cached and watched by `FileVersion`), or the open document when Source is empty: live (debounced 400 ms, like v2's live Snapshot), or as last saved with Saved = True. The Model's name is the file name without extension |
+| Filter Model | Model, Layers | Model | Keeps the objects on matching layers (v2 layer patterns), with the tables they need (the carry rules under Split Model). Replaces Snapshot's Layers filter |
+| Merge Models | Models, Prefix | Model, Report | Combines parts into one Model. A clash is merged if identical, otherwise renamed and reported |
+| Split Model | Model, rule inputs | Models, Names, Leftovers | One Model per part. Leftovers are an error |
+| Add to Model | Model, Geometry, Layer, Name, Colour, User text, Key, Replace | Model | Adds Grasshopper geometry with attributes to a Model (empty = a new model). Replaces baking into the document |
+| Write Model | Model, Path, Settings, Scope, Gate, Run, Backup, Version | Result, Paths, Written | Diffs each Model against its file on disk and writes only when asked. Its body is the review |
+| Model Diff | A, B, Settings, Scope, Gate | Result, Changes, Focus, Pass | As in v2. A and B also take Models; a list of Models on B is a tally |
+
+Diff Settings, Diff Filter, Diff Preview and Stamp IDs don't change. Stamp IDs is still the only component that writes to the open document.
+
+### Open Model
+
+- **Source:** a path, or empty for the open document. A connected Source with no value is an error, never the open document (v2's rule for B).
+- **Saved:** with Source empty, reads the open document as last saved. An unsaved document is an error.
+- Files follow v2's file semantics exactly: the `FileVersion` cache, `FileWatch`, the solution-start check, and one follow-up for a file that changed while it was read. The live document follows the live Snapshot's rules: the debounce and the stale record. A Model of the live document is a copy taken at a known change count. Its provenance carries that count, so a downstream Write Model knows when the Model is out of date.
+- Relative paths resolve against the `.gh` file's folder. If the `.gh` file is unsaved, a relative path is an error. The same rule holds for every path input in v3.
+
+### Merge Models
+
+**Inputs:** *Models*, a list; *Prefix*, optional. **Outputs:** *Model*; *Report*, one line per clash, rename, unit conversion and ID change (also shown as the component's remarks). Models merge in list order. The first is the *base*: its settings, current layer and carried tables win.
+
+**Prefix (decided: customizable, no prefix by default).** With Prefix empty, layer paths stay as they are. Otherwise Prefix takes one item per model, or one item for every model; any other count is an error. The prefix is text put in front of each top-level layer's name: `{File}::` nests a model's layers under a parent layer named after its file, and `{File}-` renames its top-level layers. Prefixes apply to layers only. Blocks, materials, linetypes, dimension styles and groups follow the clash policy.
+
+**Tokens** (proposed; Write Model's Path uses the same ones):
+
+| Token | Value | Error when |
+| --- | --- | --- |
+| `{File}` | The model's source file name without extension (`structure` for `team/structure.3dm`). A Split part keeps its whole's file. For the open document, its file name | The model has no file (a new Add to Model model, an unsaved document) |
+| `{Name}` | The model's name: the file name for Open Model, the part name for Split Model | The name is empty |
+| `{Index}` | The model's index in the list, counted from 0 as in Grasshopper | Never |
+
+Tokens ignore case. `{{` and `}}` are literal braces. An unknown token is an error that names it. A prefix that would give an empty layer name (`::Walls`) is an error. Parent layers created by a prefix get deterministic IDs, so the next run finds the same layers.
+
+**Clash policy (decided: merge if identical, otherwise rename and flag, never silently overwrite).** For entries with the same name in two parts:
+
+| Table | A clash is | Identical means | If they differ |
+| --- | --- | --- | --- |
+| Layers | The same full path, after the prefix | Same colour, linetype, material, print colour and print width. Visible, locked and expanded are working state: they don't count, the base's values win, and the Report says so | The later layer becomes `Walls (facade)` (its model's `{File}`, or `(2)` if it has none). Its objects follow it, and it is flagged |
+| Block definitions | The same name | Same members, compared the way the diff compares definitions (geometry hashes, attributes, nested definitions) | Renamed to `Door-A (facade)`. That part's instances, nested ones included, point to the renamed definition |
+| Materials, linetypes, dimension styles | The same name | Same properties | Renamed the same way; references follow |
+| Groups | The same name | Never merged: membership in different files isn't the same group | The later group is renamed |
+| Named views, document user text | The same name or key | Same value | Views are renamed; for user text the base's value is kept and the Report says so |
+
+The Report also travels on the merged Model, so Write Model's body can show "1 block renamed on merge". A renamed entry that clashes again gets a counter (`Door-A (facade 2)`).
+
+**Units.** The merged Model takes the base's units and tolerances. A part in other units is scaled about the origin into them, geometry and block definitions included. The Report lists it as a warning, e.g. "site.3dm: metres → millimetres, scaled ×1000". How annotations scale still needs checking (see Open questions). A part with a tighter absolute tolerance than the base gets a warning.
+
+**Object IDs.** Unique IDs are kept. Two parts can hold the same object ID, which is common when files started from one template or one file was saved as another. Then the first object keeps it, and the later one gets a deterministic new ID, derived from its old ID and its model's index and file, so rerunning the merge gives the same IDs. The Report counts these. Layer and table IDs that collide under different names are handled the same way. Two objects that share a stable key (`diff:uid` or the Settings key) keep their user text, and a warning says Model Diff will pair only one of each.
+
+### Split Model
+
+**Inputs:** *Model*, then the rule's inputs. **Outputs:** *Models*, one per part, each named after its part; *Names*, the part names; *Leftovers*, lines of `layer (count)` for objects that match no part.
+
+**Rules (decided for v3).** You choose the rule from the right-click menu (saved in the `.gh` file). The menu swaps the inputs, as Grasshopper's own variable components do:
+
+| Rule | Inputs | Parts | Leftovers possible |
+| --- | --- | --- | --- |
+| **C. Named layer patterns (default)** | *Names*, a list; *Patterns*, a tree with one branch per name, one pattern per item | One per name. An object goes to the first part with a pattern that matches its layer | Yes |
+| A. Top-level layer | None | One per top-level layer, named after it | No |
+| B. Layer depth N | *Depth* | One per layer path cut to N levels (`Structure::Columns` at depth 2). An object on a shallower layer goes to that layer's part | No |
+| D. User-text key | *Key* | One per distinct value (exact, case-sensitive) | Yes: objects without the key, or with an empty value |
+
+Patterns are v2's layer patterns, one per list item, like Scope and Gate. There is no comma or semicolon splitting, because commas are part of layer names (decided). `Structure::*` matches the layers under `Structure` but not `Structure` itself, so a part that should hold both lists `Structure` and `Structure::*`. Names must be unique and not empty, and the number of branches must equal the number of names; otherwise it's an error. A part that matches nothing gives an empty Model with a warning, so the lists stay aligned with Names. Levels (Z bands) and a custom key computed in Grasshopper are not in v3 (see Roadmap: Later).
+
+**Leftovers are an error, and nothing is written (decided).** If any object matches no part, Split Model outputs no Models and no Names, so Write Model downstream has nothing to write. The error lists the unmatched objects grouped by layer, with counts, largest first:
+
+```
+17 objects match no part, so nothing was split:
+  Default  17
+Add a catch-all part as the last branch, e.g. Names "rest", Patterns "*".
+```
+
+A leftover layer can be the parent of a layer a pattern matches, such as objects on `Structure` when only `Structure::*` is given. Then the message says so and suggests adding `Structure`. The message shows the first 12 layers and "and N more"; the Leftovers output has them all, for a Panel.
+
+**What each part carries:**
+
+- **Objects** keep their IDs and attributes. A part then diffs against the previous issue of that part as modified, not removed + added, and a tally matches by ID.
+- **Layers:** every layer its objects use (the objects inside its block definitions included), plus all their parent layers, so the tree keeps its shape. Empty sibling layers are left out. Layer IDs are kept.
+- **Block definitions** are copied into each part that uses them, nested definitions included, at any depth (decided). A definition that no part uses is in no part, and the component remarks on it.
+- **Materials, linetypes, dimension styles:** those that its objects, layers and copied definitions reference.
+- **Groups:** a group whose members fall into two parts is in both, each with its members there, and a warning names it.
+- **Units, tolerances, named views, document user text and the carried tables** are copied into every part.
+
+### Add to Model
+
+**Inputs:**
+
+- *Model*: optional. Empty means a new Model in the open document's units and tolerances, with no file.
+- *Geometry*: a list.
+- *Layer*: a full path per object. Missing layers and their parents are created, with deterministic IDs and default properties.
+- *Name*.
+- *Colour*: empty means ByLayer.
+- *User text*: one branch per object, with `key=value` items, split at the first `=`.
+- *Key*: optional. The user-text key that identifies objects, e.g. `Panel-ID`.
+- *Replace*: false by default.
+
+Per-object inputs follow Grasshopper's longest-list matching. **Output:** *Model*.
+
+- **Stable IDs (proposed, from v0's Stamp IDs idea).** With a Key, an object's ID is derived from its key value, so the panel with `Panel-ID = F-0412` is the same object on every run: if it moves, it diffs as modified, not removed + added. An object without the key, or two objects with the same value, is an error. Without a Key, the ID is derived from the object's geometry hash, its layer, and its position among objects with the same hash and layer. Unchanged geometry keeps its ID; edited geometry gets a new one, which the diff still pairs by shape. Random IDs are never used: with them, an unchanged rerun would differ on every object and be rewritten every time.
+- **An ID already in the input Model** is an error, unless Replace is True. Then the new object replaces the old one. This is the in-place update: Open Model → Add to Model → Write Model to the same file.
+- Geometry is in the open document's units. If the Model uses other units, the geometry is scaled into them and a warning says so.
+- Kinds in v3c: points, curves, surfaces, Breps, extrusions, meshes, SubD and text. Block instances, hatches and dimensions come later.
+
+### Write Model
+
+**Inputs:**
+
+- *Model*: a list.
+- *Path*: one per Model, or one template for all (`out/{Name}.3dm`, with the tokens above).
+- *Settings*, *Scope* and *Gate*: as in Model Diff.
+- *Run*: a Boolean for a Button, to write from the definition.
+- *Backup*: false by default.
+- *Version*: the `.3dm` version, 8 by default.
+
+**Outputs:** *Result*, one diff per file (for Diff Filter and Diff Preview); *Paths*, the resolved paths; *Written*, per file, whether the last write wrote it.
+
+**The body is the review (decided).** Write Model is a frameless panel like Model Diff. Collapsed, its body has one row per file: the resolved path, then one of:
+
+- *new file*, with its object count;
+- *no change*, skipped;
+- the Model Diff counts against the file on disk now (`+46 −12 ~131 · 3 layer events · 18,220 identical`), plus "changed by part" for a merged Model.
+
+Select a file's row (or click **Open panel…**) to expand it into the full Model Diff review panel for that file, with A = the file on disk and B = the Model, and a back arrow to the file list. The **Write** button ("Write 3 files") is in the body and says what it will do. It is disabled while the review is stale, while a gate fails, or while any file has an error. The chips, the expanded file and the focused row are saved in the `.gh` file, as for Model Diff.
+
+- **Path resolution.** `{Name}` is made safe for a file name: `::` becomes `-` (`Structure::Columns` → `Structure-Columns`), and `< > : " / \ | ? *` each become `_`. Missing folders are created on write, and the row says so. Two Models that resolve to one path (after making the names safe, and ignoring case) are an error. A path count other than 1 or the number of Models is an error. With no Model connected, or an empty list, nothing is written and nothing is deleted.
+- **Unchanged files are never rewritten (decided).** The review diff uses tolerances and ignores some properties (data-only geometry, display order, a move inside one hash grid cell), so it can't decide whether to skip a file. Write Model also compares an *exact fingerprint* of the Model with one of the file on disk read as a Model. The fingerprint covers every carried property, with coordinates unsnapped, in a fixed order. If they are equal, the row says *no change* and the file is skipped. If they differ but the review finds no change, the row says "no reviewable change; 3 objects differ below tolerance or in ignored properties", and the file is written. A round-trip test proves that a written file, read back, has the Model's fingerprint. Any property that doesn't survive a round trip is left out of the fingerprint and documented.
+- **Atomic per file (decided).** Each file is written to a temp file in the target's folder (so on the same volume), then swapped in with `File.Replace`, or `File.Move` for a new file. With Backup, the replaced file is kept as `name.bak.3dm`: one generation, overwritten by the next write. The name doesn't collide with Rhino's own `.3dmbak`, and the file opens directly. A multi-file write writes every temp file first: if any fails, none is swapped in. If a swap fails after others succeeded (say a file was locked in between), the result is reported per file: a set of files can't be swapped atomically.
+- **What you saw is what is written.** Pressing Write binds to the plan the body shows: each file's Model, the `FileVersion` of the disk file that was diffed, and the settings. Just before writing, each target's `FileVersion` is checked again. A file that changed on disk since the diff is not written ("changed on disk since this review; review again"). The other files are still written, unless there is a Gate: then the whole write stops, as an issue set is all or nothing. A Model whose live-document source has changed since is stale: the body says "Model changed since this review", and Write waits for the next solution.
+- **Target open or locked (proposed).** A target that is open as a document in this Rhino is refused ("open in Rhino: close it or write elsewhere"). Otherwise Rhino's next save would overwrite the write, and the open document wouldn't show it. A target that another program holds (a sharing violation on the swap) is not written, and neither is one with a Rhino lock file beside it (another Rhino session; check how Rhino 8 uses lock files). The row says why. A target that the open document references in a worksession is just a file: writing it is allowed, and Rhino's worksession refresh picks it up.
+- **Version (proposed).** *Version* is 8 (the default) or 7. An older version is an error in v3, since SubD and other data need version 7 or later. If the file on disk is older than the version being written, the row warns: "file on disk is version 7; writing 8; set Version 7 to keep it". Render and analysis meshes are not written (Rhino rebuilds them on open), and the body says so once.
+- **Gate.** With a Gate, a file whose diff fails the gate blocks the whole write, since an issue set is all or nothing. The failing file's row says why.
+- **Write on every change (opt-in).** A right-click option, saved in the `.gh` file and shown as a badge in the body. It writes after every solution that changes a file's plan. It is never on by default, and the loop rules below switch it off for any file it would loop on.
+
+### Tally: Model Diff with a list of parts
+
+A tally checks a whole against its parts: the merged model against the files merged into it, or a model against the parts it was split into. **A is the whole and B is the list of parts, whichever was made first.**
+
+- **One verdict per component.** v2's rule becomes: one Model Diff gives one verdict, either a diff of one A with one B, or a tally of one A against a list of parts. Two or more Models on B make a tally, not several diffs; a single item is a normal diff. With several items on A, the first is still used, with a warning. This is a stated breaking change for B: in v2, several items on B meant "the first, with a warning".
+- **How it matches.** The whole is matched against each part separately, using only the cascade's certain passes (1–3: stable key, GUID, geometry hash). Splitting and merging never move geometry, and fuzzy passes against a part that lacks most of the whole would pair the wrong objects. Table maps work as in a diff: a layer renamed by a prefix, or a block renamed on a clash, is one table event and no object rows.
+- **What it reports:**
+  - *Missing*: objects of the whole that are in no part.
+  - *In two parts*: objects of the whole matched in more than one part.
+  - *Extra*: objects in a part that aren't in the whole.
+  - *Changed*: objects that matched but differ, in attributes or geometry.
+
+  Each is grouped by layer and part. Table events (renames from prefixes and clashes, unit conversions, definitions in no part) are listed and never fail a tally.
+- **Pass for a tally** is true when every object of the whole is in exactly one part, no part has an extra object, and no matched object changed. It is false otherwise, or when the tally is stale (as in v2). A tally always gives a Pass, with or without a Gate: the tally is the check. A Gate, if given, limits the tally to objects on matching layers. A tally doesn't use Scope, and a remark says so.
+- **The panel** shows TALLY PASS or TALLY FAIL with the first reason; chips for Missing, In two parts, Extra and Changed; the rows, grouped by kind and layer; and an Accounted tab with how many objects each part holds. Diff Filter takes the kinds `missing`, `doubled`, `extra` and `changed`. Diff Preview draws missing red and extra green; doubled and changed are amber, as modified is.
+
+### Evaluation order for writes
+
+These rules extend v2's evaluation order and file semantics. They don't change how anything is read.
+
+1. **A write never happens during a solution.** In `SolveInstance`, Write Model only plans: it resolves the paths, reads the files on disk (cached by `FileVersion`), diffs, fingerprints and shows the plan. Writing happens on Rhino's UI thread after a solution ends (`SolutionEnd`), never while one runs. So no reader in the same definition ever sees a file change mid-solution because of DittoHopper. v2's out-of-scope case, "a file written by an upstream component during the same solution", therefore can't come from Write Model.
+2. **What triggers a write:** a click on the body's Write button, a True on Run, or an auto-write. A click during a solution waits until the solution ends. If that solution changed the plan, the click is dropped and the body says "the review changed; check it and press Write again". A True on Run commits the plan of the solution in which Run was True, after that solution ends, and only if Write Model had no error in it.
+3. **After a write**, Write Model records each written file's new `FileVersion`, expires itself, and asks for one solution after the 400 ms file debounce. That solution's plan should say *no change* for every file it wrote; if not, a warning says the written file differs from the Model (a round-trip loss). Every other component that reads a written file is expired by `FileWatch`, as for any file change, through v2's paths: the watcher, its debounce, and the solution-start check. Such readers include Open Model, Model Diff with a path, and a Write Model that writes elsewhere but shows that file.
+4. **No loops.** A write can change its own input: Open Model reads `out/a.3dm` → Add to Model → Write Model writes `out/a.3dm`. The rules:
+   - A Model's provenance lists every file it was read from, through every component. If a target is among its own Model's sources, auto-write is off for that target, with a remark ("out/a.3dm is read upstream; press Write"). A manual Write is allowed: it's a deliberate in-place update, and the next review shows what a second write would change.
+   - The solution started by a write's own refresh never auto-writes. Follow-ups don't chain, as in v2.
+   - An auto-write never writes content that this component last wrote to that file (compared by fingerprint), and writes each target at most once per solution.
+   - A safety net covers loops the provenance can't see, such as another definition that reads and writes the same files, or a Pass that gates something upstream. If a target is auto-written five times within a minute, auto-write switches off, with a warning.
+5. **Undo.** A write isn't on Grasshopper's or Rhino's undo stack. Backup keeps one generation, and the body says when Backup is off.
+
+### Safety rules (summary)
+
+- Nothing reaches disk until Write is pressed, Run is True, or the opt-in auto-write is on.
+- Unchanged files are never rewritten. The test is the exact fingerprint, not the review diff.
+- Writes go to a temp file, then swap in. All temp files are written before any swap. A `.bak.3dm` is optional.
+- The file written is the one reviewed: a file that changed on disk since the review is not overwritten.
+- A clash on merge is merged if identical, otherwise renamed and reported. Nothing is silently overwritten.
+- A split never drops an object: leftovers are an error, and nothing is written.
+- Rhino's open document is never written, and a file open in Rhino is never overwritten.
+- No network, as always: the authoring components read and write only the paths you give them.
+
+## Prior art (v3)
+
+Checked on the web on 2026-11-29. The plug-ins' own documentation is thin, so several points rest on component listings and forum posts, and are marked as such.
+
+| Tool | Bake with attributes | Write a `.3dm` from GH | Read a `.3dm` without opening it | Merge or split files |
+| --- | --- | --- | --- | --- |
+| eleFront 5 | Yes: Bake Objects (layer, name, colour, user text as key-value pairs); a BakeName replaces earlier bakes ([food4rhino](https://www2.food4rhino.com/en/node/1830), [Grasshopper Docs](https://grasshopperdocs.com/addons/elefront.html)) | Yes. Bake Objects To File bakes to an external file with attributes ([docs](https://grasshopperdocs.com/components/elefront/bakeObjectsToFile.html)). Modify Rhino File adds objects to or removes them from an external file ([docs](https://grasshopperdocs.com/components/elefront/modifyRhinoFile.html)). Export Objects to a 3dm File takes baked objects' GUIDs ([docs](https://grasshopperdocs.com/components/elefront/exportToRhinoFile.html)) | Reference by BakeName takes an optional file path (a forum report: [thread](https://discourse.mcneel.com/t/reference-gh-geometry/202909)) | Merge Rhino Files merges each branch's files into one destination, with inputs for block-name and dimstyle-name handling ([docs](https://grasshopperdocs.com/components/elefront/mergeRhinoFiles.html)). No split component is listed |
+| Human (last listed 2019) | Yes: Bake Geometry, with Create / Modify Object Attributes ([Grasshopper Docs](https://grasshopperdocs.com/addons/human.html)) | None listed | Read 3dm File. A 2020 report says its attributes output showed the active document's tables ([thread](https://discourse.mcneel.com/t/read-3dm-file-human-plugin/98807)) | None |
+| Rhino 8 Grasshopper | Native Model Object, Model Layer and other Rhino types; bake from the component. A dedicated bake component was "still being worked on" when the guide was written ([guide](https://www.rhino3d.com/docs/guides/grasshopper/object-attributes/), [forum](https://discourse.mcneel.com/t/rhino-8-feature-gh1-is-now-more-than-just-geometry/147294)). Content Cache bakes and loads without duplicates ([forum guide](https://discourse.mcneel.com/t/content-cache-updated-guide/181883)) | Export Model Block Definition writes a block definition to a file ([docs](https://grasshopperdocs.com/components/grasshopperrhino/exportModelBlockDefinition.html)); later 8.x builds reportedly write other formats too ([thread](https://discourse.mcneel.com/t/q-to-exporting-rhino8-geometries-into-separate-files-each/174150)). Otherwise, a script with `File3dm.Write` ([thread](https://discourse.mcneel.com/t/exporting-3dm-file-from-grasshopper-without-baking/173146)) | Import 3DM; also Import Model, per the guide | None found |
+| LunchBox, Pancake | | Forum reports only: LunchBox's object export writes GH geometry to files; Pancake's Export As writes one file per branch ([thread](https://discourse.mcneel.com/t/what-is-the-best-plugin-component-to-export-multiple-objects-generated-by-gh-to-multiple-rhino-files/96474), [thread](https://discourse.mcneel.com/t/q-to-exporting-rhino8-geometries-into-separate-files-each/174150)) | Pancake reportedly imports 3dm (forum) | None found |
+
+Still uncertain: which Rhino 8 service release added native multi-format export; whether eleFront's Merge Rhino Files reports or renames clashing layers (its listing names only block and dimstyle handling); and how current the Human listing is.
+
+**Overlap.** These already exist: writing GH output to a `.3dm` without the open document (eleFront Bake Objects To File, Pancake, LunchBox, scripts), merging files (eleFront Merge Rhino Files), and baking with rich attributes (eleFront, Human, Rhino 8). DittoHopper shouldn't compete on baking breadth.
+
+**What is distinctive here:**
+
+- **Diff before write.** Every write shows, per file, what it changes against the file on disk. That expands to the full review, and unchanged files are skipped. None of the tools above shows what a write will change.
+- **A Model wire.** Open, filter, merge, split and add compose in memory, and nothing touches disk or the document until Write. eleFront's file components each go from file to file.
+- **Tally checks.** A whole against its parts: missing, doubled, extra and changed, with a Pass to gate on.
+- **Split and merge you can trust.** Leftovers in a split are an error. A merge clash is merged if identical, otherwise renamed and reported. Deterministic IDs make the next issue diff as modified.
 
 ## Data model
 
@@ -359,6 +592,24 @@ public sealed record DiffResult(
     int UnchangedCount);                   // serialized to JSON for sign-off
 ```
 
+The v3 Model (proposed) lives in `DittoHopper.Rhino`, since it holds RhinoCommon types; the core still sees only snapshots:
+
+```csharp
+public sealed class Model                  // immutable; entries are frozen once added
+{
+    public string Name { get; }            // {Name}: file name, part name, or empty
+    public IReadOnlyList<ModelSource> Sources { get; }  // path + FileVersion, or document + change count
+    public ModelSettings Settings { get; } // units, tolerances, current layer
+    public ModelTable<Layer> Layers { get; }            // also Blocks, Materials, Linetypes,
+    public IReadOnlyList<ObjectEntry> Objects { get; }  // DimStyles, Groups, NamedViews, DocumentText
+    public CarriedTables Carried { get; }  // opaque copies from the base source, written back unchanged
+    public IReadOnlyList<string> Report { get; }        // merge and split notes, shown by Write Model
+    public RhinoSnapshot Snapshot { get; } // lazy, cached; per-entry records shared with the parent
+    public ModelBuilder Edit();            // copy-on-write: shares every entry it doesn't replace
+}
+public sealed record ObjectEntry(Guid Id, GeometryBase Geometry, ObjectAttributes Attributes);
+```
+
 ## Implementation notes
 
 The building blocks are in RhinoCommon. Rigid-transform fitting, sequence diffs and hashing need custom code. Target Rhino 8.20 and later on .NET 8 (decided). Verify each API name against Rhino 8 before relying on it.
@@ -397,7 +648,7 @@ The building blocks are in RhinoCommon. Rigid-transform fitting, sequence diffs 
 | Data-only geometry (rebuilds, knot changes) | Shown in a collapsed bucket; never counted as a change; never fails a QA gate | Decided |
 | Stamp IDs | Manual only, when the user runs the command or component | Decided |
 | Rhino target | Rhino 8.20+ on .NET 8 only (replaces the earlier net48 + net7 plan) | Decided |
-| Worksessions, linked blocks, referenced files | Not in v1; skipped and noted in the result header | Decided |
+| Worksessions, linked blocks, referenced files | Not in v1; skipped and noted in the result header. v3 authors plain `.3dm` files only: no worksessions, no attached or linked blocks (2026-11-29) | Decided |
 | Object join and split | Reported as removed + added for now; a later version links them ("split into 3", "joined from 4") | Decided |
 | Restore from A with a missing layer or block | Recreate the layer or block from A, and list what was recreated | Decided |
 | Detector thresholds | Keep the starting values (lone deletion ≤ 3 objects, mass change ≥ 3 layers); tune on real files | Decided |
@@ -407,12 +658,26 @@ The building blocks are in RhinoCommon. Rigid-transform fitting, sequence diffs 
 | Grasshopper first (2026-11-29) | The owner tried the v1a Rhino plug-in (PR #9: `DittoReview`, the docked panel, the viewport HUD) and didn't enjoy it. Dropped: the `.rhp`, the HUD, `ReviewHub` and Open Review. The review panel is the Review component on the GH canvas (since folded into Model Diff, see the row above). Supersedes the 2026-11-28 decision that v1 is mainly a Rhino plug-in | Decided |
 | Viewport HUD | ~~Card + tags by default; Strip and Off as options~~ Dropped 2026-11-29: no text or HUD in the viewport | Decided |
 | Privacy | Works fully offline: no network code, no telemetry, never reads who the user is. The panel's state lives only in the .gh file. A plain test guards the shipped assemblies | Decided |
+| v3: authoring, in the same plug-in (2026-11-29) | DittoHopper grows from diffing into authoring models as files, with the diff as the check step. One plug-in, not a separate one: the Model type is shared, and the diff is how you check what you authored. Workflows: issue one combined model from separate files, split a model for consultants, write GH output to files instead of baking | Decided |
+| Merge prefixes (2026-11-29) | Customizable, with no prefix by default. A Prefix input takes one entry per model and supports tokens: `{File}`, `{Name}`, `{Index}` (the token set is proposed, under Merge Models) | Decided |
+| Split rules for v3 (2026-11-29) | A top-level layer, B layer depth N, C named layer patterns (a Names list plus a pattern tree, one branch per part; the first matching part wins), D a user-text key. The default is C. Patterns are list items, one per item, with no comma or semicolon splitting. Z bands and a custom GH key come later | Decided |
+| Split leftovers (2026-11-29) | Objects that match no part are an error, and nothing is written. The error lists them by layer with counts and suggests a catch-all part (`rest ← *`) | Decided |
+| Files only (2026-11-29) | v3 authors plain `.3dm` files. No worksessions, no attached or linked blocks for now | Decided |
+| Merge: layer state (2026-11-29) | Visible, locked and expanded don't count when comparing same-named layers: they merge, the base's state wins, and the Report says so | Decided |
+| Merge: units (2026-11-29) | A part in other units is scaled into the base's units with a warning in the Report. Check how dimension styles and text heights scale in RhinoCommon before v3b | Decided |
+| Add to Model: existing ID (2026-11-29) | An error unless Replace is True; Replace is the deliberate in-place update (Open → Add → Write to the same file) | Decided |
+| Add to Model: Rhino 8 Model Objects (2026-11-29) | Accepted: Geometry also takes Rhino 8 Grasshopper's Model Objects, keeping their layer, name, colour and user text; explicit inputs override. Spike the API before v3c | Decided |
+| Merge clashes | Same-named layers, blocks, materials, linetypes and dimension styles are merged if identical, otherwise renamed and flagged. Never silently overwritten | Decided |
+| Write safety | Nothing is written until Write is pressed (auto-write is opt-in). Unchanged files are never rewritten. Writes go through a temp file and a swap, with an optional `.bak.3dm` | Decided |
+| Snapshot becomes Open Model | Open Model and Filter Model replace Snapshot. Snapshot stays hidden and obsolete, outputting a Model, so v2 `.gh` files still work. The Model Snapshot wire type goes. Breaking, but v2 was never published | Proposed |
+| Model implementation | DittoHopper's own immutable Model with copy-on-write entries, and `File3dm` only for reading and writing; deterministic IDs for everything DittoHopper creates | Proposed |
+| Tally | A list of two or more Models on Model Diff's B is a tally of A (the whole) against the parts; one verdict per component. Matched with passes 1–3 only. Pass: every object in exactly one part, none extra, none changed | Proposed |
 | Object matching | Five-pass cascade, each pair with `matchedBy` and confidence | Proposed |
 | Geometry classification | Six-level ladder, steps 2–5 only on hash-differing pairs | Proposed |
 
 ## Open questions
 
-None right now. The owner answered the seven earlier questions on 2026-11-27; the answers are in Decisions. New questions go here as unticked tasks.
+The owner answered the seven earlier questions on 2026-11-27 and the v3 questions on 2026-11-29; the answers are in Decisions. Nothing is open: the four v3 questions were answered on 2026-11-29 and are in Decisions (Merge layer state, Merge units, Add to Model ID clash, Rhino 8 Model Objects).
 
 ## Roadmap
 
@@ -420,8 +685,17 @@ None right now. The owner answered the seven earlier questions on 2026-11-27; th
 2. **v0, Grasshopper.** The components in the UX table, matching passes 4–5, ladder steps 4–5, detectors. Gate: the owner uses it on a real revision and trusts the result.
 3. ~~**v1a, Rhino plug-in.**~~ Built (PR #9), tried by the owner and dropped on 2026-11-29. Its presentation model (Core's `Review`), the gate, `DiffScene` and `DocumentChanges` carried over.
 4. **v2, the diff is the panel (0.2.0-beta.2).** Model Diff as the review panel on the GH canvas, as specified under UX: grouped rows, chips, card, the panel's state saved in the .gh file, Result / Changes / Focus / Pass, Compact, the focused row in the viewport, stale detection.
-5. **v2b, review state.** The Layers matrix tab; approval and sign-off of a review (see "Later: approval / sign-off review"), "intended"; Restore from A; the layer flow view; the other viewport modes.
-6. **Later.** Snapshot history sidecar, headless runs on Rhino.Compute or CI, per-face Brep matching, object join and split detection, then worksessions, linked blocks and referenced files.
+5. **v3a, the Model type, Open Model and Write Model with diff before write.** The immutable Model with copy-on-write and per-entry snapshot caching; Open Model (which replaces Snapshot, kept hidden as obsolete) and Filter Model; Model Diff taking Models; Write Model with its review body, the exact fingerprint, the temp-and-swap write, Backup, Version, the target-open and locked checks, and the evaluation order for writes, auto-write and its loop rules included.
+   - *Acceptance:* Open → Write to a new path, then Open that file again: Model Diff between the two reports 0 changes, and the fingerprints are equal. Writing an unchanged Model skips the file and leaves its bytes and modified time alone. A file changed on disk after the review is not overwritten. A failure while writing a temp file leaves every target untouched. A Write Model writing a file that an Open Model upstream of it reads, with auto-write on, writes at most once and then stops with its remark. A v2 `.gh` with a Snapshot still opens and solves. Everything follows v2's evaluation order: no write during a solution, and no follow-up chains.
+   - *Tests:* Rhino-free unit tests for the token parser, path sanitising and collisions, the plan (new, no change, changed, blocked), the fingerprint's ordering, and the loop rules as a state machine. Rhino integration tests (opt-in, as today) generate fixture models at run time with `FixturePair`-style builders into a temp folder and never commit a `.3dm`: round trips for every carried table, units and the version 7 and 8 writes; the temp-and-swap under a file held open by the test (a sharing violation) and under a fault injected between temp and swap; Grasshopper tests that solve real definitions (Open → Write, Button on Run, the queued click during a solution, auto-write with and without a loop, and a reader of the written file expiring once).
+6. **v3b, Split, Merge and the tally.** Split Model with rules A–D and the leftovers error; Merge Models with Prefix and its tokens, the clash policy, units and ID collisions; Model Diff's tally with its panel, Pass, Diff Filter kinds and Diff Preview colours.
+   - *Acceptance:* split → tally passes on a generated building-like model (the noise-report generator's) under each rule; merging those parts back gives a model whose diff against the original is 0 object changes (table events only for prefixes); a leftover lists every unmatched layer with the right counts and writes nothing; every clash kind is merged when identical and renamed and reported when not; rerunning a merge or split gives the same IDs, so a second Write skips every file.
+   - *Tests:* Rhino-free tests for pattern assignment (first match wins, `Structure` vs `Structure::*`, commas in names), the leftover message, clash decisions and rename counters, deterministic IDs, and the tally's counting on hand-built snapshots (missing, doubled, extra, changed). Integration fixtures generated at run time: parts with clashing layers, blocks (nested), materials, linetypes and dimension styles, a part in metres among millimetres, two parts from one template (colliding IDs), groups spanning parts, and a definition used by no part. New rows in the test plan below.
+7. **v3c, Add to Model.** Geometry with layer, name, colour and user text into a new or existing Model; stable IDs from a key, or deterministic IDs without one; Replace.
+   - *Acceptance:* a GH definition writing 1,000 panels through Add to Model → Write Model, rerun unchanged, writes nothing; after moving 12 panels it reports 12 modified, not removed + added; a duplicate key value is an error that names the value; no Rhino document object is created at any point.
+   - *Tests:* Rhino-free tests for ID derivation (with and without a key, ties among equal hashes) and user-text parsing; Grasshopper integration tests on generated geometry, checking the open document's object count stays the same.
+8. **v2b, review state** (after v3). The Layers matrix tab; approval and sign-off of a review (see "Later: approval / sign-off review"), "intended"; Restore from A; the layer flow view; the other viewport modes.
+9. **Later.** Split by levels (Z bands) and by a custom key from Grasshopper (a Model Objects component that exposes attributes, and Keys in); worksessions, attached and linked blocks, and referenced files; block instances, hatches and dimensions in Add to Model; snapshot history sidecar, headless runs on Rhino.Compute or CI, per-face Brep matching, object join and split detection.
 
 ## Test plan
 
@@ -445,6 +719,23 @@ Build a fixture pair of .3dm files for each case, with the expected `DiffResult`
 | user-text | Change, add and remove keys | One change per key |
 | copy-in-place | Duplicate an object in place | Added, flagged Duplicate |
 
+**Authoring fixtures (v3).** Generated at run time like the pairs above; no `.3dm` is committed.
+
+| Fixture | Setup | Expected result |
+| --- | --- | --- |
+| write-roundtrip | Open a generated model, write it to a new path, open that | Diff 0 changes; fingerprints equal; every carried table present |
+| write-unchanged | Write the same Model twice | Second write skips the file; bytes and modified time unchanged |
+| write-raced | Change the target on disk after the review, then press Write | Not written; the row says it changed on disk |
+| write-loop | Open `a.3dm` → Add to Model → Write `a.3dm`, auto-write on | Auto-write off for `a.3dm` with its remark; a manual Write works once |
+| split-patterns | Names `structure`, `facade`, `mep`; Patterns `Structure::*`, `Facade::*`, `MEP::*`; 17 objects on `Default` | Error listing `Default 17`, suggests `rest ← *`; no Models out |
+| split-catch-all | As above, plus `rest ← *` | 4 parts; tally passes |
+| split-blocks | Nested blocks used in two parts | Each part holds the definitions it uses, nested ones included |
+| merge-clash | Two parts with a same-named identical layer, a differing block and a differing material | Layer merged; block and material renamed `(file)` and reported |
+| merge-ids | Two parts from one template (colliding object and layer IDs) | IDs reassigned deterministically; a rerun gives the same IDs |
+| merge-units | A part in metres among millimetre parts | Scaled ×1000, reported; tally passes |
+| tally-fail | A split part with one object removed and another copied into a second part | Missing 1, In two parts 1; Pass false |
+| add-stable | 1,000 panels with `Panel-ID`; move 12 | 12 modified, 0 added or removed |
+
 ## Sources
 
 Interactive HTML mocks from the design session. Open them in a browser:
@@ -458,3 +749,5 @@ Interactive HTML mocks from the design session. Open them in a browser:
 - [p6-geometry.html](mocks/p6-geometry.html): geometry ladder and examples
 - [v1-review.html](mocks/v1-review.html): v1 review panel and viewport HUD, using real output from a generated revision (added 2026-11-28; supersedes panel B of p4-ui). **Superseded 2026-11-29** by v2-gh-panel
 - [v2-gh-panel.html](mocks/v2-gh-panel.html): Model Diff as the review panel on the Grasshopper canvas (a path into A, B empty), with the viewport, Compact and zoomed-out states (added 2026-11-29; the current UI)
+- [v3-authoring.html](mocks/v3-authoring.html): v3 authoring on the canvas: issuing one combined model (Merge → Write, with a tally), splitting a model for consultants (the leftovers error, then a catch-all part), and writing GH output to a file with Add to Model (added 2026-11-29)
+- [v3-split-options.html](mocks/v3-split-options.html): the split rules compared on one example model, with the ones chosen for v3 marked (added 2026-11-29)
