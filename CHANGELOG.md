@@ -78,5 +78,10 @@
   solution start and its read makes the result stale. Document tracking starts when DittoHopper loads or its first
   component is added, so the first live solution counts edits too. The card turns STALE at once when another
   document becomes the open one.
+- Review fixes, round 6: a pasted (or inserted) Model Diff or Snapshot listens to its new definition's solution start
+  and end (`MovedBetweenDocuments`), and a live B in a solution without a start record fails closed. A Snapshot's
+  stale file read travels on its snapshot to Model Diff. A missing file stays watched and checked, and is read again
+  when it comes back. `DocumentChanges` forgets documents that are gone. The switch test now checks that the
+  active-document event is heard.
 - Privacy: a plain test checks that the shipped assemblies reference no networking, never read the user's or
   machine's name and start no process. The README says DittoHopper works offline with no telemetry.
