@@ -132,6 +132,22 @@
     now an error on every path input.
   - Carried besides the tables: a file's lights, render settings, the preview image, named construction planes, notes
     and the earth anchor.
+  - Sol's second review (round 2) tightened the write:
+    - the file replaced is the one the review saw: each existing target is opened exclusively, its version read
+      through that handle, and renamed through it to a recovery name; the new file moves in without replacing,
+      and the old one becomes the backup without replacing. `ReplaceFile` is gone;
+    - every write is all or nothing until its first replacement; a later failure stops it and says which
+      files were written; journals beside the targets let the next review report an interrupted write;
+    - a queued write is dropped when its definition, component, inputs or open document changed, when
+      auto-write was turned off, or after 10 s, never run late;
+    - paths: extended paths and names ending in a dot or space are errors; files are compared by Windows
+      file identity (a `\\localhost\C$` alias is the same file);
+    - the writer keeps geometry user text on points, text and block members, block definitions' user text
+      at every level and each light's layer; whatever else it can't keep is found by reading the built file
+      back and listed before Write; a file is skipped only when, read as it is, it equals the file the
+      write would make in the chosen version;
+    - the fingerprint normaliser parses only known framing (payloads stay byte for byte); fingerprints are
+      immutable; a settings-only change says "settings changed".
   - Limits found in RhinoCommon 8 (see design.md, "v3a as built"), each listed on the file it affects before Write:
     - `File3dm.Read` lists no views or named views, so they aren't carried, and a file on disk is marked "not checked".
     - Text is written as plain text with its font, bold and italic, since `File3dm` has no way to add a `TextEntity`.

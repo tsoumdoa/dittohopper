@@ -570,14 +570,17 @@ public sealed class WriteSafetyTests(RhinoHost host, ITestOutputHelper output)
         try
         {
             int dropped = doc.Layers.Add("Dropped", Color.Gray);
+            int keep = doc.Layers.Add("Keep", Color.Green);
             int lights = doc.Layers.Add("Lights", Color.Yellow);
             doc.Objects.AddPoint(new Point3d(0, 0, 0), new ObjectAttributes { LayerIndex = dropped });
+            doc.Objects.AddPoint(new Point3d(1, 0, 0), new ObjectAttributes { LayerIndex = keep });
             int added = doc.Lights.Add(new Light { LightStyle = LightStyle.WorldPoint, Location = new Point3d(1, 2, 3000) }, new ObjectAttributes { LayerIndex = lights });
             lightId = doc.Lights[added].Id;
             Assert.True(doc.WriteFile(path, new FileWriteOptions()));
         }
         finally { doc.Dispose(); }
-        var m = ModelFilter.Layers(ModelReader.FromFile(path), new LayerPatterns(["Lights"]));
+        // Dropping a layer before the two kept ones renumbers them in the file written.
+        var m = ModelFilter.Layers(ModelReader.FromFile(path), new LayerPatterns(["Keep", "Lights"]));
         Assert.Contains(m.Objects, o => o.Id == lightId);
         Assert.DoesNotContain(m.Losses, l => l.Contains("light"));
         string target = Path.Combine(folder, "written.3dm");
@@ -585,7 +588,8 @@ public sealed class WriteSafetyTests(RhinoHost host, ITestOutputHelper output)
         using var back = File3dm.Read(target);
         var light = back.Objects.FirstOrDefault(o => o.Id == lightId); // FindId doesn't see lights
         Assert.NotNull(light);
-        Assert.Equal("Lights", back.AllLayers.FindIndex(light!.Attributes.LayerIndex)!.Name);
+        output.WriteLine($"layers {string.Join(", ", back.AllLayers.Select(l => $"{l.Index}:{l.Name}"))}; light on {light!.Attributes.LayerIndex}");
+        Assert.Equal("Lights", back.AllLayers.FindIndex(light.Attributes.LayerIndex)?.Name);
     });
 
     // ---- Lights and render settings ----

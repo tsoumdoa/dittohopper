@@ -122,7 +122,9 @@ nothing reaches disk until you ask:
    or one template for many Models, such as `out/{Name}.3dm` (`{File}` is the Model's source file name,
    `{Name}` its name, `{Index}` its index from 0; `::` in a value becomes `-`). A relative path is relative
    to the `.gh` file, which must be saved. A token value that isn't one file name (a `/`, a `..`, a
-   trailing dot, `CON`…) and a partly qualified path (`C:file.3dm`, `\file.3dm`) are errors.
+   trailing dot, `CON`…), a partly qualified path (`C:file.3dm`, `\file.3dm`), an extended path
+   (`\\?\…`) and a folder or file name ending in a dot or a space are errors. Two spellings of one file
+   (an 8.3 name, a link, `\\localhost\C$\…`) are the same file.
 2. Read the body. It's the review of the write, one row per file, against the file on disk now:
    - *new file*, with its object count;
    - *no change*: the file already holds exactly this Model, so it's skipped and never rewritten;
@@ -132,15 +134,23 @@ nothing reaches disk until you ask:
    disk and B the Model; **‹ Files** goes back.
 3. Press **Write** in the body, or press a Button on **Run** (each press writes once; holding Run True
    doesn't write again). The write happens once every solution has finished, never during one, and only
-   if the plan is still the one you saw.
+   if nothing changed since you asked: the plan you saw, the component and its inputs, and the open
+   document it reviewed. A write that can't run within 10 seconds (Rhino kept busy) is dropped, never
+   run late; the bar says why.
 
-Skipping uses an exact fingerprint of everything the file would hold, never the review's tolerances: when
-in doubt, a file is written. A file holding SubD is rewritten every time (its data holds a counter that
-changes on every write), and its row says so.
+Skipping uses an exact fingerprint, never the review's tolerances: a file is skipped only when, read as it
+is, it already holds exactly what the write would put there, in the version you chose. When in doubt, a
+file is written. A file Rhino saved is rewritten once (it holds views and other data DittoHopper doesn't
+carry); a file DittoHopper wrote is skipped while the Model is unchanged. A file holding SubD is rewritten
+every time (its data holds a counter that changes on every write), and its row says so.
 
-Each file goes to a staging file beside it first, and only when every one is written are they swapped
-in. **Backup** keeps the replaced file as `name.bak.3dm`, or `name.bak-2.3dm` and so on: it never
-overwrites a file. **Version** is 8 or 7. Some files aren't written, and the row says why:
+Each file goes to a staging file beside it first. When every one is written, each target is checked
+again and locked (no other program can open, change or move it until the write ends), then the new file
+is swapped in. No step ever overwrites a file. Until the first file is replaced the write is all or
+nothing; if something fails after that, the write stops there and each row says what happened and where
+the old file is. A write that was interrupted (Rhino closed, say) is reported on its files the next time
+you review them. **Backup** keeps the replaced file as `name.bak.3dm`, or `name.bak-2.3dm` and so on.
+**Version** is 8 or 7. Some files aren't written, and the row says why:
 
 - a file that changed on disk since the review, or appeared there, even while the write runs: review it
   again;
@@ -160,7 +170,9 @@ Five writes of one file within a minute, by Run or auto-write, stop them until y
 Some data can't be carried, and the body says so on each file it affects, before you press Write:
 
 - text is written as plain text, keeping its font, bold and italic;
-- a live document's lights (a file's lights are carried);
+- a live document's lights (a file's lights are carried, each on its layer);
+- anything else the writer can't keep exactly (another plug-in's data on an object, a block's units):
+  each such object or block definition is found by reading the built file back, and listed;
 - named views and view layouts (RhinoCommon's file reader doesn't list them, so they can't be checked
   either: a file on disk is marked as not checked);
 - Rhino 8 render content, embedded files and other plug-ins' document data, in the Model or in the file

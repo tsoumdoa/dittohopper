@@ -140,13 +140,24 @@ It also checks:
 - no caller able to change a Model after it is hashed;
 - written files carrying no author and no local path.
 
+Round 2 added to `WriteSafetyTests`: a save after the last check by path (the lock catches it); a backup name taken
+during the write; a last-check failure writing nothing; a failed swap putting the original back; a file appearing
+during the swap keeping the old file aside; a staging failure leaving nothing (not retried); an interrupted write
+reported by its journals; point, text and block-member user text, nested block definitions' user text and a light's
+layer surviving a write; and the audit listing what the writer drops. `ModelTests` checks a failure after the first
+replacement saying what was written.
+
 `WriteSafetyGhTests` (Grasshopper): no write inside an outer solution; Run held True writing once per press; a live
 Model whose carried settings changed not written; the obsolete Snapshot keeping v2's projection (with a rename of an
-unused block); what a write would remove from the file on disk listed; an alias of a file being the same file.
+unused block); what a write would remove from the file on disk listed; a `\\localhost\C$` alias of a file being the
+same file (and `\\?\` rejected); a queued write dropped when an input, the component, its definition or the active
+document changed, or after 10 s; an interrupted write shown on its file; and a file skipped only when, read as it
+is, it equals what the write would make.
 
-`AuthoringTests` (Core, always run) covers the token parser, rejected token values, partly qualified paths,
-aliases and collisions, the plan, the fingerprint's ordering, the archive normaliser, `NameUuid` and the
-auto-write loop rules as a state machine.
+`AuthoringTests` (Core, always run) covers the token parser, rejected token values, partly qualified and extended
+paths, aliases (an administrative share included) and collisions, the plan and its quiet-change wording, the
+fingerprint's ordering and immutability, the archive normaliser (copy counts, opaque payloads, member lists),
+`NameUuid` and the auto-write loop rules as a state machine.
 
 `ScreenshotTests.CaptureWriteModelOnTheCanvas` draws Write Model's body: a new file, a file with changes and its
 expanded review, a refused overwrite (changed on disk), an unchanged file (skipped), three files from one template,

@@ -477,21 +477,31 @@ public sealed class WriteSafetyGhTests(RhinoHost host, ITestOutputHelper output)
         Gh.Load();
         string folder = Folder("skip-exact");
         string source = Path.Combine(folder, "a.3dm"), target = Path.Combine(folder, "b.3dm");
+        // Both written by DittoHopper from one Model, so the tag is all that differs between them.
+        string basis = Path.Combine(folder, "base.3dm");
         using (var f = new File3dm())
         {
             Model.Setup(f);
-            var id = f.Objects.AddPoint(new Point3d(1, 2, 3));
-            f.Objects.FindId(id)!.Geometry.SetUserString("Tag", "A");
-            Assert.True(f.Write(target, 8));
-            f.Objects.FindId(id)!.Geometry.SetUserString("Tag", "B");
-            Assert.True(f.Write(source, 8));
+            f.Objects.AddPoint(new Point3d(1, 2, 3));
+            Assert.True(f.Write(basis, 8));
         }
+        var m = ModelReader.FromFile(basis);
+        foreach (var (path, tag) in new[] { (target, "A"), (source, "B") })
+        {
+            var b = m.Edit();
+            int i = b.Objects.FindIndex(o => o.Shared is global::Rhino.Geometry.Point);
+            var g = b.Objects[i].Geometry;
+            g.SetUserString("Tag", tag);
+            b.Objects[i] = new ObjectEntry(b.Objects[i].Id, g, b.Objects[i].Attributes);
+            ModelWriter.Write(b.Build(), path, 8);
+        }
+        Assert.Equal("A", ModelReader.FromFile(target).Objects.Single(o => o.Shared is global::Rhino.Geometry.Point).Shared.GetUserString("Tag"));
         ModelWriter.CarryUserText = false;
         try
         {
             using var d = Build(folder, source, target);
             var plan = d.Write.Files[0].Plan;
-            output.WriteLine($"{plan.Status}: {plan.Summary}");
+            output.WriteLine($"{plan.Status}: {plan.Summary}; sections {string.Join(",", plan.Facts.DifferingSections ?? [])}; disk {plan.Facts.DiskFingerprint} model {plan.Facts.ModelFingerprint}");
             Assert.NotEqual(FileStatus.NoChange, plan.Status);
             Assert.True(plan.WillWrite);
             Assert.Contains(d.Write.Files[0].Notes, n => n.Contains("Point object can't be written exactly"));
