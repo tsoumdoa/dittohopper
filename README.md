@@ -153,10 +153,8 @@ the next review says what happened, Write waits, and the row's **Clean up** move
 into a `.dittohopper-recovered` folder beside the file, saying where each went (delete them when you're sure;
 DittoHopper deletes nothing; where a move can't be done the file stays and the row says so), and puts an
 original back where its file is missing. It never moves an original: one beside a new file is yours to keep or
-delete. An interrupted write also stops **Write on every change** for that file: a small marker,
-`.dittohopper-recovered\name.3dm.dittohopper-autowrite-off`, beside it (so undo, an older definition or another
-definition can't resume it), and the component's own setting goes off. Switching Write on every change back on removes
-the markers of its files. Write and Run still write when you press them. **Backup** keeps the replaced file as `name.bak.3dm`, or `name.bak-2.3dm` and so on.
+delete. A file another write still holds (in another session, say) is left where it is: "in use by another write".
+**Backup** keeps the replaced file as `name.bak.3dm`, or `name.bak-2.3dm` and so on.
 **Version** is 8 or 7. Some files aren't written, and the row says why:
 
 - a file that changed on disk since the review, or appeared there, even while the write runs: review it
@@ -165,14 +163,10 @@ the markers of its files. Write and Run still write when you press them. **Backu
 - a file with a Rhino lock file beside it;
 - a file another program holds.
 
-With a **Gate**, a file that fails it stops the whole write. Right-click → **Write on every change**
-writes after every solution that changes a file's plan. It skips:
-
-- files the Model was itself read from (press Write for those);
-- the solution its own write starts;
-- content it has already written.
-
-Five writes of one file within a minute, by Run or auto-write, stop them until you press Write.
+With a **Gate**, a file that fails it stops the whole write. Writes happen only when you press **Write** or
+**Run** goes True (once per press); there is no automatic write (Write on every change was removed in
+0.3.0-beta.1; a definition saved with it on opens with a remark and writes nothing by itself). Five writes of one
+file within a minute by Run stop Run until you press Write.
 
 Some data can't be carried, and the body says so on each file it affects, before you press Write:
 
@@ -191,7 +185,7 @@ writer can't write a custom unit's name and scale, so the file would be rescaled
 reserved with an empty placeholder while the write runs, so another program saving there meanwhile fails
 instead of being overwritten. A replaced file keeps the original's access
 rules (or isn't replaced) and its alternate data streams. On a drive that can't confirm file identity
-(FAT, exFAT, some network servers) the row says so, and Write on every change leaves that file alone.
+(FAT, exFAT, some network servers) the row says so.
 
 A write isn't on any undo stack.
 

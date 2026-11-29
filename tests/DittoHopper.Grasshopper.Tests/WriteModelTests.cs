@@ -17,8 +17,8 @@ namespace DittoHopper.Grasshopper.Tests;
 
 /// <summary>
 /// v3a in real definitions: Open Model → Write Model → Open Model round trips; unchanged files skipped untouched; a file
-/// changed on disk after the review not overwritten; a failed temp file leaving every target alone; auto-write with and
-/// without a loop; no write during a solution (a queued click, Run); a reader of the written file expiring once; the
+/// changed on disk after the review not overwritten; a failed temp file leaving every target alone; no write during
+/// a solution (a queued click, Run); a reader of the written file expiring once; the
 /// obsolete Snapshot in a v2 definition; Filter Model's caching and the shared file cache; and the body's hit regions and
 /// saved state. Fixtures are generated into temp folders; no .3dm is committed.
 /// </summary>
@@ -231,114 +231,6 @@ public sealed class WriteModelTests(RhinoHost host, ITestOutputHelper output)
         Assert.Empty(Directory.EnumerateFiles(folder, "*.dittohopper-*"));
         Assert.All(write.View.Files!.Rows, r => Assert.Contains("no file was changed", r.Outcome));
         Assert.Equal(0, write.FilesWritten);
-    });
-
-    /// <summary>
-    /// Acceptance: a Write Model writing a file that an Open Model upstream of it reads, with auto-write on, writes at most
-    /// once and then stops with its remark. Here it never auto-writes it (the target is in its own provenance); a manual
-    /// Write writes it once, and the next review says no change, so nothing loops.
-    /// </summary>
-    [RhinoFact]
-    public void AutoWriteOnAFileReadUpstreamWritesAtMostOnce() => host.Run(() => Clocked(tick =>
-    {
-        Gh.Load();
-        string folder = Folder("loop");
-        string target = Small(folder, "a.3dm");
-        var doc = new GH_Document { Enabled = true, FilePath = Path.Combine(folder, "definition.gh") };
-        using var _ = doc;
-        var open = Gh.Add<OpenModelComponent>(doc);
-        Gh.Set(open.Params.Input[0], new GH_String(target));
-        var filter = Gh.Add<FilterModelComponent>(doc);
-        Gh.Wire(open.Params.Output[0], filter.Params.Input[0]);
-        Gh.Set(filter.Params.Input[1], new GH_String("Structure*"));
-        var write = Gh.Add<WriteModelComponent>(doc);
-        Gh.Wire(filter.Params.Output[0], write.Params.Input[0]);
-        Gh.Set(write.Params.Input[1], new GH_String("a.3dm"));
-        write.SetAuto(true);
-        Gh.Solve(doc);
-        Assert.Equal(FileStatus.Changed, Status(write)); // the filter drops the wall
-        Assert.True(write.Files[0].ReadUpstream);
-        for (int i = 0; i < 4; i++) { tick(); Unrelated(doc); }
-        Assert.Equal(0, write.FilesWritten);
-        Assert.Contains(write.RuntimeMessages(GH_RuntimeMessageLevel.Remark), m => m.Contains("a.3dm is read upstream") && m.Contains("press Write"));
-
-        write.ClickWrite(); Gh.Idle();
-        Assert.Equal(1, write.FilesWritten);
-        for (int i = 0; i < 6; i++) { tick(); Unrelated(doc); }
-        Gh.Solve(doc);
-        Assert.Equal(1, write.FilesWritten);
-        Assert.Equal(FileStatus.NoChange, Status(write));
-        Assert.Single(((ModelGoo)Assert.Single(Gh.Out(open, 0))).Value.Objects); // Open Model read the written file
-        return 0;
-    }));
-
-    /// <summary>
-    /// Auto-write without a loop: it writes after a solution that changes the plan, the solution its write starts never
-    /// writes again, content it last wrote is never rewritten, and a reader of the written file expires once.
-    /// </summary>
-    [RhinoFact]
-    public void AutoWriteWritesEachChangeOnceAndAReaderOfTheFileExpiresOnce() => host.Run(() => Clocked(tick =>
-    {
-        Gh.Load();
-        string folder = Folder("auto");
-        string source = Small(folder, "a.3dm");
-        string target = Path.Combine(folder, "b.3dm");
-        using var d = Build(folder, source, target, w => w.SetAuto(true));
-        // The first solution with auto on wrote the new file after it ended.
-        Assert.Equal(1, d.Write.FilesWritten);
-        Assert.True(File.Exists(target));
-        // A reader of the written file in the same definition.
-        var reader = Gh.Add<OpenModelComponent>(d.Doc);
-        Gh.Set(reader.Params.Input[0], new GH_String(target));
-        Gh.Solve(d.Doc);
-        int solves = reader.Solves;
-        for (int i = 0; i < 4; i++) { tick(); Unrelated(d.Doc); }
-        Assert.Equal(1, d.Write.FilesWritten);
-        Assert.Equal(FileStatus.NoChange, Status(d.Write));
-        Assert.Equal(solves, reader.Solves);
-
-        // The source changes on disk: the next solution plans a change, and it is written once.
-        File.Copy(Small(folder, "a2.3dm", columnZ: 250), source, overwrite: true);
-        tick();
-        Unrelated(d.Doc);
-        for (int i = 0; i < 4; i++) { tick(); Unrelated(d.Doc); }
-        Assert.Equal(2, d.Write.FilesWritten);
-        Assert.Equal(FileStatus.NoChange, Status(d.Write));
-        // The reader expired once for the write, read the new file, and settled.
-        Assert.Equal(solves + 1, reader.Solves);
-        int settled = reader.Solves;
-        for (int i = 0; i < 3; i++) { tick(); Unrelated(d.Doc); }
-        Assert.Equal(settled, reader.Solves);
-        Assert.Equal(2, d.Write.WriteRuns);
-        return 0;
-    }));
-
-    /// <summary>Five auto-writes of one target within a minute turn auto-write off, with a warning.</summary>
-    [RhinoFact]
-    public void TheAutoWriteSafetyNetTurnsItselfOff() => host.Run(() =>
-    {
-        Gh.Load();
-        string folder = Folder("net");
-        string source = Small(folder, "a.3dm");
-        long now = 0;
-        SnapshotSource.Clock = () => now;
-        try
-        {
-            using var d = Build(folder, source, "b.3dm", w => w.SetAuto(true));
-            for (int i = 1; i <= 6; i++)
-            {
-                // Something outside the definition's provenance keeps changing the source (another definition, say).
-                File.Copy(Small(folder, $"v{i}.3dm", columnZ: 100 * i), source, overwrite: true);
-                now += 2_000; // well within a minute
-                Unrelated(d.Doc);
-                Unrelated(d.Doc);
-            }
-            Assert.Equal(AutoWritePolicy.Limit, d.Write.FilesWritten);
-            Assert.False(d.Write.Auto.On);
-            Gh.Solve(d.Doc);
-            Assert.Contains("5 times within a minute", Gh.Errors(d.Write));
-        }
-        finally { SnapshotSource.Clock = () => Environment.TickCount64; }
     });
 
     /// <summary>A component that presses Write Model's button while the solution runs, and checks the target isn't written then.</summary>
@@ -653,8 +545,7 @@ public sealed class WriteModelTests(RhinoHost host, ITestOutputHelper output)
         Assert.Contains(hits, h => h.Part == ReviewPanel.Part.Write);
         d.Write.ToggleFilter(RowFilter.Events);
 
-        // Saved with the .gh file: the expanded file, the chips, auto-write (set without a solve, so nothing is written here).
-        d.Write.Auto.On = true;
+        // Saved with the .gh file: the expanded file and the chips.
         string gh = Path.Combine(folder, "body.gh");
         var archive = new GH_Archive();
         Assert.True(archive.AppendObject(d.Doc, "Definition"));
@@ -664,9 +555,7 @@ public sealed class WriteModelTests(RhinoHost host, ITestOutputHelper output)
         using var reopened = new GH_Document { Enabled = true, FilePath = gh };
         Assert.True(opened.ExtractObject(reopened, "Definition"));
         var again = reopened.Objects.OfType<WriteModelComponent>().Single();
-        Assert.True(again.Auto.On);
         Assert.Equal([RowFilter.Events], again.State.Hidden);
-        again.SetAuto(false); // don't write while checking the reopened state
         Gh.Solve(reopened);
         Assert.Equal(0, again.Expanded);
 

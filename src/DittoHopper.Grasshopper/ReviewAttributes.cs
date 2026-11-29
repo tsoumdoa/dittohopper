@@ -358,7 +358,7 @@ public sealed class ReviewAttributes(GH_Component owner) : GH_ComponentAttribute
     }
 
     public override bool IsTooltipRegion(PointF canvasPoint) =>
-        Body.Contains(canvasPoint) ? Panel.HitAt(canvasPoint).Part is Part.Row or Part.Verdict or Part.Select or Part.Message or Part.File or Part.Write or Part.Auto or Part.CleanUp
+        Body.Contains(canvasPoint) ? Panel.HitAt(canvasPoint).Part is Part.Row or Part.Verdict or Part.Select or Part.Message or Part.File or Part.Write or Part.CleanUp
         : NameAt(canvasPoint) is not null || base.IsTooltipRegion(canvasPoint);
 
     /// <summary>The parameter whose name, outside the card, is under a canvas point.</summary>

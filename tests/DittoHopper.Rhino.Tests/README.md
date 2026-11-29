@@ -114,13 +114,12 @@ user text, document user text, a named construction plane, notes and an earth an
 - an unchanged Model skipped with its bytes and modified time untouched;
 - a file changed on disk after the review not overwritten;
 - a failed temp file leaving every target alone;
-- auto-write on a file read upstream writing at most once;
 - a v2 definition with a Snapshot (and its Layers) opening and solving;
 - no write during a solution: a click queued and dropped when the plan changed, and Run.
 
 It also checks:
 
-- auto-write without a loop, with a reader of the written file expiring once, and its five-a-minute safety net;
+- a reader of the written file expiring once;
 - paths and tokens, and the unsaved-definition error;
 - Version, Backup, the Gate and a target open in Rhino;
 - a stale live Model;
@@ -178,10 +177,9 @@ delete named with its path and error, never "untouched"; and, in `AuthoringTests
 flipped packing-hash CRC compared raw.
 
 Round 9: a folder the write made can't be replaced by another program between its creation and the write holding it;
-and a rolled-back reservation named where it is (at the target) even when no handle's path can be read. Round 10:
-Clean up writing the auto-write lock before it moves anything (and never over an existing file); unlocking removing
-only DittoHopper's own marker (one held open, or with other content, stays); and no folder handle outliving a rollback
-that throws.
+and a rolled-back reservation named where it is (at the target) even when no handle's path can be read. Round 10: no
+folder handle outliving a rollback that throws. Round 11: Clean up leaving the staging file and original an active
+write holds ("in use by another write"), and resolving them once it lets go.
 
 `WriteSafetyGhTests` (Grasshopper): no write inside an outer solution; Run held True writing once per press; a live
 Model whose carried settings changed not written; the obsolete Snapshot keeping v2's projection (with a rename of an
@@ -190,22 +188,17 @@ same file (and `\\?\` rejected); a queued write dropped when an input, the compo
 document changed, or after 10 s; an interrupted write shown on its file; and a file skipped only when, read as it
 is, it equals what the write would make. Round 3: each queued write checking its own deadline; an embedded PNG or a
 named view on disk never skipped (against a control that is); Sol's SurveyLink custom units never written; and a
-drive that can't confirm file identity noted and never auto-written. Round 4: custom page units never written; a
+drive that can't confirm file identity noted. Round 4: custom page units never written; a
 live Model whose named views changed (no event counts it) not written. Round 5: an interrupted write shown on its row
 with Clean up; a filtered live Model written unless its source changed; a live SubD inside a block written. Round 6:
-one recapture of a live document per write. Round 9 (the per-target exclusion of rounds 6 to 8 replaced): an
-interrupted automatic write switching Write on every change off (no undo record since round 10, modified definition,
-remark, the lock on disk) and Clean up keeping it off while the Model changes; Sol's two targets with only the .gh moved
-writing nothing automatically; Clean up, save, move the project and reopen with auto-write off; and switching it back
-on working (and removing the lock). Round 10: interrupt, Clean up, Undo, an Auto-on state: nothing written
-automatically; a definition saved with auto-write on, closed unsaved after Clean up and reopened: nothing written, the
-lock named; an automatic write queued before a lock refused as it runs; a legacy ManualOnly reading as auto-write off;
-and a lock that can't be removed keeping its target manual.
+one recapture of a live document per write. Round 11 (Write on every change removed, and with it rounds 6 to 10's
+auto-write tests): a definition saved with "Auto" True, or with a legacy "ManualOnly", reading without error,
+writing nothing, and saying so in one remark (hand-built chunks, each against a control).
 
 `AuthoringTests` (Core, always run) covers the token parser, rejected token values, partly qualified and extended
 paths, aliases (an administrative share included) and collisions, the plan and its quiet-change wording, the
 fingerprint's ordering and immutability, the archive normaliser (copy counts, opaque payloads, member lists),
-`NameUuid` and the auto-write loop rules as a state machine.
+`NameUuid` and Run's loop guard.
 
 `ScreenshotTests.CaptureWriteModelOnTheCanvas` draws Write Model's body: a new file, a file with changes and its
 expanded review, a refused overwrite (changed on disk), an unchanged file (skipped), three files from one template,

@@ -17,7 +17,7 @@ public sealed class ReviewPanel
     /// <summary>Below this canvas zoom the panel draws only its verdict and counts.</summary>
     public const float DetailZoom = 0.6f;
 
-    public enum Part { None, Chip, Tab, Row, Zoom, Select, Prev, Next, Thumb, Track, Grip, Verdict, Message, File, Write, Open, Back, Auto, CleanUp }
+    public enum Part { None, Chip, Tab, Row, Zoom, Select, Prev, Next, Thumb, Track, Grip, Verdict, Message, File, Write, Open, Back, CleanUp }
 
     /// <summary>
     /// A clickable part: a chip's <see cref="RowFilter"/> or a tab's <see cref="ReviewTab"/> as <see cref="Index"/>; for a
@@ -54,8 +54,8 @@ public sealed class ReviewPanel
     public sealed record FileRow(string Name, string Folder, FileStatus Status, string Summary, IReadOnlyList<string> Notes, string? Outcome, bool Reviewable,
         bool CanCleanUp = false);
 
-    /// <summary>The Write button (its words and whether it can act), the line beside it, and the auto-write badge.</summary>
-    public sealed record WriteBar(string Button, bool Enabled, string Note, bool Auto, string? Status)
+    /// <summary>The Write button (its words and whether it can act) and the line beside it.</summary>
+    public sealed record WriteBar(string Button, bool Enabled, string Note, string? Status)
     {
         /// <summary>The status reports a write that wrote every file: drawn in the added colour, not as a warning.</summary>
         public bool Good { get; init; }
@@ -377,12 +377,6 @@ public sealed class ReviewPanel
         {
             Draw(g, "preview off", Tiny, Muted, titleRight - 4, y + 2.5f);
             titleRight += Width(g, "preview off", Tiny) + 8;
-        }
-        if (c.Files?.Bar.Auto == true)
-        {
-            float bw = Badge(g, "AUTO", Event, titleRight - 4, y + 1);
-            Hits.Add(new Hit(Part.Auto, new RectangleF(titleRight - 4, y + 1, bw, 15), 0));
-            titleRight += bw + 6;
         }
         if (c.Source.Length > 0) ClipRight(g, c.Source, Small, Muted, right - 10, y + 2, right - 10 - titleRight);
         return y + 22;

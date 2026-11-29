@@ -6,7 +6,7 @@ namespace DittoHopper.Core.Tests;
 
 /// <summary>
 /// v3a's Rhino-free parts: the path template's tokens, path sanitising and collisions, the per-file plan (new, no change,
-/// changed, blocked), the exact fingerprint's ordering, name-based ids, and the auto-write loop rules as a state machine.
+/// changed, blocked), the exact fingerprint's ordering, name-based ids, and Run's loop guard.
 /// </summary>
 public sealed class AuthoringTests
 {
@@ -587,62 +587,20 @@ public sealed class AuthoringTests
         Assert.NotEqual(NameUuid.From((string?)null), NameUuid.From(""));
     }
 
-    // ---- Auto-write: the loop rules ----
-
-    private static AutoCandidate Target(string path, string print, bool upstream = false, bool write = true) =>
-        new(path, print, $"{path}|{print}|{write}", upstream, write);
+    // ---- Run's loop guard ----
 
     [Fact]
-    public void AutoWriteIsOffByDefaultAndWritesOnlyAChangedPlan()
+    public void FiveRunWritesOfOneTargetWithinAMinuteAreTheLimit()
     {
-        var policy = new AutoWritePolicy();
-        Assert.Empty(policy.Decide([Target("a.3dm", "1")], false, 0).Write);
-        policy.On = true;
-        Assert.Equal(["a.3dm"], policy.Decide([Target("a.3dm", "1")], false, 0).Write);
-        policy.Wrote("a.3dm", "1", 0, auto: true);
-        // The same plan again: nothing to do. Content it last wrote is never written again.
-        Assert.Empty(policy.Decide([Target("a.3dm", "1")], false, 1000).Write);
-        Assert.Empty(policy.Decide([Target("a.3dm", "1", write: false)], false, 2000).Write);
-        Assert.Empty(policy.Decide([Target("a.3dm", "1")], false, 3000).Write);
-        Assert.Equal(["a.3dm"], policy.Decide([Target("a.3dm", "2")], false, 4000).Write);
-    }
-
-    [Fact]
-    public void AutoWriteNeverWritesATargetReadUpstreamAndSaysSo()
-    {
-        var policy = new AutoWritePolicy { On = true };
-        var d = policy.Decide([Target(@"out\a.3dm", "1", upstream: true), Target(@"out\b.3dm", "1")], false, 0);
-        Assert.Equal([@"out\b.3dm"], d.Write);
-        Assert.Contains("a.3dm is read upstream", Assert.Single(d.Remarks));
-    }
-
-    [Fact]
-    public void TheSolutionAWriteStartedNeverAutoWrites()
-    {
-        var policy = new AutoWritePolicy { On = true };
-        Assert.Empty(policy.Decide([Target("a.3dm", "1")], fromOwnRefresh: true, 0).Write);
-        // Its plan counts as seen: the next solution acts only if the plan changes again.
-        Assert.Empty(policy.Decide([Target("a.3dm", "1")], false, 1).Write);
-        Assert.Equal(["a.3dm"], policy.Decide([Target("a.3dm", "2")], false, 2).Write);
-    }
-
-    [Fact]
-    public void FiveAutoWritesOfOneTargetWithinAMinuteTurnItOff()
-    {
-        var policy = new AutoWritePolicy { On = true };
+        var runs = new RunLimit();
         long t = 0;
-        for (int i = 0; i < AutoWritePolicy.Limit; i++, t += 1000)
+        for (int i = 0; i < RunLimit.Limit; i++, t += 1000)
         {
-            Assert.Equal(["a.3dm"], policy.Decide([Target("a.3dm", i.ToString())], false, t).Write);
-            policy.Wrote("a.3dm", i.ToString(), t, auto: true);
+            Assert.True(runs.Allows("a.3dm", t));
+            runs.Wrote("A.3DM", t); // (names compared as Windows does)
         }
-        var d = policy.Decide([Target("a.3dm", "again")], false, t);
-        Assert.Empty(d.Write);
-        Assert.Contains("5 times within a minute", d.Warning);
-        Assert.False(policy.On);
-        // Manual writes don't count, and a minute later the window is clear again.
-        policy.On = true;
-        policy.Wrote("a.3dm", "m", t, auto: false);
-        Assert.Equal(["a.3dm"], policy.Decide([Target("a.3dm", "later")], false, t + AutoWritePolicy.WindowMs).Write);
+        Assert.False(runs.Allows("a.3dm", t));
+        Assert.True(runs.Allows("b.3dm", t));
+        Assert.True(runs.Allows("a.3dm", RunLimit.WindowMs + 1000)); // a minute later the window is clear again
     }
 }

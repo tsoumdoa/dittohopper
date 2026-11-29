@@ -147,86 +147,23 @@ public sealed record WriteSummary(IReadOnlyList<FilePlan> Files, bool Stale, boo
             $"{Describe.Plural(ToWrite, "file")} to write" + (Files.Count > ToWrite ? $", {Describe.Count(Files.Count - ToWrite)} up to date" : ""));
 }
 
-/// <summary>One target the auto-write may write after a solution.</summary>
-/// <param name="Path">The target's full path.</param>
-/// <param name="Fingerprint">The model's exact fingerprint: what a write would put there.</param>
-/// <param name="PlanKey">The file's <see cref="FilePlan.Key"/>: the auto-write acts only when it changes.</param>
-/// <param name="ReadUpstream">The target is among its model's own sources (its provenance).</param>
-/// <param name="WillWrite">The plan would write it.</param>
-public readonly record struct AutoCandidate(string Path, string Fingerprint, string PlanKey, bool ReadUpstream, bool WillWrite);
-
-/// <summary>What the auto-write does after one solution.</summary>
-public sealed record AutoDecision(IReadOnlyList<string> Write, IReadOnlyList<string> Remarks, string? Warning);
-
 /// <summary>
-/// Write on every change (opt-in), with the loop rules, as a state machine with no Rhino in it:
-/// <list type="bullet">
-/// <item>it acts only after a solution that changed a file's plan;</item>
-/// <item>a target read upstream (in its own model's provenance) is never auto-written: a remark says to press Write;</item>
-/// <item>the solution started by a write's own refresh never auto-writes, so follow-ups never chain;</item>
-/// <item>it never writes content it last wrote to that file (by fingerprint), and each target at most once per solution;</item>
-/// <item>a target auto-written <see cref="Limit"/> times within <see cref="WindowMs"/> switches it off, with a warning.</item>
-/// </list>
+/// Run's loop guard, with no Rhino in it: a file written <see cref="Limit"/> times within <see cref="WindowMs"/> by Run
+/// (a definition whose Run is driven by something the write changes) isn't written by Run again until the window clears;
+/// a press of Write is never limited. (Write on every change, and its rules, were removed from v3a: see design.md.)
 /// </summary>
-public sealed class AutoWritePolicy
+public sealed class RunLimit
 {
     public const int Limit = 5;
     public const long WindowMs = 60_000;
 
-    private readonly Dictionary<string, string> written = new(StringComparer.OrdinalIgnoreCase);
-    private readonly Dictionary<string, string> seen = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, List<long>> times = new(StringComparer.OrdinalIgnoreCase);
 
-    /// <summary>Opt-in; saved with the component. The safety net turns it off.</summary>
-    public bool On
-    {
-        get => on;
-        set
-        {
-            if (value && !on) seen.Clear(); // turning it on writes what is pending now
-            on = value;
-        }
-    }
-
-    private bool on;
-
-    public AutoDecision Decide(IReadOnlyList<AutoCandidate> candidates, bool fromOwnRefresh, long nowMs)
-    {
-        var remarks = new List<string>();
-        var write = new List<string>();
-        foreach (var c in candidates.Where(c => c.ReadUpstream))
-            remarks.Add($"{System.IO.Path.GetFileName(c.Path)} is read upstream, so it is never written automatically: press Write.");
-        if (!On) return new AutoDecision([], [], null);
-        // Plans this solution saw; only a change acts.
-        var changed = candidates.Where(c => !seen.TryGetValue(c.Path, out var k) || k != c.PlanKey).ToList();
-        foreach (var c in candidates) seen[c.Path] = c.PlanKey;
-        if (fromOwnRefresh) return new AutoDecision([], remarks, null);
-        foreach (var c in changed.DistinctBy(c => c.Path, StringComparer.OrdinalIgnoreCase))
-        {
-            if (!c.WillWrite || c.ReadUpstream) continue;
-            if (written.TryGetValue(c.Path, out var last) && last == c.Fingerprint) continue;
-            var recent = Recent(c.Path, nowMs);
-            if (recent.Count >= Limit)
-            {
-                on = false;
-                return new AutoDecision([], remarks,
-                    $"Auto-write wrote {System.IO.Path.GetFileName(c.Path)} {Limit} times within a minute, so it is off now: look for a loop " +
-                    "(another definition reading and writing these files, or a Pass that gates something upstream), then turn it on again.");
-            }
-            write.Add(c.Path);
-        }
-        return new AutoDecision(write, remarks, null);
-    }
-
-    /// <summary>Whether another Run or auto-write of <paramref name="path"/> is within the limit of <see cref="Limit"/> per <see cref="WindowMs"/>.</summary>
+    /// <summary>Whether another Run write of <paramref name="path"/> is within the limit.</summary>
     public bool Allows(string path, long nowMs) => Recent(path, nowMs).Count < Limit;
 
-    /// <summary>A write wrote <paramref name="path"/> with <paramref name="fingerprint"/>; <paramref name="auto"/> counts it towards the limit.</summary>
-    public void Wrote(string path, string fingerprint, long nowMs, bool auto)
-    {
-        written[path] = fingerprint;
-        if (auto) Recent(path, nowMs).Add(nowMs);
-    }
+    /// <summary>Run wrote <paramref name="path"/>.</summary>
+    public void Wrote(string path, long nowMs) => Recent(path, nowMs).Add(nowMs);
 
     private List<long> Recent(string path, long nowMs)
     {

@@ -120,8 +120,8 @@
     - A file that changed on disk since the review, is open in Rhino, has a lock file beside it, or is held by another
       program is not written.
     - Writes happen on Rhino's UI thread once every solution has ended, nested ones included, and only for the plan
-      the click saw. Run writes once per press. Write on every change is opt-in, with the loop rules: provenance, no
-      chained follow-ups, never rewriting its own content, and five writes a minute per file, shared with Run.
+      the click saw. Run writes once per press, five writes a minute per file at most. (Write on every change was
+      built and then removed before release: see round 11.)
     - A live document's Model is checked again just before writing, settings included.
     - Path templates take `{File}`, `{Name}` and `{Index}`. A token value that isn't one file name, and a partly
       qualified path, are errors. Paths are compared canonically (8.3 names, links, case).
@@ -199,6 +199,11 @@
     when run, whatever the definition says; the component's switch-off has no undo record; switching auto-write on
     removes the markers of its targets (verified through the handle); a legacy ManualOnly reads as auto-write off;
     folder handles always close, even if their removal throws.
+  - Sol's eleventh review (round 11): **Write on every change is removed from v3a** (coordinator decision): rounds 8
+    to 11 showed that keeping a recovered original safe from automatic writes needs cross-session locking. Writes
+    happen only on a press of Write or Run. A definition saved with it on, or with round 7/8's exclusions, opens with
+    a remark and writes nothing by itself. Clean up leaves a side file another write still holds ("in use by another
+    write").
   - Limits found in RhinoCommon 8 (see design.md, "v3a as built"), each listed on the file it affects before Write:
     - `File3dm.AllViews` shares one table with `AllNamedViews` and, read first, empties both, so model views aren't
       carried and a file on disk is marked "not checked" for them; named views are carried.

@@ -16,9 +16,9 @@ namespace DittoHopper.Grasshopper;
 /// <summary>
 /// Write Model: writes each Model to its .3dm file, and its body is the review of each write. Per file it diffs the file
 /// on disk (A) against the Model (B) and shows what the write will change: a new file, no change (skipped), or the
-/// review's counts. A file's row expands into the full review panel. Nothing reaches disk until Write is pressed, Run is
-/// True, or the opt-in auto-write is on, and never during a solution: the write happens on Rhino's UI thread after the
-/// solution ends (see docs/design.md, Evaluation order for writes).
+/// review's counts. A file's row expands into the full review panel. Nothing reaches disk until Write is pressed or Run
+/// goes True, and never during a solution: the write happens on Rhino's UI thread after the solution ends (see
+/// docs/design.md, Evaluation order for writes). There is no automatic write: Write on every change was removed from v3a.
 /// <para>
 /// Skipping is decided by the exact fingerprint (<see cref="ModelFingerprint"/>), never by the tolerant review. A write
 /// writes every temp file first and then swaps them in (<see cref="ModelWrite"/>); a file that changed on disk since the
@@ -47,15 +47,13 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
         /// <summary>What an earlier, interrupted write left at this target (it isn't written until resolved); null when nothing.</summary>
         public ModelWrite.Leftover? Leftover { get; init; }
 
-        /// <summary>The marker that stops automatic writes to this file (round 10), when there is one.</summary>
-        public string? AutoLock { get; init; }
     }
 
     public WriteModelComponent()
         : base("Write Model", "Write",
             "Writes each Model to a .3dm file, and its body shows what each write will change against the file on disk: a new " +
             "file, no change (skipped, never rewritten), or the review's counts; click a file to open its full review. Nothing is " +
-            "written until you press Write in the body, Run is True, or you turn on Write on every change (right-click). Writes go " +
+            "written until you press Write in the body or Run goes True. Writes go " +
             "through a temp file and a swap, after the solution ends.",
             WritePanel)
     {
@@ -108,8 +106,13 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
     /// <summary>The expanded file's chips, tab and focus: saved with the component.</summary>
     public PanelState State { get; } = new();
 
-    /// <summary>Write on every change (opt-in) and its loop rules. Saved with the component.</summary>
-    public AutoWritePolicy Auto { get; } = new();
+    /// <summary>Run's loop guard: five Run writes of one file within a minute, and Run waits.</summary>
+    private readonly RunLimit runs = new();
+
+    /// <summary>A definition saved before Write on every change was removed asked for it (or held its exclusions): ignored, with a remark.</summary>
+    internal bool LegacyAutoIgnored { get; private set; }
+
+    public const string LegacyAutoNote = "Write on every change was removed in 0.3.0-beta.1; use Write or Run.";
 
     /// <summary>The disk reads this component makes; <see cref="SnapshotSource.Taken"/> counts them.</summary>
     public SnapshotSource Disk => disk;
@@ -192,7 +195,7 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
                 System.IO.Path.GetFileName(f.Path), Folder(f.Path, ghFolder), f.Plan.Status, f.Plan.Summary, f.Notes,
                 outcomes.GetValueOrDefault(f.Path), f.Run is not null, f.Leftover?.CanCleanUp == true)).ToList();
             var bar = new ReviewPanel.WriteBar(Summary.Button, Summary.CanWrite,
-                (backup ? "keeps name.bak.3dm" : "no backup: can't be undone") + " · temp file, then swap · no render meshes", Auto.On, Status) { Good = statusGood };
+                (backup ? "keeps name.bak.3dm" : "no backup: can't be undone") + " · temp file, then swap · no render meshes", Status) { Good = statusGood };
             var files = new ReviewPanel.FileList(rows, bar, ExpandedFile is { Review: not null } ? Expanded : null);
             if (ExpandedFile is { Review: { } review } file)
                 return new ReviewPanel.View(review, State, Verdict, $"{System.IO.Path.GetFileName(file.Path)} on disk → Model", false, cardStatus, PanelRevision)
@@ -232,7 +235,7 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
     private bool fromOwnRefresh, solveFromOwnRefresh, refreshPending, runRequested, runErrored, followUp, followUpExpired, fromFollowUp;
     private string? pendingClick;
     private bool? lastRun;
-    private string? autoWarning;
+    private string? runWarning;
 
     protected override void BeforeSolveInstance()
     {
@@ -286,6 +289,7 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
             da.DisableGapLogic();
             return;
         }
+        if (LegacyAutoIgnored) AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, LegacyAutoNote);
         Files = [];
         var goos = new List<IGH_Goo>();
         da.GetDataList(0, goos);
@@ -306,7 +310,7 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
         int v = 8;
         da.GetData(7, ref v);
         Summary = new([], false, hasGate);
-        if (autoWarning is { } warning) AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, warning);
+        if (runWarning is { } warning) AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, warning);
 
         var models = new List<Model>();
         foreach (var goo in goos)
@@ -349,7 +353,6 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
         Files = files;
         Summary = new WriteSummary([.. files.Select(f => f.Plan)], files.Any(f => f.Model.OutOfDate), hasGate);
 
-        if (offAfterRecovery && !Auto.On) AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, AutoOffNote);
         foreach (var f in files)
         {
             string name = System.IO.Path.GetFileName(f.Path);
@@ -357,11 +360,6 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
             if (f.Plan.Facts.GateFailure is { } why && f.Plan.Status != FileStatus.NoChange)
                 AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, $"{name} fails the gate, so nothing is written: {why}");
             foreach (var loss in f.Model.LossesFor(version)) AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, $"{name}: {loss}.");
-            if (f.ReadUpstream && Auto.On) AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, $"{name} is read upstream, so it is never written automatically: press Write.");
-            else if (f.AutoLock is { } autoLock && Auto.On)
-                AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, $"{name} isn't written automatically: a write to it was interrupted ({LockName(autoLock)}). Switch Write on every change off and on again to resume.");
-            else if (f.IdentityUnconfirmed && Auto.On)
-                AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, $"{name}: its drive can't confirm file identity, so whether it is read upstream can't be confirmed; it is never written automatically: press Write.");
             if (verify.Contains(f.Path) && f.Plan.Status != FileStatus.NoChange && f.Plan.Status != FileStatus.Error)
                 AddRuntimeMessage(GH_RuntimeMessageLevel.Warning,
                     $"{name} was written, but read back it differs from the Model (a round-trip loss): {f.Plan.Summary}.");
@@ -451,7 +449,6 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
         // An earlier write's side files beside the target say it was interrupted: nothing is written until that is resolved,
         // and after that only by a press of Write (never automatically) until one has written it.
         var leftover = ModelWrite.Interrupted(path);
-        if (leftover is not null) SwitchOffAfterRecovery([path]); // a row in an interrupted state: locked, auto-write off
         string? error = leftover is null ? null
             : leftover.Message + (leftover.CanCleanUp ? $". Clean up moves DittoHopper's own files into {ModelWrite.RecoveredFolder} beside it (it deletes nothing)" : "");
         Model? onDisk = null;
@@ -536,39 +533,8 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
         }
         foreach (var loss in model.LossesFor(version)) notes.Add("warning: " + loss);
         if (model.OutOfDate) notes.Add("the Model's document changed since this review");
-        if (upstream && Auto.On) notes.Add("read upstream: written only when you press Write");
         if (unconfirmed) notes.Add("this drive can't confirm file identity; aliases may not be detected");
-        string? autoLock = ModelWrite.AutoWriteLocked(path);
-        if (autoLock is not null) notes.Add($"never written automatically: a write here was interrupted ({LockName(autoLock)}); switching Write on every change on removes the lock");
-        return new FileEntry(index, model, path, plan, run, review, notes, upstream) { IdentityUnconfirmed = unconfirmed, Leftover = leftover, AutoLock = autoLock };
-    }
-
-    /// <summary>Whether this component switched its own auto-write off after an interrupted write (for its remark, until the user switches it back on).</summary>
-    private bool offAfterRecovery;
-
-    /// <summary>A marker's name as the remarks show it: the recovery folder and its file name.</summary>
-    private static string LockName(string marker) => $"{ModelWrite.RecoveredFolder}\\{System.IO.Path.GetFileName(marker)}";
-
-    public const string AutoOffNote = "Auto-write was switched off after an interrupted write; switch it back on when you're ready.";
-
-    /// <summary>
-    /// After an interrupted write (a row in an interrupted state, a write that left side files, or a Clean up): each of
-    /// <paramref name="targets"/> gets its on-disk auto-write lock (<see cref="ModelWrite.LockAutoWrite"/>), which stops
-    /// automatic writes to it whatever the definition says (round 10, coordinator decision: undone, unsaved, older or
-    /// pasted definitions included); and this component's own "Write on every change" goes off, as a safety action with
-    /// no undo record (round 10: undo must not switch it back on), the definition marked modified, a remark saying so.
-    /// Only the user switches it back on, which removes the locks. Presses of Write and Run work as ever.
-    /// </summary>
-    private void SwitchOffAfterRecovery(IEnumerable<string> targets)
-    {
-        foreach (string target in targets)
-            if (ModelWrite.LockAutoWrite(target) is { } why) Say($"{System.IO.Path.GetFileName(target)}: {why}; Write on every change is off.");
-        if (!Auto.On) return;
-        Auto.On = false;
-        offAfterRecovery = true;
-        generation++; // an automatic write asked for before it is dropped
-        revision++;
-        OnPingDocument()?.Modified();
+        return new FileEntry(index, model, path, plan, run, review, notes, upstream) { IdentityUnconfirmed = unconfirmed, Leftover = leftover };
     }
 
     // Per path: the file on disk's own fingerprint, for the version it was taken of.
@@ -635,15 +601,14 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
     /// <summary>A click waiting for the solution in progress to end.</summary>
     public bool ClickPending => pendingClick is not null;
 
-    private enum Cause { Click, Run, Auto }
+    private enum Cause { Click, Run }
 
     /// <summary>
     /// The end of a solution of this component's definition. Nothing is written here (an outer definition may still be
-    /// solving): a click, a Run press or an auto-write is posted with the plan it saw, and checked again when it runs.
+    /// solving): a click or a Run press is posted with the plan it saw, and checked again when it runs.
     /// </summary>
     protected override void SolutionEnded(GH_Document document)
     {
-        bool own = solveFromOwnRefresh;
         solveFromOwnRefresh = false;
         bool run = runRequested;
         runRequested = false;
@@ -665,19 +630,6 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
             else Post(PlanKey, null, Cause.Run);
             return;
         }
-        if (!Auto.On || !Summary.CanWrite) return;
-        // Read upstream, or on a drive where that can't be confirmed: never written automatically.
-        var decision = Auto.Decide([.. Files.Select(f => new AutoCandidate(f.Path, f.Plan.Facts.ModelFingerprint, f.Plan.Key,
-            f.ReadUpstream || f.IdentityUnconfirmed || f.AutoLock is not null, f.Plan.WillWrite))],
-            own, SnapshotSource.Clock());
-        if (decision.Warning is { } warning)
-        {
-            autoWarning = warning;
-            Say(warning);
-            ExpireSolution(false);
-            return;
-        }
-        if (decision.Write.Count > 0) Post(PlanKey, [.. decision.Write], Cause.Auto);
     }
 
     /// <summary>
@@ -717,7 +669,6 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
         if (!ReferenceEquals(OnPingDocument(), r.Document) || r.Document.Context is GH_DocumentContext.Unloaded or GH_DocumentContext.Close)
             return "its definition was closed, or the component removed";
         if (r.Generation != generation) return "the definition changed after it was asked for";
-        if (r.Cause == Cause.Auto && !Auto.On) return "Write on every change was turned off";
         if (r.LiveDocuments.Count > 0 && (r.ActiveEpoch != UiQueue.ActiveDocumentEpoch
             || r.LiveDocuments.Any(sn => RhinoDoc.FromRuntimeSerialNumber(sn) is null)
             || r.LiveDocuments.Any(sn => RhinoDoc.ActiveDoc?.RuntimeSerialNumber != sn)))
@@ -742,7 +693,7 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
     /// Writes the plan shown, if it is still the one <paramref name="key"/> names and Write can act: each target is checked
     /// again before and after staging and just before its swap, and the result is per file. Then this component expires
     /// and asks for one solution after the file debounce; that solution's plan should say no change for every file
-    /// written. Run and auto-writes count towards the five-a-minute limit per file.
+    /// written. Run writes count towards the five-a-minute limit per file.
     /// </summary>
     private void Commit(WriteRequest request)
     {
@@ -779,28 +730,18 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
             return;
         }
         var targets = entries.Where(e => e.Plan.WillWrite).ToList();
-        // An automatic write checks the on-disk locks again as it runs: a target locked since it was queued is left alone.
-        if (cause == Cause.Auto && targets.Where(t => ModelWrite.AutoWriteLocked(t.Path) is not null).ToList() is { Count: > 0 } locked)
-        {
-            targets = [.. targets.Except(locked)];
-            if (targets.Count == 0)
-            {
-                Say($"{string.Join(", ", locked.Select(t => System.IO.Path.GetFileName(t.Path)))}: not written automatically: a write there was interrupted (its lock is in {ModelWrite.RecoveredFolder}).");
-                return;
-            }
-        }
         if (targets.Count == 0)
         {
             Say("Every file is up to date: nothing to write.");
             return;
         }
         long now = SnapshotSource.Clock();
-        if (cause is Cause.Run or Cause.Auto && targets.FirstOrDefault(t => !Auto.Allows(t.Path, now)) is { } busy)
+        if (cause == Cause.Click) runWarning = null; // a press of Write is never limited, and clears the warning
+        if (cause == Cause.Run && targets.FirstOrDefault(t => !runs.Allows(t.Path, now)) is { } busy)
         {
-            Auto.On = false;
-            autoWarning = $"{System.IO.Path.GetFileName(busy.Path)} was written {AutoWritePolicy.Limit} times within a minute by Run or auto-write, " +
-                "so nothing more is written that way for now: look for a loop, then press Write.";
-            Say(autoWarning);
+            runWarning = $"{System.IO.Path.GetFileName(busy.Path)} was written {RunLimit.Limit} times within a minute by Run, " +
+                "so Run writes nothing more for now: look for a loop, then press Write.";
+            Say(runWarning);
             ExpireSolution(false);
             return;
         }
@@ -817,7 +758,7 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
                 outcomes[r.Path] = $"{r.Message} at {at}";
                 written.Add(r.Path);
                 failureKeys.Remove(r.Path);
-                Auto.Wrote(r.Path, targets[i].Plan.Facts.ModelFingerprint, now, auto: cause is not Cause.Click);
+                if (cause == Cause.Run) runs.Wrote(r.Path, now);
                 verify.Add(r.Path);
                 FilesWritten++;
             }
@@ -827,9 +768,6 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
                 failureKeys[r.Path] = null;
             }
         }
-        // A write that left side files (or an original aside) is an interrupted write: auto-write goes off (round 9).
-        if (results.Where(r => r.Recovery is not null || ModelWrite.Interrupted(r.Path) is not null).Select(r => r.Path).ToList() is { Count: > 0 } interrupted)
-            SwitchOffAfterRecovery(interrupted);
         int wrote = results.Count(r => r.Written);
         Say(wrote == results.Count ? $"Wrote {Describe.Plural(wrote, "file")} at {at}." : $"Wrote {Describe.Count(wrote)} of {Describe.Plural(results.Count, "file")}: see each file.", good: wrote == results.Count);
         ExpireSolution(false);
@@ -840,7 +778,7 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
             {
                 refreshPending = false;
                 if (!ReferenceEquals(OnPingDocument(), scheduled) || Locked) return;
-                // The solution this starts never auto-writes, nor runs Run: follow-ups never chain.
+                // The solution this starts never runs Run: follow-ups never chain.
                 fromOwnRefresh = true;
                 ExpireSolution(false);
             });
@@ -857,9 +795,8 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
     public void CleanUp(int index)
     {
         if (index < 0 || index >= Files.Count || Files[index].Leftover is not { CanCleanUp: true }) return;
-        SwitchOffAfterRecovery([Files[index].Path]); // (Clean up locks it too, before it moves anything)
         Say(ModelWrite.CleanUp(Files[index].Path));
-        fromOwnRefresh = true; // the review after a clean up never writes: neither Run nor auto-write acts on it
+        fromOwnRefresh = true; // the review after a clean up never writes: Run doesn't act on it
         ExpireSolution(true);
     }
 
@@ -955,9 +892,6 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
                 return (Summary.Button, Summary.Blocked ??
                     $"Writes {Describe.Plural(Summary.ToWrite, "file")} once no solution is running: each to a temp file beside it, then swapped in. " +
                     "A file that changed on disk since this review is not written. Unchanged files are never rewritten.");
-            case Part.Auto:
-                return ("Write on every change", "On: writes after every solution that changes a file's plan, except files read upstream, the " +
-                    "solution a write starts, and content it last wrote. Five writes of one file within a minute turn it off. Right-click to turn it off.");
             case Part.Verdict when ExpandedFile is null:
                 return (Summary.Verdict.Badge, Summary.Blocked ?? Summary.Verdict.Text);
         }
@@ -994,32 +928,7 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
         base.DocumentContextChanged(document, context);
     }
 
-    // ---- The menu: write on every change. ----
-
-    public override void AppendAdditionalMenuItems(System.Windows.Forms.ToolStripDropDown menu)
-    {
-        base.AppendAdditionalMenuItems(menu);
-        Menu_AppendItem(menu, "Write on every change", (_, _) => SetAuto(!Auto.On), true, Auto.On);
-    }
-
-    /// <summary>Turns the opt-in auto-write on or off. Undoable; saved with the file.</summary>
-    public void SetAuto(bool on)
-    {
-        if (on == Auto.On) return;
-        // The user switching it on is what lifts the on-disk locks of this component's targets (round 10). One that can't be
-        // removed keeps automatic writes off for its target, and says why.
-        var kept = on ? Files.Select(f => ModelWrite.UnlockAutoWrite(f.Path)).OfType<string>().ToList() : [];
-        RecordUndoEvent(on ? "Write on every change" : "Write only when asked");
-        generation++; // an edit: a write asked for before it is dropped, even with the solver off
-        Auto.On = on;
-        offAfterRecovery = false; // the user's own choice now
-        autoWarning = null;
-        revision++;
-        if (kept.Count > 0) Say(string.Join("; ", kept) + ".");
-        ExpireSolution(true);
-    }
-
-    // ---- Saved with the .gh file: size, chips, tab, focus, the expanded file and auto-write. ----
+    // ---- Saved with the .gh file: size, chips, tab, focus and the expanded file. ----
 
     private const string Chunk = "DittoWrite";
     public const int SavedVersion = 1;
@@ -1034,7 +943,6 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
         chunk.SetString("Hidden", string.Join(",", State.Hidden.Order()));
         if (State.FocusKey is { } focus) chunk.SetString("Focus", focus);
         if (expandedPath is not null) chunk.SetString("Expanded", expandedPath);
-        chunk.SetBoolean("Auto", Auto.On);
         return base.Write(writer);
     }
 
@@ -1048,16 +956,14 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
         {
             var items = found?.Items ?? [];
             expandedPath = items.FirstOrDefault(x => x is not null && x.Name == "Expanded" && x.Type == GH_IO.Types.GH_Types.gh_string)?._string;
-            Auto.On = items.FirstOrDefault(x => x is not null && x.Name == "Auto" && x.Type == GH_IO.Types.GH_Types.gh_bool)?._bool == true;
-            // A definition saved by fe0f3b5 or 73b1d92 may hold per-target exclusions ("ManualOnly"): any at all means a
-            // write was interrupted, so auto-write reads as off. Their paths are never resolved (round 10).
-            if (items.Any(x => x is not null && x.Name == "ManualOnly" && (x.Type != GH_IO.Types.GH_Types.gh_string || !string.IsNullOrWhiteSpace(x._string))))
-                Auto.On = false;
+            // Saved by an earlier head: Write on every change on ("Auto"), or its per-target exclusions ("ManualOnly"). Both
+            // are ignored (their paths never resolved), with a remark: there is no automatic write any more.
+            LegacyAutoIgnored = items.Any(x => x is not null && (x.Name == "Auto" && (x.Type != GH_IO.Types.GH_Types.gh_bool || x._bool)
+                || x.Name == "ManualOnly" && (x.Type != GH_IO.Types.GH_Types.gh_string || !string.IsNullOrWhiteSpace(x._string))));
         }
         catch (Exception ex) when (ex is not OutOfMemoryException)
         {
             expandedPath = null;
-            Auto.On = false; // unreadable: auto-write off, so nothing is written automatically
         }
         Attributes?.ExpireLayout();
         return base.Read(reader);
