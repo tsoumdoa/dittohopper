@@ -174,6 +174,11 @@
     placeholder. The live check compares the source document with the source as captured (a filtered Model of an
     unchanged document is written). SubD is normalised wherever it appears, so a file with SubD is skipped when
     unchanged. Before Rhino 8.36 the current layer is a listed loss.
+  - Sol's sixth review (round 6): Clean up never deletes for good: it sends what it removes to the Recycle Bin (no
+    dialog), or leaves it in place where a drive has none; a recovered target isn't auto-written until a press of
+    Write; the SubD mask stays in the SubD's own geometry data (user data untouched) and clears exactly the bytes that
+    differ; the placeholder is prepared beside the target and renamed into place; an unexpected exception at a new
+    file's publish releases its placeholder; a write recaptures each live document once.
   - Limits found in RhinoCommon 8 (see design.md, "v3a as built"), each listed on the file it affects before Write:
     - `File3dm.AllViews` shares one table with `AllNamedViews` and, read first, empties both, so model views aren't
       carried and a file on disk is marked "not checked" for them; named views are carried.

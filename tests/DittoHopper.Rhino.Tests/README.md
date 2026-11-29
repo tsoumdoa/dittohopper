@@ -160,6 +160,11 @@ next review reads, the write refusing them, and Clean up resolving only what is 
 aside putting the original back; a failed publish leaving no placeholder; only the exact marker being a placeholder;
 the current layer listed as a loss where Rhino can't carry it; and SubD stable through a write, in a block too.
 
+Round 6: Clean up sending a user's staging-named file to the real Recycle Bin (found there by its content, then
+removed) and leaving it in place where there is no bin; the prepared-placeholder state; a case-insensitive marker; an
+unexpected exception at a new file's publish leaving nothing; and, in `AuthoringTests`, the SubD mask never touching
+user data (Sol's repro: a one-byte counter beside a user value 17 → 42) and seeing a geometry edit beside the counter.
+
 `WriteSafetyGhTests` (Grasshopper): no write inside an outer solution; Run held True writing once per press; a live
 Model whose carried settings changed not written; the obsolete Snapshot keeping v2's projection (with a rename of an
 unused block); what a write would remove from the file on disk listed; a `\\localhost\C$` alias of a file being the
@@ -169,7 +174,9 @@ is, it equals what the write would make. Round 3: each queued write checking its
 named view on disk never skipped (against a control that is); Sol's SurveyLink custom units never written; and a
 drive that can't confirm file identity noted and never auto-written. Round 4: custom page units never written; a
 live Model whose named views changed (no event counts it) not written. Round 5: an interrupted write shown on its row
-with Clean up; a filtered live Model written unless its source changed; a live SubD inside a block written.
+with Clean up; a filtered live Model written unless its source changed; a live SubD inside a block written. Round 6:
+Sol's sequence (interrupt, auto-write on, Backup off, Clean up) writing nothing until a press of Write; one recapture
+of a live document per write.
 
 `AuthoringTests` (Core, always run) covers the token parser, rejected token values, partly qualified and extended
 paths, aliases (an administrative share included) and collisions, the plan and its quiet-change wording, the

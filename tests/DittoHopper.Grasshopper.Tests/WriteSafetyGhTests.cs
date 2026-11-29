@@ -858,6 +858,15 @@ public sealed class WriteSafetyGhTests(RhinoHost host, ITestOutputHelper output)
             Assert.Equal(0, d.Write.FilesWritten);
             Assert.Equal(original, File.ReadAllBytes(target)); // never written over automatically
             Assert.Contains(d.Write.RuntimeMessages(GH_RuntimeMessageLevel.Remark), m => m.Contains("isn't written automatically until you press Write"));
+            // The user keeps editing: a new plan for the file, which auto-write would otherwise act on, still isn't written.
+            Small(folder, "a.3dm", z: 50);
+            now += 10_000;
+            Gh.Solve(d.Doc);
+            now += 10_000;
+            Gh.Solve(d.Doc);
+            Assert.True(d.Write.Files[0].Plan.WillWrite);
+            Assert.Equal(0, d.Write.FilesWritten);
+            Assert.Equal(original, File.ReadAllBytes(target));
 
             // A press of Write writes it; then automatic writes may resume.
             d.Write.ClickWrite();

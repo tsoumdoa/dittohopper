@@ -149,9 +149,10 @@ until the write ends), then the new file is swapped in. No step ever overwrites 
 nothing; if something fails after that, the write stops there and each row says what happened and where
 the old file is. A write that was interrupted (Rhino closed, say) leaves side files beside its targets
 (`name.3dm.dittohopper-staging`, `name.3dm.dittohopper-original`, or a placeholder at a new file's name);
-the next review says what happened, Write waits, and the row's **Clean up** removes the write's own leftovers
-and puts an original back where its file is missing. It never deletes an original: one beside a new file is
-yours to keep or delete. **Backup** keeps the replaced file as `name.bak.3dm`, or `name.bak-2.3dm` and so on.
+the next review says what happened, Write waits, and the row's **Clean up** sends the write's own leftovers to
+the Recycle Bin (never deleting anything for good; where a drive has no bin it leaves the file and says so)
+and puts an original back where its file is missing. It never removes an original: one beside a new file is
+yours to keep or delete. After that, the file is written only when you press Write, never automatically. **Backup** keeps the replaced file as `name.bak.3dm`, or `name.bak-2.3dm` and so on.
 **Version** is 8 or 7. Some files aren't written, and the row says why:
 
 - a file that changed on disk since the review, or appeared there, even while the write runs: review it
