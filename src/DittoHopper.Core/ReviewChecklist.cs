@@ -216,7 +216,7 @@ public sealed class ReviewChecklist
         parts.List(o.GroupIds.Order(), (x, g) => x.Add(Id(g)));
         parts.List(o.UserText.OrderBy(kv => kv.Key, StringComparer.Ordinal), (x, kv) => x.Add(kv.Key, kv.Value));
         parts.Add(Id(o.BlockDefinitionId));
-        Block(parts, model, o.BlockDefinitionId, 0);
+        Block(parts, model, o.BlockDefinitionId);
         Matrix(parts, o.InstanceXform);
     }
 
@@ -234,7 +234,7 @@ public sealed class ReviewChecklist
             case PropertyKind.Layer: parts.Add(path); break;
             case PropertyKind.Block or PropertyKind.BlockContent:
                 parts.Add(Id(o.BlockDefinitionId));
-                Block(parts, model, o.BlockDefinitionId, 0);
+                Block(parts, model, o.BlockDefinitionId);
                 break;
             case PropertyKind.Color: parts.Add(Num(o.Color.Value), o.Color.Source.ToString()); break;
             case PropertyKind.Material: parts.Add(Id(o.Material.Value), o.Material.Source.ToString()); break;
@@ -251,18 +251,46 @@ public sealed class ReviewChecklist
     private static void Geometry(Parts parts, ObjectRecord o) =>
         parts.Add(o.Geometry.Hash.ToString("x16", Inv), o.Geometry.Representation.ToString("x16", Inv));
 
-    /// <summary>A block definition's content, and its nested definitions' content at every depth (cycles stop at 16).</summary>
-    private static void Block(Parts parts, ModelSnapshot model, Guid? id, int depth)
+    /// <summary>A block definition: its digest over everything reachable from it (<see cref="BlockDigest"/>).</summary>
+    private static void Block(Parts parts, ModelSnapshot model, Guid? id) => parts.Add(id is Guid b ? BlockDigest(model, b) : "none");
+
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<ModelSnapshot, Dictionary<Guid, string>> Digests = new();
+
+    /// <summary>
+    /// A digest of a block definition and every definition reachable from it, at any depth: each one's content hash and
+    /// members, and each nested placement with the digest of the definition it places. A cycle (a definition that
+    /// reaches itself) is marked, not followed. Cached per snapshot and root definition, so a model's many instances of
+    /// one block reuse the work; lists are sorted and numbers invariant, so the same model always gives the same digest.
+    /// </summary>
+    private static string BlockDigest(ModelSnapshot model, Guid root)
     {
-        var record = id is Guid b ? model.Blocks.FirstOrDefault(x => x.Id == b) : null;
-        parts.Add(record is null ? "none" : record.ContentHash.ToString("x16", Inv));
-        if (record is null || depth >= 16) return;
-        parts.List(record.Members.Select(m => (m.Hash, m.LayerId)).Order(), (x, m) => x.Add(m.Hash.ToString("x16", Inv), Id(m.LayerId)));
-        parts.List(record.Nested.Select(n => (n.DefinitionId, n.PlacementHash)).Order(), (x, n) =>
+        var cache = Digests.GetValue(model, _ => []);
+        lock (cache)
         {
-            x.Add(Id(n.DefinitionId), n.PlacementHash.ToString("x16", Inv));
-            Block(x, model, n.DefinitionId, depth + 1);
-        });
+            if (cache.TryGetValue(root, out var known)) return known;
+            var blocks = model.Blocks.GroupBy(x => x.Id).ToDictionary(g => g.Key, g => g.First());
+            var memo = new Dictionary<Guid, string>();
+            var visiting = new HashSet<Guid>();
+            string Digest(Guid id)
+            {
+                if (memo.TryGetValue(id, out var done)) return done;
+                if (!blocks.TryGetValue(id, out var record)) return "missing:" + id.ToString("N");
+                if (!visiting.Add(id)) return "cycle:" + id.ToString("N");
+                var parts = new Parts();
+                parts.Add(id.ToString("N"), record.ContentHash.ToString("x16", Inv));
+                parts.List(record.Members.Select(m => (m.Hash, m.LayerId)).Order(), (x, m) => x.Add(m.Hash.ToString("x16", Inv), Id(m.LayerId)));
+                parts.List(record.Nested.Select(n => (n.DefinitionId, n.PlacementHash)).Order(), (x, n) =>
+                    x.Add(Id(n.DefinitionId), n.PlacementHash.ToString("x16", Inv), Digest(n.DefinitionId)));
+                visiting.Remove(id);
+                // A digest that met a cycle depends on where the walk entered it: keep it for this root only.
+                string digest = StableId.From("block", [.. parts]);
+                memo[id] = digest;
+                return digest;
+            }
+            var result = Digest(root);
+            cache[root] = result;
+            return result;
+        }
     }
 
     /// <summary>A table event, with the table entry's values on both sides.</summary>
@@ -287,7 +315,7 @@ public sealed class ReviewChecklist
                 break;
             case TableKind.Block when m.Blocks.FirstOrDefault(b => b.Id == g) is { } b:
                 parts.Add(b.Name);
-                Block(parts, m, g, 0);
+                Block(parts, m, g);
                 break;
             case TableKind.Material when m.Materials.FirstOrDefault(x => x.Id == g) is { } t:
                 parts.Add(t.Name, t.ContentHash.ToString("x16", Inv));

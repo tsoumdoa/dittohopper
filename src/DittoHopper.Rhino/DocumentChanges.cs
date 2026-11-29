@@ -58,6 +58,24 @@ public static class DocumentChanges
     /// <summary>The number of changes counted for <paramref name="doc"/> so far.</summary>
     public static long Count(RhinoDoc doc) => counts.GetValueOrDefault(doc.RuntimeSerialNumber);
 
+    /// <summary>
+    /// Every document's change count and which documents have closed, as of now: what a solution captures when it
+    /// starts, so it can judge a live snapshot against the model as it was then, whatever changes during it.
+    /// </summary>
+    public static Moment Capture() => new(new Dictionary<uint, long>(counts), new HashSet<uint>(closed));
+
+    /// <summary>The documents' change counts and closes at one moment (<see cref="Capture"/>).</summary>
+    public sealed class Moment(IReadOnlyDictionary<uint, long> counts, IReadOnlySet<uint> closed)
+    {
+        /// <summary>
+        /// True when a live snapshot of document <paramref name="serial"/>, taken at <paramref name="version"/>, no
+        /// longer described that document at this moment: it had changed since, or it had closed (noticed or not: a
+        /// document disposed without a close event is gone too).
+        /// </summary>
+        public bool Outdates(uint serial, long version) =>
+            closed.Contains(serial) || RhinoDoc.FromRuntimeSerialNumber(serial) is null || counts.GetValueOrDefault(serial) > version;
+    }
+
     /// <summary>Records the settings a snapshot read, so a later properties change is compared with them.</summary>
     internal static void Seen(RhinoDoc doc) => settings[doc.RuntimeSerialNumber] = Read(doc);
 

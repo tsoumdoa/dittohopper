@@ -349,4 +349,59 @@ public class ReviewChecklistTests
         Assert.NotEmpty(again);
         Assert.All(again, r => Assert.False(c.IsTicked(r), r.Description));
     }
+
+    /// <summary>
+    /// Sol's repro: a leaf definition 17 levels down under an added outer instance changes. The added object is a
+    /// different one now, whatever the depth: its tick clears.
+    /// </summary>
+    [Fact]
+    public void ALeafEditDeepInsideAnAddedBlockInstanceClearsItsTick()
+    {
+        static Review Revision(ulong leaf)
+        {
+            var a = new SnapshotBuilder();
+            var grid = a.Layer("Grid");
+            a.Layer("Facade");
+            a.Object(grid, o => o with { Name = "Grid-A" });
+            var definition = a.Block("L0", content: leaf);
+            for (int i = 1; i <= 17; i++) definition = a.Block($"L{i}", content: 100 + (ulong)i, definition);
+            var b = a.Clone();
+            b.Edit(b.Instance(grid, definition), o => o with { Name = "Deep" });
+            var (ma, mb) = (a.Build(), b.Build());
+            return Review.Build(new DiffIndex(ModelDiff.Diff(ma, mb, Scoped), ma, mb));
+        }
+        var c = new ReviewChecklist();
+        c.Attach(Revision(1));
+        var added = Row(c, "Deep");
+        Assert.Equal(ReviewStatus.Added, added.Status);
+        c.SetTicked(added, true);
+        Assert.Equal(0, c.Attach(Revision(1)));
+        Assert.True(c.IsTicked(Row(c, "Deep")));
+
+        c.Attach(Revision(2));
+        Assert.False(c.IsTicked(Row(c, "Deep")));
+    }
+
+    /// <summary>A definition that reaches itself is marked, not followed: the fingerprint is finite and the same every time.</summary>
+    [Fact]
+    public void ACycleOfBlockDefinitionsFingerprintsTheSameEveryTime()
+    {
+        static Review Revision()
+        {
+            var a = new SnapshotBuilder();
+            var grid = a.Layer("Grid");
+            a.Layer("Facade");
+            var x = a.Block("X", content: 1);
+            var y = a.Block("Y", content: 2, x);
+            a.EditBlock(x, d => d with { Nested = [new NestedBlock(y, 7)] });
+            var b = a.Clone();
+            b.Edit(b.Instance(grid, x), o => o with { Name = "Loop" });
+            var (ma, mb) = (a.Build(), b.Build());
+            return Review.Build(new DiffIndex(ModelDiff.Diff(ma, mb, Scoped), ma, mb));
+        }
+        var first = ReviewChecklist.Members(Revision(), Revision().Rows.Single(r => r.Name == "Loop")).Single();
+        var review = Revision();
+        var second = ReviewChecklist.Members(review, review.Rows.Single(r => r.Name == "Loop")).Single();
+        Assert.Equal(first.Print, second.Print);
+    }
 }

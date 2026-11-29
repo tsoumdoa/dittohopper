@@ -108,6 +108,18 @@ public sealed class ReviewComponent : DittoComponent
     /// </summary>
     public bool Stale => Run is { } run && (run.BOutOfDate || run.BDocumentClosed);
 
+    /// <summary>
+    /// The staleness Ok is judged by: as of the start of the current (or last) solution, so the verdict doesn't depend
+    /// on which components run first. An edit made during the solution counts from the next one, which it schedules.
+    /// </summary>
+    private bool StaleAtStart(DiffRun run) =>
+        start is { } moment && run.B.DocumentSerialNumber is uint sn && run.B.DocumentVersion is long v
+            ? moment.Outdates(sn, v)
+            : run.BOutOfDate || run.BDocumentClosed;
+
+    /// <summary>The documents' change counts and closes as of the start of the current (or last) top-level solution.</summary>
+    private DocumentChanges.Moment? start;
+
     /// <summary>The last action's note for the card: what Select in Rhino could not select, say.</summary>
     public string? Status
     {
@@ -152,7 +164,10 @@ public sealed class ReviewComponent : DittoComponent
         revision++;
         if (Params.Input.Count > 0 && Params.Input[0] is GH_PersistentParam<global::Grasshopper.Kernel.Types.IGH_Goo> { SourceCount: 0 } result
             && result.PersistentData.IsEmpty)
+        {
             Forget();
+            Watch(null);
+        }
         base.ClearData();
     }
 
@@ -242,7 +257,7 @@ public sealed class ReviewComponent : DittoComponent
                 : Geometry.ToGoo(run.A.GeometryOf(p.A!.Value), units.A)));
             BuildFocus(run, focus, doc);
         }
-        lastOk = Verdict.Ok;
+        lastOk = Checklist.Verdict(StaleAtStart(run)).Ok;
         da.SetData(2, lastOk);
         Message = lastOk ? "Ok" : null;
     }
@@ -473,8 +488,28 @@ public sealed class ReviewComponent : DittoComponent
 
     private static bool Solving(GH_Document doc) => doc.SolutionState == GH_ProcessStep.Process;
 
+    public override void AddedToDocument(GH_Document document)
+    {
+        document.SolutionStart += OnSolutionStart;
+        base.AddedToDocument(document);
+    }
+
+    /// <summary>
+    /// The top-level solution start, before any object is computed: capture the documents' state that Ok is judged
+    /// against in this solution, and preflight a cached True Ok. If the model it described has changed or closed since
+    /// (even unheard, a document disposed without a close event), expire this component and its downstream now, so this
+    /// very solution recomputes Ok before anything reads it. Never during a solution in progress.
+    /// </summary>
+    private void OnSolutionStart(object sender, GH_SolutionEventArgs e)
+    {
+        if (sender is not GH_Document doc || Solving(doc) || !ReferenceEquals(OnPingDocument(), doc)) return;
+        start = DocumentChanges.Capture();
+        if (lastOk && !Locked && Run is { } run && StaleAtStart(run)) ExpireSolution(false);
+    }
+
     public override void RemovedFromDocument(GH_Document document)
     {
+        document.SolutionStart -= OnSolutionStart;
         Watch(null);
         scoped = null;
         built = null;

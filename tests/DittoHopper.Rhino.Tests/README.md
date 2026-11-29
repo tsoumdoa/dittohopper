@@ -49,7 +49,9 @@ while the definition was unloaded (no test step expires the Review); one result 
 before a new result being ignored; malformed saved state loading as defaults; an empty Result clearing the verdict and
 preview but keeping the ticks; a two-line Gate or Scope item not matching the cached two-item list; an edit made
 during a solution leaving that solution's outputs alone and being picked up by the next; the stale check waiting the
-live Snapshot's debounce; and the document watch ending with the result and staying off while unloaded. Headless documents raise no `RhinoDoc` events, so those tests count a change themselves
+live Snapshot's debounce; the document watch ending with the result (also with the solver off) and staying off while unloaded; a missed close
+or an edit before Review in the same solution never changing what a downstream reader gets in that solution; and only
+the card (and the names' own boxes) picking the component. Headless documents raise no `RhinoDoc` events, so those tests count a change themselves
 (`DocumentChanges.Note`); the screenshot run checks the real events.
 
 `PanelPerformanceTests` always runs: it paints a 5,000-row review without Rhino and bounds the cost of a warm repaint

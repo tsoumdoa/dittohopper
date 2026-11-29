@@ -90,8 +90,14 @@ public sealed class ReviewAttributes(ReviewComponent owner) : GH_ComponentAttrib
     /// <summary>GH's message balloon would cover the card; the card shows the message itself.</summary>
     public override bool AllowMessageBalloon => false;
 
-    /// <summary>The names outside the card count for picking (select, drag, menu), as a capsule's name column does.</summary>
-    public override bool IsPickRegion(PointF point) => Extent.Contains(point);
+    /// <summary>
+    /// The card picks the component (select, drag, box-select by its Bounds). Outside it, only each parameter's own name
+    /// box counts, and Grasshopper resolves a point there to that parameter (tooltip, menu, wiring): it looks into a
+    /// component's parameters only where the component picks. The empty canvas around the names, beside the card, is
+    /// empty canvas.
+    /// </summary>
+    public override bool IsPickRegion(PointF point) =>
+        Body.Contains(point) || Owner.Params.Input.Concat(Owner.Params.Output).Any(p => p.Attributes.Bounds.Contains(point));
 
     protected override void Render(GH_Canvas canvas, Graphics graphics, GH_CanvasChannel channel)
     {
@@ -286,10 +292,21 @@ public sealed class ReviewAttributes(ReviewComponent owner) : GH_ComponentAttrib
     }
 
     public override bool IsTooltipRegion(PointF canvasPoint) =>
-        Body.Contains(canvasPoint) ? Panel.HitAt(canvasPoint).Part is Part.Row or Part.Verdict or Part.Select or Part.Message : base.IsTooltipRegion(canvasPoint);
+        Body.Contains(canvasPoint) ? Panel.HitAt(canvasPoint).Part is Part.Row or Part.Verdict or Part.Select or Part.Message
+        : NameAt(canvasPoint) is not null || base.IsTooltipRegion(canvasPoint);
+
+    /// <summary>The parameter whose name, outside the card, is under a canvas point.</summary>
+    private IGH_Param? NameAt(PointF point) =>
+        Body.Contains(point) ? null : Owner.Params.Input.Concat(Owner.Params.Output).FirstOrDefault(p => p.Attributes.Bounds.Contains(point));
 
     public override void SetupTooltip(PointF canvasPoint, GH_TooltipDisplayEventArgs e)
     {
+        // On a name outside the card, the parameter's own tooltip: its name, description and data.
+        if (NameAt(canvasPoint) is { } param)
+        {
+            param.Attributes.SetupTooltip(canvasPoint, e);
+            return;
+        }
         var hit = Body.Contains(canvasPoint) ? Panel.HitAt(canvasPoint) : default;
         var review = Owner.Review;
         switch (hit.Part)

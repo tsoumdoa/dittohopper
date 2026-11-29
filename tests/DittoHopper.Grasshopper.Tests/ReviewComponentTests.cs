@@ -308,7 +308,7 @@ public sealed class ReviewComponentTests(RhinoHost host, ITestOutputHelper outpu
         Assert.All(d.Review.Params.Input.Concat(d.Review.Params.Output), p =>
             Assert.InRange((p.Attributes is EdgeParamAttributes e ? e.Grip : default).Y, body.Top + 30, body.Top + 120));
         Assert.True(attributes.Extent.Left < body.Left && attributes.Extent.Right > body.Right);
-        Assert.True(attributes.IsPickRegion(new PointF(attributes.Extent.Left + 2, d.Review.Params.Input[0].Attributes.InputGrip.Y)));
+        Assert.False(attributes.IsPickRegion(new PointF(attributes.Extent.Left + 2, body.Bottom - 10)));
         Assert.False(attributes.AllowMessageBalloon);
 
         List<ReviewPanel.Hit> Paint(float zoom)
@@ -775,6 +775,205 @@ public sealed class ReviewComponentTests(RhinoHost host, ITestOutputHelper outpu
             RhinoDoc.ActiveDoc = previous;
             rhino.Dispose();
         }
+    });
+
+    private static GH_TooltipDisplayEventArgs Tooltip() =>
+        (GH_TooltipDisplayEventArgs)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(GH_TooltipDisplayEventArgs));
+
+    /// <summary>A Boolean parameter downstream of Review's Ok: what a consumer reads in each solution.</summary>
+    private static global::Grasshopper.Kernel.Parameters.Param_Boolean Reader(Definition d)
+    {
+        var reader = new global::Grasshopper.Kernel.Parameters.Param_Boolean();
+        reader.CreateAttributes();
+        d.Doc.AddObject(reader, false);
+        reader.AddSource(d.Review.Params.Output[2]);
+        return reader;
+    }
+
+    private static bool? Read(global::Grasshopper.Kernel.Parameters.Param_Boolean reader) =>
+        reader.VolatileData.AllData(true).OfType<GH_Boolean>().SingleOrDefault()?.Value;
+
+    /// <summary>
+    /// Sol's repro: the live diff is held, Rhino switches documents, and the original (headless) B is disposed without a
+    /// close notification. The next solution, whatever starts it, must not hand a downstream reader the cached True: the
+    /// top-level solution start expires Review and its downstream first.
+    /// </summary>
+    [RhinoFact]
+    public void AMissedCloseCannotLeaveACachedOkTrueForANewSolution() => host.Run(() =>
+    {
+        Gh.Load();
+        var pair = FixturePair.Create("review-missed-close", BuildModel, _ => { });
+        var rhino = RhinoDoc.OpenHeadless(pair.A);
+        var other = RhinoDoc.CreateHeadless(null);
+        var previous = RhinoDoc.ActiveDoc;
+        RhinoDoc.ActiveDoc = rhino;
+        try
+        {
+            var d = Solve(pair.A, null, gate: "Structure::*");
+            using var doc = d.Doc;
+            Hold(d, d.DiffOutput);
+            var reader = Reader(d);
+            Gh.Solve(d.Doc);
+            Assert.Equal(true, Read(reader));
+
+            RhinoDoc.ActiveDoc = other;
+            uint serial = rhino.RuntimeSerialNumber;
+            rhino.Dispose(); // headless: no close event reaches DocumentChanges
+            Assert.False(DocumentChanges.IsClosed(serial), "this repro needs a close nobody heard");
+            Assert.True(d.Review.Stale);
+
+            Unrelated(d.Doc);
+            Assert.Equal(false, Read(reader));
+            Assert.Equal(false, OkOut(d));
+        }
+        finally
+        {
+            RhinoDoc.ActiveDoc = previous;
+            other.Dispose();
+            if (RhinoDoc.FromRuntimeSerialNumber(rhino.RuntimeSerialNumber) is not null) rhino.Dispose();
+        }
+    });
+
+    /// <summary>Feeds Review's Gate, and moves B's column while it solves: so it runs before Review in the same solution.</summary>
+    private sealed class GateEditor : GH_Component
+    {
+        public RhinoDoc? Rhino;
+        public int Edits;
+        public GateEditor() : base("Gate editor", "GateEdit", "Test only.", "Test", "Test") { }
+        public override Guid ComponentGuid => new("6f7b2a10-27d4-4a0e-8c45-0e2b0d6a3c21");
+        protected override void RegisterInputParams(GH_InputParamManager p) { }
+        protected override void RegisterOutputParams(GH_OutputParamManager p) => p.AddTextParameter("Gate", "Gate", "Test only.", GH_ParamAccess.item);
+
+        protected override void SolveInstance(IGH_DataAccess da)
+        {
+            if (Rhino is not null) for (int i = 0; i < Edits; i++) Move(Rhino, "column", 100);
+            da.SetData(0, "Structure::*");
+        }
+    }
+
+    /// <summary>
+    /// Sol's repro: a component wired into Review's Gate moves a column before Review runs. Ok reflects the model as of
+    /// the start of the solution, whatever runs first: the downstream reader still reads True in that solution, and False
+    /// in the follow-up the edit schedules.
+    /// </summary>
+    [RhinoFact]
+    public void OkReflectsTheModelAtTheStartOfTheSolutionWhateverRunsFirst() => host.Run(() =>
+    {
+        Gh.Load();
+        var pair = FixturePair.Create("review-order", BuildModel, _ => { });
+        var rhino = RhinoDoc.OpenHeadless(pair.A);
+        var previous = RhinoDoc.ActiveDoc;
+        RhinoDoc.ActiveDoc = rhino;
+        try
+        {
+            var d = Solve(pair.A, null);
+            using var doc = d.Doc;
+            Hold(d, d.DiffOutput);
+            var editor = new GateEditor { Rhino = rhino };
+            editor.CreateAttributes();
+            d.Doc.AddObject(editor, false);
+            d.Review.Params.Input[2].RemoveAllSources();
+            Gh.Wire(editor.Params.Output[0], d.Review.Params.Input[2]);
+            var reader = Reader(d);
+            Gh.Solve(d.Doc);
+            Assert.Equal(true, Read(reader));
+
+            editor.Edits = 1;
+            editor.ExpireSolution(false);
+            Unrelated(d.Doc); // the editor moves the column, then Review solves in the same solution
+            Assert.True(d.Review.Stale);
+            Assert.Equal(true, Read(reader)); // as of the start of this solution
+
+            editor.Edits = 0;
+            Unrelated(d.Doc); // the follow-up the edit scheduled
+            Assert.Equal(false, Read(reader));
+        }
+        finally
+        {
+            RhinoDoc.ActiveDoc = previous;
+            rhino.Dispose();
+        }
+    });
+
+    /// <summary>Sol's repro: Result disconnected while the solver is off. Nothing solves, but the watch goes with the result.</summary>
+    [RhinoFact]
+    public void DisconnectingResultWithTheSolverOffReleasesTheWatch() => host.Run(() =>
+    {
+        Gh.Load();
+        var pair = FixturePair.Create("review-solver-off", BuildModel, _ => { });
+        var rhino = RhinoDoc.OpenHeadless(pair.A);
+        var previous = RhinoDoc.ActiveDoc;
+        RhinoDoc.ActiveDoc = rhino;
+        try
+        {
+            var d = Solve(pair.A, null);
+            using var doc = d.Doc;
+            Assert.True(d.Review.Watching);
+            // The solver off, as Grasshopper's "Disable solver" leaves it: expiring solves nothing.
+            GH_Document.EnableSolutions = false;
+            d.Doc.Enabled = false;
+            try
+            {
+                long solutions = d.Doc.SolutionHistory.Count;
+                d.Review.Params.Input[0].RemoveAllSources();
+                d.Review.Params.Input[0].ExpireSolution(true); // as the canvas does when a wire is removed
+                Assert.Equal(solutions, d.Doc.SolutionHistory.Count); // nothing solved
+                Assert.Null(d.Review.Run);
+                Assert.False(d.Review.Watching);
+            }
+            finally
+            {
+                d.Doc.Enabled = true;
+                GH_Document.EnableSolutions = true;
+            }
+        }
+        finally
+        {
+            RhinoDoc.ActiveDoc = previous;
+            rhino.Dispose();
+        }
+    });
+
+    /// <summary>
+    /// Sol's repro: empty canvas just outside the card (beside it, near its bottom) must not pick Review. Only the card
+    /// picks the component; the names outside it belong to their parameters (tooltip, menu, wiring).
+    /// </summary>
+    [RhinoFact]
+    public void OnlyTheCardPicksTheComponent() => host.Run(() =>
+    {
+        Gh.Load();
+        var pair = Pair("review-pick");
+        var d = Solve(pair.A, pair.B);
+        using var doc = d.Doc;
+        var attributes = (ReviewAttributes)d.Review.Attributes;
+        attributes.Pivot = new PointF(100, 50);
+        attributes.ExpireLayout();
+        attributes.PerformLayout();
+        var card = attributes.Body;
+        Assert.False(attributes.IsPickRegion(new PointF(card.Left - 10, card.Bottom - 10)));
+        Assert.False(attributes.IsPickRegion(new PointF(card.Right + 10, card.Bottom - 10)));
+        Assert.True(attributes.IsPickRegion(new PointF(card.Left + 5, card.Bottom - 5)));
+        Assert.True(attributes.IsPickRegion(new PointF(card.Right - 5, card.Top + 5)));
+
+        // What the canvas finds under the mouse: nothing beside the card; the component on the card and on a name
+        // outside it, as on any component's parameter name; and there the tooltip is that parameter's.
+        Assert.Null(d.Doc.FindAttribute(new PointF(card.Left - 10, card.Bottom - 10), false));
+        Assert.Same(attributes, d.Doc.FindAttribute(new PointF(card.Left + 200, card.Bottom - 60), false));
+        var result = d.Review.Params.Input[0].Attributes;
+        var onName = new PointF(result.Bounds.Left + 4, result.InputGrip.Y - 4);
+        Assert.False(attributes.Body.Contains(onName));
+        Assert.Same(attributes, d.Doc.FindAttribute(onName, false));
+        Assert.True(attributes.IsTooltipRegion(onName));
+        var tip = Tooltip(); // no public constructor: the canvas makes these
+        attributes.SetupTooltip(onName, tip);
+        output.WriteLine($"tooltip on the name: {tip.Title} · {tip.Text}");
+        Assert.Contains("Result", tip.Title + " " + tip.Text);
+        var ok = d.Review.Params.Output[2].Attributes;
+        var onOk = new PointF(ok.Bounds.Right - 4, ok.OutputGrip.Y - 4);
+        Assert.Same(attributes, d.Doc.FindAttribute(onOk, false));
+        var okTip = Tooltip();
+        attributes.SetupTooltip(onOk, okTip);
+        Assert.Contains("Ok", okTip.Title + " " + okTip.Text);
     });
 
     private static void Move(RhinoDoc doc, string truth, double dx)
