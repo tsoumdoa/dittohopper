@@ -177,6 +177,9 @@ first kept; a folder replaced before the rollback kept (its identity changed); a
 delete named with its path and error, never "untouched"; and, in `AuthoringTests`, a flipped level-chunk CRC and a
 flipped packing-hash CRC compared raw.
 
+Round 9: a folder the write made can't be replaced by another program between its creation and the write holding it;
+and a rolled-back reservation named where it is (at the target) even when no handle's path can be read.
+
 `WriteSafetyGhTests` (Grasshopper): no write inside an outer solution; Run held True writing once per press; a live
 Model whose carried settings changed not written; the obsolete Snapshot keeping v2's projection (with a rename of an
 unused block); what a write would remove from the file on disk listed; a `\\localhost\C$` alias of a file being the
@@ -187,11 +190,10 @@ named view on disk never skipped (against a control that is); Sol's SurveyLink c
 drive that can't confirm file identity noted and never auto-written. Round 4: custom page units never written; a
 live Model whose named views changed (no event counts it) not written. Round 5: an interrupted write shown on its row
 with Clean up; a filtered live Model written unless its source changed; a live SubD inside a block written. Round 6:
-Sol's sequence (interrupt, auto-write on, Backup off, Clean up) writing nothing until a press of Write; one recapture
-of a live document per write. Round 7: the same sequence through a saved and reopened definition writing nothing
-until a press of Write, and the exclusion gone from the definition saved after it. Round 8: Sol's renamed project
-folder keeping the target manual-only (the definition saving it relative, with no local folder name), and a saved
-exclusion that matches no target keeping auto-write off, with a remark naming it, until a press of Write.
+one recapture of a live document per write. Round 9 (the per-target exclusion of rounds 6 to 8 replaced): an
+interrupted automatic write switching Write on every change off (undo record, modified definition, remark) and
+Clean up keeping it off while the Model changes; Sol's two targets with only the .gh moved writing nothing
+automatically; Clean up, save, move the project and reopen with auto-write off; and switching it back on working.
 
 `AuthoringTests` (Core, always run) covers the token parser, rejected token values, partly qualified and extended
 paths, aliases (an administrative share included) and collisions, the plan and its quiet-change wording, the

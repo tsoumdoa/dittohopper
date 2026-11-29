@@ -340,14 +340,13 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
             return;
         }
 
-        ResolveSaved(resolved);
         var files = new List<FileEntry>(models.Count);
         for (int i = 0; i < models.Count; i++) files.Add(Plan(i, models[i], resolved[i], settings, scope, gate));
         foreach (var key in diffs.Keys.Where(k => !files.Any(f => string.Equals(f.Path, k, StringComparison.OrdinalIgnoreCase))).ToList()) diffs.Remove(key);
         Files = files;
         Summary = new WriteSummary([.. files.Select(f => f.Plan)], files.Any(f => f.Model.OutOfDate), hasGate);
 
-        if (unresolved.Count > 0) AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, char.ToUpperInvariant(UnresolvedNote[0]) + UnresolvedNote[1..] + ".");
+        if (offAfterRecovery && !Auto.On) AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, AutoOffNote);
         foreach (var f in files)
         {
             string name = System.IO.Path.GetFileName(f.Path);
@@ -356,8 +355,6 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
                 AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, $"{name} fails the gate, so nothing is written: {why}");
             foreach (var loss in f.Model.LossesFor(version)) AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, $"{name}: {loss}.");
             if (f.ReadUpstream && Auto.On) AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, $"{name} is read upstream, so it is never written automatically: press Write.");
-            else if (manualOnly.Contains(f.Path) && Auto.On)
-                AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, $"{name}: a write here was interrupted, so it isn't written automatically until you press Write.");
             else if (f.IdentityUnconfirmed && Auto.On)
                 AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, $"{name}: its drive can't confirm file identity, so whether it is read upstream can't be confirmed; it is never written automatically: press Write.");
             if (verify.Contains(f.Path) && f.Plan.Status != FileStatus.NoChange && f.Plan.Status != FileStatus.Error)
@@ -449,7 +446,7 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
         // An earlier write's side files beside the target say it was interrupted: nothing is written until that is resolved,
         // and after that only by a press of Write (never automatically) until one has written it.
         var leftover = ModelWrite.Interrupted(path);
-        if (leftover is not null) manualOnly.Add(path);
+        if (leftover is not null) SwitchOffAfterRecovery(); // a row in an interrupted state: auto-write off (round 9)
         string? error = leftover is null ? null
             : leftover.Message + (leftover.CanCleanUp ? $". Clean up moves DittoHopper's own files into {ModelWrite.RecoveredFolder} beside it (it deletes nothing)" : "");
         Model? onDisk = null;
@@ -536,55 +533,32 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
         if (model.OutOfDate) notes.Add("the Model's document changed since this review");
         if (upstream && Auto.On) notes.Add("read upstream: written only when you press Write");
         if (unconfirmed) notes.Add("this drive can't confirm file identity; aliases may not be detected");
-        if (manualOnly.Contains(path) && leftover is null) notes.Add("a write here was interrupted: it is written only when you press Write");
         return new FileEntry(index, model, path, plan, run, review, notes, upstream) { IdentityUnconfirmed = unconfirmed, Leftover = leftover };
     }
 
     /// <summary>
-    /// Targets that were in an interrupted state, or that Clean up touched: never written by Run or auto-write, only by a
-    /// press of Write (or Run), until one has written them.
+    /// Whether this component switched its own auto-write off after an interrupted write (for its remark, until the user
+    /// switches it back on). Round 9 (coordinator decision): no per-target exclusion and no path matching; the component's
+    /// own saved Auto setting is the whole record, so it survives saving, reopening and moving the definition.
     /// </summary>
-    private readonly HashSet<string> manualOnly = new(PathIdentity.Comparer);
+    private bool offAfterRecovery;
+
+    public const string AutoOffNote = "Auto-write was switched off after an interrupted write; switch it back on when you're ready.";
 
     /// <summary>
-    /// Exclusions saved with the definition that match no target here yet, as saved (relative to the .gh file's folder, or
-    /// full). While any is unresolved, nothing is written automatically by this component (fail safe: a moved definition
-    /// or a changed layout must never let auto-write resume on a recovered file); a press of Write or Run clears them.
+    /// After an interrupted write (a row in an interrupted state, a write that left side files, or a Clean up), switches
+    /// this component's own "Write on every change" off: undoable, the definition marked modified, a remark saying so. Only
+    /// the user switches it back on. Explicit presses of Write and Run work as ever.
     /// </summary>
-    private readonly List<string> unresolved = [];
-
-    private string UnresolvedNote =>
-        $"a write was interrupted at {string.Join(", ", unresolved)} (saved with this definition), which matches no file here, so nothing is written automatically until you press Write or Run";
-
-    /// <summary>The .gh file's folder, full, or null when it isn't saved.</summary>
-    private string? DefinitionFolder() => SnapshotSource.GhFolder(this) is { } f ? System.IO.Path.GetFullPath(f) : null;
-
-    /// <summary>Saved exclusions matched to this solution's targets become exclusions of those targets; the rest stay unresolved.</summary>
-    private void ResolveSaved(IReadOnlyList<string> targets)
+    private void SwitchOffAfterRecovery()
     {
-        if (unresolved.Count == 0) return;
-        string? folder = DefinitionFolder();
-        foreach (string entry in unresolved.ToList())
-        {
-            string? full = System.IO.Path.IsPathFullyQualified(entry) ? entry
-                : folder is null ? null : System.IO.Path.GetFullPath(System.IO.Path.Combine(folder, entry));
-            if (full is null || targets.FirstOrDefault(t => PathIdentity.Comparer.Equals(t, full)) is not { } target) continue;
-            manualOnly.Add(target);
-            unresolved.Remove(entry);
-        }
-    }
-
-    /// <summary>
-    /// How a target is saved: relative to the .gh file's folder when it is inside it (so a moved or renamed project folder
-    /// still matches, and the definition names no local folder), else full.
-    /// </summary>
-    private string Saved(string path)
-    {
-        string full = System.IO.Path.GetFullPath(path);
-        if (DefinitionFolder() is not { } folder) return full;
-        string rel = System.IO.Path.GetRelativePath(folder, full);
-        bool inside = !System.IO.Path.IsPathRooted(rel) && rel != "." && rel != ".." && !rel.StartsWith(".." + System.IO.Path.DirectorySeparatorChar, StringComparison.Ordinal);
-        return inside ? rel : full;
+        if (!Auto.On) return;
+        RecordUndoEvent("Write on every change switched off after an interrupted write");
+        Auto.On = false;
+        offAfterRecovery = true;
+        generation++; // an automatic write asked for before it is dropped
+        revision++;
+        OnPingDocument()?.Modified();
     }
 
     // Per path: the file on disk's own fingerprint, for the version it was taken of.
@@ -684,7 +658,7 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
         if (!Auto.On || !Summary.CanWrite) return;
         // Read upstream, or on a drive where that can't be confirmed: never written automatically.
         var decision = Auto.Decide([.. Files.Select(f => new AutoCandidate(f.Path, f.Plan.Facts.ModelFingerprint, f.Plan.Key,
-            f.ReadUpstream || f.IdentityUnconfirmed || manualOnly.Contains(f.Path) || unresolved.Count > 0, f.Plan.WillWrite))],
+            f.ReadUpstream || f.IdentityUnconfirmed, f.Plan.WillWrite))],
             own, SnapshotSource.Clock());
         if (decision.Warning is { } warning)
         {
@@ -794,7 +768,6 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
             Say("Model changed since this review: Write waits for the next solution.");
             return;
         }
-        if (cause != Cause.Auto) unresolved.Clear(); // a press: the saved exclusions that matched nothing are let go
         var targets = entries.Where(e => e.Plan.WillWrite).ToList();
         if (targets.Count == 0)
         {
@@ -824,7 +797,6 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
                 outcomes[r.Path] = $"{r.Message} at {at}";
                 written.Add(r.Path);
                 failureKeys.Remove(r.Path);
-                if (cause != Cause.Auto) manualOnly.Remove(r.Path); // a press (Write or Run) wrote it: automatic writes may resume
                 Auto.Wrote(r.Path, targets[i].Plan.Facts.ModelFingerprint, now, auto: cause is not Cause.Click);
                 verify.Add(r.Path);
                 FilesWritten++;
@@ -835,6 +807,8 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
                 failureKeys[r.Path] = null;
             }
         }
+        // A write that left side files (or an original aside) is an interrupted write: auto-write goes off (round 9).
+        if (results.Any(r => r.Recovery is not null || ModelWrite.Interrupted(r.Path) is not null)) SwitchOffAfterRecovery();
         int wrote = results.Count(r => r.Written);
         Say(wrote == results.Count ? $"Wrote {Describe.Plural(wrote, "file")} at {at}." : $"Wrote {Describe.Count(wrote)} of {Describe.Plural(results.Count, "file")}: see each file.", good: wrote == results.Count);
         ExpireSolution(false);
@@ -862,7 +836,7 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
     public void CleanUp(int index)
     {
         if (index < 0 || index >= Files.Count || Files[index].Leftover is not { CanCleanUp: true }) return;
-        manualOnly.Add(Files[index].Path);
+        SwitchOffAfterRecovery();
         Say(ModelWrite.CleanUp(Files[index].Path));
         fromOwnRefresh = true; // the review after a clean up never writes: neither Run nor auto-write acts on it
         ExpireSolution(true);
@@ -1014,12 +988,13 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
         RecordUndoEvent(on ? "Write on every change" : "Write only when asked");
         generation++; // an edit: a write asked for before it is dropped, even with the solver off
         Auto.On = on;
+        offAfterRecovery = false; // the user's own choice now
         autoWarning = null;
         revision++;
         ExpireSolution(true);
     }
 
-    // ---- Saved with the .gh file: size, chips, tab, focus, the expanded file, auto-write and the manual-only targets. ----
+    // ---- Saved with the .gh file: size, chips, tab, focus, the expanded file and auto-write. ----
 
     private const string Chunk = "DittoWrite";
     public const int SavedVersion = 1;
@@ -1035,11 +1010,6 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
         if (State.FocusKey is { } focus) chunk.SetString("Focus", focus);
         if (expandedPath is not null) chunk.SetString("Expanded", expandedPath);
         chunk.SetBoolean("Auto", Auto.On);
-        // Targets written only by a press (an interrupted write's): kept with the definition, so reopening it never lets
-        // auto-write resume on one (round 7). One per line (a line break can't be in a Windows path): relative to the .gh
-        // file's folder when inside it (round 8), else full; saved entries still unresolved are kept as they were.
-        var manual = manualOnly.Select(Saved).Concat(unresolved).Distinct(StringComparer.OrdinalIgnoreCase).Order(StringComparer.OrdinalIgnoreCase).ToList();
-        if (manual.Count > 0) chunk.SetString("ManualOnly", string.Join("\n", manual));
         return base.Write(writer);
     }
 
@@ -1054,12 +1024,6 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
             var items = found?.Items ?? [];
             expandedPath = items.FirstOrDefault(x => x is not null && x.Name == "Expanded" && x.Type == GH_IO.Types.GH_Types.gh_string)?._string;
             Auto.On = items.FirstOrDefault(x => x is not null && x.Name == "Auto" && x.Type == GH_IO.Types.GH_Types.gh_bool)?._bool == true;
-            // Matched to targets when the next solution resolves them (the .gh file's folder may not be known yet).
-            manualOnly.Clear();
-            unresolved.Clear();
-            string? manual = items.FirstOrDefault(x => x is not null && x.Name == "ManualOnly" && x.Type == GH_IO.Types.GH_Types.gh_string)?._string;
-            foreach (string path in (manual ?? "").Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
-                unresolved.Add(path); // kept even if odd: an entry that can't match anything keeps auto-write off (fail safe)
         }
         catch (Exception ex) when (ex is not OutOfMemoryException)
         {

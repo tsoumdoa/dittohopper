@@ -74,6 +74,9 @@ public static class ModelWrite
     /// <summary>Test hooks: just before a missing folder level is created; just before a folder the write made is removed (with the folder).</summary>
     internal static Action<string>? BeforeFolderCreate, BeforeFolderRemove;
 
+    /// <summary>Test hook: just after a folder level is created (and held), with the folder.</summary>
+    internal static Action<string>? AfterFolderCreate;
+
     /// <summary>Test hook: just after an absent target's placeholder is created, before its marker is written (with the target): a throw is a full disk.</summary>
     internal static Action<string>? PlaceholderCreated;
 
@@ -185,6 +188,7 @@ public static class ModelWrite
         var locks = new SafeFileHandle?[n];
         var notes = new string?[n];
         bool Published() => staged.Any(s => s is { Published: true });
+        bool interrupted = false;
         try
         {
             try
@@ -259,6 +263,11 @@ public static class ModelWrite
                 break;
             }
         }
+        catch (Interruption)
+        {
+            interrupted = true; // a crash: everything stays as it is
+            throw;
+        }
         catch (Exception ex) when (ex is not Interruption)
         {
             // Anything else, anywhere: an outcome for every file, and every staging file and placeholder removed. Before the
@@ -279,9 +288,9 @@ public static class ModelWrite
             foreach (var h in locks) h?.Dispose(); // closes, and deletes an original marked for deletion
             foreach (var s in staged) s?.Handle.Dispose(); // a published file is the target now; a discarded one is deleted
             attempt.CloseAll(); // a crash leaves what is still held, which the next review reads
+            if (!interrupted) attempt.RemoveEmptyFolders(); // a folder this write made that holds nothing goes again
+            attempt.CloseFolders();
         }
-        // (Not after a crash: an Interruption never gets here.) A folder this write made that holds nothing goes again.
-        attempt.RemoveEmptyFolders();
         return [.. outcomes.Select((o, i) => o ?? NotWritten(jobs[i].Path, "not written"))];
     }
 
@@ -691,13 +700,17 @@ public static class ModelWrite
     private sealed class Attempt
     {
         private readonly List<Staged> files = [];
-        private readonly List<(string Path, uint Volume, ulong Index)> folders = []; // shallowest first
+        private readonly List<(string Path, SafeFileHandle Handle)> folders = []; // shallowest first, each held from its creation
         private readonly Dictionary<string, SafeFileHandle> placeholders = new(PathIdentity.Comparer);
+
+        /// <summary>Where each reservation is now, tracked across its rename into place (round 9): prepared beside the target, then at it.</summary>
+        private readonly Dictionary<string, string> reservedAt = new(PathIdentity.Comparer);
 
         /// <summary>
         /// Creates each missing level of <paramref name="folder"/>, shallowest first, one at a time (never one that exists),
-        /// and records each this write created with its identity (volume and file index), read through a handle at once.
-        /// A level another program creates meanwhile isn't this write's and is never recorded. Throws IOException.
+        /// each created and opened in one call and held without delete sharing until the write ends (round 9): the folder
+        /// held is the one this write created, and nobody can replace it meanwhile. A level another program creates first
+        /// isn't this write's and is never held. Throws IOException.
         /// </summary>
         public void CreateFolder(string folder)
         {
@@ -707,12 +720,15 @@ public static class ModelWrite
             {
                 string level = missing.Pop();
                 BeforeFolderCreate?.Invoke(level);
-                int error = NativeFile.CreateDirectory(level);
-                if (error == NativeFile.AlreadyExists && Directory.Exists(level)) continue; // made by someone else meanwhile: not ours
-                if (error != 0) throw new IOException($"the folder {level} couldn't be created (Windows error {error})");
-                using var h = NativeFile.OpenDirectory(level, out _);
-                if (!h.IsInvalid && NativeFile.Query(h) is { } made) folders.Add((level, made.Volume, made.Index));
-                // (A folder that can't be identified is never removed.)
+                var h = NativeFile.CreateDirectoryHeld(level, out int error);
+                if (h.IsInvalid)
+                {
+                    h.Dispose();
+                    if (error == NativeFile.AlreadyExists && Directory.Exists(level)) continue; // made by someone else meanwhile: not ours
+                    throw new IOException($"the folder {level} couldn't be created (Windows error {error})");
+                }
+                folders.Add((level, h));
+                AfterFolderCreate?.Invoke(level);
             }
         }
 
@@ -754,6 +770,7 @@ public static class ModelWrite
             // Owned from the moment it exists, before any byte is written: every way out below, and Undo, removes it
             // through this handle; a crash closes it.
             placeholders[path] = h;
+            reservedAt[path] = prepared;
             try
             {
                 PlaceholderCreated?.Invoke(path);
@@ -767,6 +784,7 @@ public static class ModelWrite
             }
             BeforeReserve?.Invoke(path);
             int renamed = NativeFile.Rename(h, path);
+            if (renamed == 0) reservedAt[path] = path;
             if (renamed != 0)
             {
                 Release(path);
@@ -784,9 +802,10 @@ public static class ModelWrite
         public bool Release(string path)
         {
             if (!placeholders.Remove(path, out var h)) return false;
+            reservedAt.Remove(path, out string? at);
             bool held = !h.IsClosed;
             if (held && NativeFile.DeleteOnClose(h) is int error and not 0)
-                Left.Add($"{NativeFile.FinalPath(h) ?? PlaceholderPath(path)} (Windows error {error})"); // where it is, in full
+                Left.Add($"{at ?? NativeFile.FinalPath(h) ?? PlaceholderPath(path)} (Windows error {error})"); // where it is, in full, as tracked
             h.Dispose();
             return held;
         }
@@ -824,13 +843,12 @@ public static class ModelWrite
         /// </summary>
         public void RemoveEmptyFolders()
         {
-            foreach (var (folder, volume, index) in Enumerable.Reverse(folders).ToList()) // deepest first
+            foreach (var entry in Enumerable.Reverse(folders).ToList()) // deepest first
             {
+                var (folder, h) = entry;
                 BeforeFolderRemove?.Invoke(folder);
-                using var h = NativeFile.OpenDirectory(folder, out _);
-                if (h.IsInvalid) continue; // gone already
-                // Still the folder this write made (another program's, made in its place, is never removed), and empty.
-                if (NativeFile.Query(h) is not { } now || now.Volume != volume || now.Index != index) continue;
+                if (h.IsClosed) continue;
+                // Held since this write created it, so it is that folder; removed only if empty.
                 try
                 {
                     if (Directory.EnumerateFileSystemEntries(folder).Any()) continue;
@@ -839,9 +857,19 @@ public static class ModelWrite
                 {
                     continue;
                 }
-                // Deleted through that handle when it closes; Windows refuses it for a folder that isn't empty by then.
-                if (NativeFile.DeleteOnClose(h) == 0) folders.Remove((folder, volume, index));
+                // Deleted through that handle as it closes (now, so its parent can go next); Windows refuses it for a
+                // folder that isn't empty by then.
+                if (NativeFile.DeleteOnClose(h) != 0) continue;
+                h.Dispose();
+                folders.Remove(entry);
             }
+        }
+
+        /// <summary>Lets go of the folders this write created (kept, holding what was written).</summary>
+        public void CloseFolders()
+        {
+            foreach (var (_, h) in folders) h.Dispose();
+            folders.Clear();
         }
 
         /// <summary>Closes what is still held (a crash leaves those files, which the next review reads).</summary>

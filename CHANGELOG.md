@@ -190,6 +190,10 @@
     (with a remark naming it) until a press of Write or Run; every SubD child chunk's CRC is checked before masking;
     folders are created one level at a time and only those this write made (checked by identity) are removed; a
     rolled-back reservation Windows won't delete is named, with its path and error.
+  - Sol's ninth review (round 9): the per-target exclusion is gone; an interrupted write, a row in an interrupted
+    state or Clean up switches the component's own Write on every change off (undoable, with a remark), which holds
+    through saving, reopening and moving the definition; each new folder is created and held in one call; a
+    reservation's path is tracked across its rename into place.
   - Limits found in RhinoCommon 8 (see design.md, "v3a as built"), each listed on the file it affects before Write:
     - `File3dm.AllViews` shares one table with `AllNamedViews` and, read first, empties both, so model views aren't
       carried and a file on disk is marked "not checked" for them; named views are carried.

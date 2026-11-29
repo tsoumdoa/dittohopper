@@ -241,23 +241,46 @@ public static class NativeFile
     /// <summary>Test hook: given where a file is, the Win32 error <see cref="DeleteOnClose"/> fails with for it (0: none), as Windows refusing a delete.</summary>
     internal static Func<string, int>? DeleteFault;
 
-    /// <summary>Creates one folder, never an existing one. 0, or the Win32 error (<see cref="AlreadyExists"/> when the name is taken).</summary>
-    public static int CreateDirectory(string path) => CreateDirectoryW(path, IntPtr.Zero) ? 0 : Marshal.GetLastWin32Error();
-
-    /// <summary>Opens a folder to read its identity and to delete it through the handle (sharing everything, so others are never blocked). Invalid on failure.</summary>
-    public static SafeFileHandle OpenDirectory(string path, out int error)
+    /// <summary>
+    /// Creates one folder (never an existing one) and opens it in the same call (<c>NtCreateFile</c>, <c>FILE_CREATE</c>),
+    /// held without delete sharing: until the handle closes nobody can delete, rename or replace it, so the folder held is
+    /// the one created. The handle can delete it (delete-on-close, refused while it isn't empty). Invalid on failure, with
+    /// the Win32 error (<see cref="AlreadyExists"/> when the name is taken).
+    /// </summary>
+    public static SafeFileHandle CreateDirectoryHeld(string path, out int error)
     {
-        var h = CreateFileW(path, Delete | ReadAttributes, 7, IntPtr.Zero, OpenExisting, BackupSemantics, IntPtr.Zero);
-        error = h.IsInvalid ? Marshal.GetLastWin32Error() : 0;
-        return h;
+        string full = Path.GetFullPath(path);
+        string nt = full.StartsWith(@"\\", StringComparison.Ordinal) ? @"\??\UNC\" + full[2..] : @"\??\" + full;
+        IntPtr text = Marshal.StringToHGlobalUni(nt);
+        IntPtr name = Marshal.AllocHGlobal(IntPtr.Size * 2);
+        try
+        {
+            Marshal.WriteInt16(name, 0, (short)(nt.Length * 2));
+            Marshal.WriteInt16(name, 2, (short)(nt.Length * 2));
+            Marshal.WriteIntPtr(name, IntPtr.Size, text);
+            var attributes = new ObjectAttributes { Length = Marshal.SizeOf<ObjectAttributes>(), ObjectName = name, Attributes = 0x40 }; // case-insensitive
+            int status = NtCreateFile(out var h, Delete | ReadAttributes | Synchronize | 0x1 /* list */, ref attributes, out _, IntPtr.Zero, 0x80,
+                3 /* read, write: never delete */, 2 /* FILE_CREATE */, 0x1 | 0x20 /* a directory, synchronous */, IntPtr.Zero, 0);
+            error = status == 0 ? 0 : status == unchecked((int)0xC0000035) ? AlreadyExists : RtlNtStatusToDosError(status);
+            return h;
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(name);
+            Marshal.FreeHGlobal(text);
+        }
     }
 
-    [DllImport("kernel32", CharSet = CharSet.Unicode, SetLastError = true)]
-    private static extern bool CreateDirectoryW(string path, IntPtr security);
+    [DllImport("ntdll")]
+    private static extern int RtlNtStatusToDosError(int status);
+
+    /// <summary>Test switch: <see cref="FinalPath"/> can't resolve any handle's path.</summary>
+    internal static bool FailFinalPath;
 
     /// <summary>Where the open file is now, as Windows names it (no <c>\\?\</c> prefix), or null.</summary>
     public static string? FinalPath(SafeFileHandle h)
     {
+        if (FailFinalPath) return null;
         var buffer = new char[1024];
         uint n = GetFinalPathNameByHandleW(h, buffer, (uint)buffer.Length, 0);
         if (n == 0 || n >= buffer.Length) return null;

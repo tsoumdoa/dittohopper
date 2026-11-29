@@ -1270,26 +1270,65 @@ public sealed class WriteSafetyTests(RhinoHost host, ITestOutputHelper output)
     });
 
     /// <summary>
-    /// Round 8, item 3: a folder the write made, replaced by another program's empty folder of the same name before the
-    /// rollback, is a different folder (its identity changed), so it is kept.
+    /// Round 9, item 1: a folder level is created and opened in one call and held without delete sharing, so another
+    /// program can't replace it with its own empty folder between its creation and the write identifying it (the window
+    /// round 8 left). Held, it is the write's own, and a failed write removes it.
     /// </summary>
     [RhinoFact]
-    public void AFolderReplacedBeforeTheRollbackIsKept() => host.Run(() =>
+    public void AFolderTheWriteMadeCantBeReplacedMeanwhile() => host.Run(() =>
     {
-        var (m, existing) = Target("folder-replaced", exists: false);
-        string root = Path.GetDirectoryName(existing)!;
-        string parent = Path.Combine(root, "new"), leaf = Path.Combine(parent, "deeper");
+        var (m, existing) = Target("folder-held", exists: false);
+        string made = Path.Combine(Path.GetDirectoryName(existing)!, "new");
+        bool replaced = false;
         IReadOnlyList<WriteOutcome> outcomes = [];
-        Hook(ref ModelWrite.BeforeFolderRemove, folder =>
+        Hook(ref ModelWrite.AfterFolderCreate, folder =>
         {
-            if (!PathIdentity.Comparer.Equals(folder, parent)) return;
-            Directory.Delete(parent); // (the write's leaf is gone by now) another program replaces the folder
-            Directory.CreateDirectory(parent);
+            if (!PathIdentity.Comparer.Equals(folder, made)) return;
+            try
+            {
+                Directory.Delete(made); // another program replaces the new, empty folder with its own
+                Directory.CreateDirectory(made);
+                replaced = true;
+            }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
         }, () => Hook(ref ModelWrite.BeforePublish, _ => throw new IOException("the move failed (injected)"),
-            () => outcomes = ModelWrite.WriteAll([new WriteJob(m, Path.Combine(leaf, "target.3dm"), null)], backup: false, 8)));
+            () => outcomes = ModelWrite.WriteAll([new WriteJob(m, Path.Combine(made, "target.3dm"), null)], backup: false, 8)));
         Assert.False(Assert.Single(outcomes).Written);
-        Assert.False(Directory.Exists(leaf)); // the write's own, removed
-        Assert.True(Directory.Exists(parent), "another program's folder was removed");
+        Assert.False(replaced, "another program replaced the folder the write had just made");
+        Assert.False(Directory.Exists(made)); // the write's own, removed
+    });
+
+    /// <summary>
+    /// Round 9, item 2: the reservation's path is tracked across its rename into place, so a rollback names the file where
+    /// it is (at the target) even when Windows can't give the handle's path.
+    /// </summary>
+    [RhinoFact]
+    public void ARollbackNamesTheReservationWhereItIsWithoutItsHandlesPath() => host.Run(() =>
+    {
+        var (m, a) = Target("rollback-tracked", exists: false);
+        string b = Path.Combine(Path.GetDirectoryName(a)!, "second.3dm");
+        IReadOnlyList<WriteOutcome> outcomes = [];
+        Hook(ref ModelWrite.BeforePublish, path =>
+        {
+            if (!PathIdentity.Comparer.Equals(path, a)) return;
+            NativeFile.FailFinalPath = true; // from here on, no handle's path can be read
+            NativeFile.DeleteFault = _ => 5; // and Windows refuses every delete
+            throw new IOException("the move failed (injected)");
+        }, () =>
+        {
+            try { outcomes = ModelWrite.WriteAll([new WriteJob(m, a, null), new WriteJob(m, b, null)], backup: false, 8); }
+            finally
+            {
+                NativeFile.FailFinalPath = false;
+                NativeFile.DeleteFault = null;
+            }
+        });
+        output.WriteLine(outcomes[1].Message);
+        Assert.False(outcomes[1].Written);
+        Assert.Contains($"{b} (Windows error 5) couldn't be removed", outcomes[1].Message);
+        Assert.DoesNotContain("untouched", outcomes[1].Message);
+        Assert.True(ModelWrite.IsPlaceholder(b));
     });
 
     /// <summary>

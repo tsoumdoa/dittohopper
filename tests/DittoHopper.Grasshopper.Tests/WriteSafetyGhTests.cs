@@ -816,67 +816,6 @@ public sealed class WriteSafetyGhTests(RhinoHost host, ITestOutputHelper output)
 
     // ---- Round 6 ----
 
-    /// <summary>
-    /// Round 6, blocker 2 (Sol's exact sequence): a write interrupted after moving the original aside; then Write on every
-    /// change on, Backup off, and Clean up. Clean up puts the original back, its refresh writes nothing, and no later
-    /// solution writes over it automatically: only a press of Write does.
-    /// </summary>
-    [RhinoFact]
-    public void AfterCleanUpNothingIsWrittenAutomatically() => host.Run(() =>
-    {
-        Gh.Load();
-        string folder = Folder("cleanup-auto");
-        string target = Small(folder, "b.3dm", z: 100);
-        byte[] original = File.ReadAllBytes(target);
-        long now = 0;
-        SnapshotSource.Clock = () => now;
-        try
-        {
-            using var d = Build(folder, Small(folder, "a.3dm"), target);
-            ModelWrite.AfterAside = _ => throw new Interruption("Rhino stopped (injected)");
-            try
-            {
-                d.Write.ClickWrite();
-                Assert.Throws<Interruption>(() => Gh.Idle());
-            }
-            finally { ModelWrite.AfterAside = null; }
-            Gh.Set(d.Write.Params.Input[6], new GH_Boolean(false)); // Backup off
-            d.Write.SetAuto(true);
-            Gh.Solve(d.Doc);
-            Assert.NotNull(d.Write.Files[0].Leftover);
-            Assert.Equal(0, d.Write.FilesWritten);
-
-            d.Write.CleanUp(0);
-            Gh.Idle();
-            Assert.Equal(original, File.ReadAllBytes(target)); // the original is back
-            for (int i = 0; i < 4; i++)
-            {
-                now += 10_000;
-                Unrelated(d.Doc);
-                Gh.Solve(d.Doc);
-            }
-            Assert.True(d.Write.Files[0].Plan.WillWrite);
-            Assert.Equal(0, d.Write.FilesWritten);
-            Assert.Equal(original, File.ReadAllBytes(target)); // never written over automatically
-            Assert.Contains(d.Write.RuntimeMessages(GH_RuntimeMessageLevel.Remark), m => m.Contains("isn't written automatically until you press Write"));
-            // The user keeps editing: a new plan for the file, which auto-write would otherwise act on, still isn't written.
-            Small(folder, "a.3dm", z: 50);
-            now += 10_000;
-            Gh.Solve(d.Doc);
-            now += 10_000;
-            Gh.Solve(d.Doc);
-            Assert.True(d.Write.Files[0].Plan.WillWrite);
-            Assert.Equal(0, d.Write.FilesWritten);
-            Assert.Equal(original, File.ReadAllBytes(target));
-
-            // A press of Write writes it; then automatic writes may resume.
-            d.Write.ClickWrite();
-            Gh.Idle();
-            Assert.Equal(1, d.Write.FilesWritten);
-        }
-        finally { SnapshotSource.Clock = () => System.Environment.TickCount64; }
-    });
-
     /// <summary>A saved definition opened again, as Grasshopper opens a file: from <paramref name="path"/>, which it then has as its own.</summary>
     private static GH_Document Reopen(string path)
     {
@@ -896,76 +835,180 @@ public sealed class WriteSafetyGhTests(RhinoHost host, ITestOutputHelper output)
     }
 
     /// <summary>
-    /// A project folder as Sol's round-8 repro has it: <c>definition.gh</c> reading <c>a.3dm</c> and writing
-    /// <c>out/model.3dm</c>, both relative to it. A write to the target is interrupted after the original moved aside,
-    /// auto-write is turned on and Backup off, Clean up puts the original back, and the definition is saved.
+    /// With Backup off, switches Write on every change on, and interrupts its automatic write of <paramref name="target"/> right
+    /// after the original moved aside (as a crash would); then reviews: the row is in an interrupted state.
     /// </summary>
-    private static (string Gh, byte[] Original) RecoveredProject(string project, ref long now)
+    private static void Interrupt(GH_Document doc, WriteModelComponent write, string target)
     {
-        Small(project, "a.3dm");
-        string target = Small(Directory.CreateDirectory(Path.Combine(project, "out")).FullName, "model.3dm", z: 100);
-        byte[] original = File.ReadAllBytes(target);
-        string gh = Path.Combine(project, "definition.gh");
-        using var d = Build(project, "a.3dm", "out/model.3dm");
-        Assert.Equal(target, d.Write.Files[0].Path);
-        ModelWrite.AfterAside = _ => throw new Interruption("Rhino stopped (injected)");
+        Gh.Set(write.Params.Input[6], new GH_Boolean(false)); // Backup off
+        Gh.Solve(doc);
+        ModelWrite.AfterAside = path => { if (PathIdentity.Comparer.Equals(path, target)) throw new Interruption("Rhino stopped (injected)"); };
         try
         {
-            d.Write.ClickWrite();
-            Assert.Throws<Interruption>(() => Gh.Idle());
+            Assert.Throws<Interruption>(() =>
+            {
+                write.SetAuto(true); // its first automatic write is the one interrupted
+                Gh.Solve(doc);
+                Gh.Idle();
+            });
         }
         finally { ModelWrite.AfterAside = null; }
-        Gh.Set(d.Write.Params.Input[6], new GH_Boolean(false)); // Backup off
-        d.Write.SetAuto(true);
-        Gh.Solve(d.Doc);
-        d.Write.CleanUp(0);
-        Gh.Idle();
-        Assert.Equal(original, File.ReadAllBytes(target)); // the original is back
-        now += 10_000;
-        Save(d.Doc, gh);
-        return (gh, original);
+        doc.IsModified = false;
+        Gh.Solve(doc);
+    }
+
+    /// <summary>The user keeps editing <paramref name="source"/>: each edit a new plan, each solution later than the last.</summary>
+    private static void KeepEditing(GH_Document doc, string folder, string source, ref long now, int edits = 3)
+    {
+        for (int i = 0; i < edits; i++)
+        {
+            Small(folder, source, z: 10 * (i + 1) + now / 1000);
+            now += 10_000;
+            Gh.Solve(doc);
+            Gh.Idle();
+        }
     }
 
     /// <summary>
-    /// Round 8, item 1 (Sol's repro): recover <c>out/model.3dm</c> with auto-write on and Backup off, save and close, rename
-    /// the project folder, reopen. The exclusion was saved relative to the .gh file, so it still names the target: the
-    /// user keeps editing and nothing is written until a press of Write. The saved definition names no local folder.
+    /// Round 9 (coordinator decision), with Sol's round-6 sequence: an interrupted write switches the component's own
+    /// Write on every change off (undoable, the definition marked modified, a remark saying so), and Clean up keeps it
+    /// off. The original is back and nothing is written automatically, however the Model changes; a press of Write
+    /// writes as ever.
     /// </summary>
     [RhinoFact]
-    public void RenamingTheProjectFolderKeepsARecoveredTargetManual() => host.Run(() =>
+    public void AnInterruptedWriteSwitchesAutoWriteOff() => host.Run(() =>
     {
         Gh.Load();
-        Gh.Register();
-        string project = Folder("project-move");
+        string folder = Folder("auto-off");
+        string target = Small(folder, "b.3dm", z: 100);
+        byte[] original = File.ReadAllBytes(target);
         long now = 0;
         SnapshotSource.Clock = () => now;
         try
         {
-            var (gh, original) = RecoveredProject(project, ref now);
-            var xml = new GH_Archive();
-            Assert.True(xml.ReadFromFile(gh));
-            Assert.Contains(@"out\model.3dm", xml.Serialize_Xml());
-            Assert.DoesNotContain(project, xml.Serialize_Xml(), StringComparison.OrdinalIgnoreCase); // no local folder name saved
+            using var d = Build(folder, Small(folder, "a.3dm"), target);
+            int undos = d.Doc.UndoServer.UndoCount;
+            Interrupt(d.Doc, d.Write, target);
+            Assert.NotNull(d.Write.Files[0].Leftover);
+            Assert.False(d.Write.Auto.On);
+            Assert.True(d.Doc.IsModified);
+            Assert.Equal("Write on every change switched off after an interrupted write", d.Doc.UndoServer.FirstUndoName);
+            Assert.True(d.Doc.UndoServer.UndoCount > undos);
+            Assert.Contains(WriteModelComponent.AutoOffNote, d.Write.RuntimeMessages(GH_RuntimeMessageLevel.Remark));
 
-            string moved = project + "-renamed";
+            d.Write.CleanUp(0);
+            Gh.Idle();
+            Assert.Equal(original, File.ReadAllBytes(target)); // the original is back
+            Assert.False(d.Write.Auto.On);
+            KeepEditing(d.Doc, folder, "a.3dm", ref now);
+            Assert.True(d.Write.Files[0].Plan.WillWrite);
+            Assert.Equal(0, d.Write.FilesWritten);
+            Assert.Equal(original, File.ReadAllBytes(target)); // never written over automatically
+            Assert.Contains(WriteModelComponent.AutoOffNote, d.Write.RuntimeMessages(GH_RuntimeMessageLevel.Remark));
+
+            d.Write.ClickWrite(); // an explicit press writes as ever
+            Gh.Idle();
+            Assert.Equal(1, d.Write.FilesWritten);
+            Assert.False(d.Write.Auto.On); // and doesn't switch auto-write back on
+        }
+        finally { SnapshotSource.Clock = () => System.Environment.TickCount64; }
+    });
+
+    /// <summary>
+    /// Round 9, Sol's round-9 repro: a definition writes <c>project\out\model.3dm</c> and <c>shared\out\model.3dm</c>; the
+    /// first is recovered (interrupted, then Clean up), the definition saved, and only the .gh moved to <c>shared</c>.
+    /// Reopened, Write on every change is off: nothing is written automatically to either file as the user keeps editing.
+    /// </summary>
+    [RhinoFact]
+    public void MovingOnlyTheDefinitionWritesNothingAutomatically() => host.Run(() =>
+    {
+        Gh.Load();
+        Gh.Register();
+        string root = Folder("move-gh-only");
+        string project = Directory.CreateDirectory(Path.Combine(root, "project")).FullName, shared = Directory.CreateDirectory(Path.Combine(root, "shared")).FullName;
+        string source = Small(project, "a.3dm"), other = Small(project, "c.3dm", z: 5);
+        string ours = Small(Directory.CreateDirectory(Path.Combine(project, "out")).FullName, "model.3dm", z: 100);
+        string theirs = Small(Directory.CreateDirectory(Path.Combine(shared, "out")).FullName, "model.3dm", z: 200);
+        byte[] oursBefore = File.ReadAllBytes(ours), theirsBefore = File.ReadAllBytes(theirs);
+        string gh = Path.Combine(project, "definition.gh");
+        long now = 0;
+        SnapshotSource.Clock = () => now;
+        try
+        {
+            using (var doc = new GH_Document { Enabled = true, FilePath = gh })
+            {
+                var first = Gh.Add<OpenModelComponent>(doc);
+                Gh.Set(first.Params.Input[0], new GH_String(source));
+                var second = Gh.Add<OpenModelComponent>(doc);
+                Gh.Set(second.Params.Input[0], new GH_String(other));
+                var write = Gh.Add<WriteModelComponent>(doc);
+                Gh.Wire(first.Params.Output[0], write.Params.Input[0]);
+                Gh.Wire(second.Params.Output[0], write.Params.Input[0]);
+                Gh.Set(write.Params.Input[1], new GH_String(ours), new GH_String(theirs));
+                Gh.Solve(doc);
+                Assert.Equal([ours, theirs], write.Files.Select(f => f.Path));
+                Interrupt(doc, write, ours);
+                Assert.False(write.Auto.On);
+                foreach (int row in Enumerable.Range(0, write.Files.Count).Where(i => write.Files[i].Leftover is { CanCleanUp: true }).ToList())
+                {
+                    write.CleanUp(row);
+                    Gh.Idle();
+                }
+                Assert.Equal(oursBefore, File.ReadAllBytes(ours));
+                Save(doc, gh);
+            }
+            string moved = Path.Combine(shared, "definition.gh");
+            File.Move(gh, moved); // only the .gh moves
+
+            using var reopened = Reopen(moved);
+            var again = reopened.Objects.OfType<WriteModelComponent>().Single();
+            Gh.Solve(reopened);
+            Assert.False(again.Auto.On);
+            Small(project, "c.3dm", z: 55);
+            KeepEditing(reopened, project, "a.3dm", ref now);
+            Assert.All(again.Files, f => Assert.True(f.Plan.WillWrite));
+            Assert.Equal(0, again.FilesWritten);
+            Assert.Equal(oursBefore, File.ReadAllBytes(ours));
+            Assert.Equal(theirsBefore, File.ReadAllBytes(theirs));
+        }
+        finally { SnapshotSource.Clock = () => System.Environment.TickCount64; }
+    });
+
+    /// <summary>
+    /// Round 9: Clean up, save, move the whole project folder, reopen. Write on every change is off (the component's own
+    /// saved setting: no path to match), so nothing is written as the user keeps editing; a press of Write still writes.
+    /// </summary>
+    [RhinoFact]
+    public void CleanUpThenMovingTheProjectKeepsAutoWriteOff() => host.Run(() =>
+    {
+        Gh.Load();
+        Gh.Register();
+        string project = Folder("project-move");
+        Small(project, "a.3dm");
+        string target = Small(Directory.CreateDirectory(Path.Combine(project, "out")).FullName, "model.3dm", z: 100);
+        byte[] original = File.ReadAllBytes(target);
+        long now = 0;
+        SnapshotSource.Clock = () => now;
+        try
+        {
+            using (var d = Build(project, "a.3dm", "out/model.3dm"))
+            {
+                Interrupt(d.Doc, d.Write, target);
+                d.Write.CleanUp(0);
+                Gh.Idle();
+                Assert.Equal(original, File.ReadAllBytes(target));
+                Save(d.Doc, Path.Combine(project, "definition.gh"));
+            }
+            string moved = project + "-moved";
             Directory.Move(project, moved);
-            string target = Path.Combine(moved, "out", "model.3dm");
             using var doc = Reopen(Path.Combine(moved, "definition.gh"));
             var write = doc.Objects.OfType<WriteModelComponent>().Single();
             Gh.Solve(doc);
-            Assert.True(write.Auto.On);
-            Assert.Equal(target, write.Files[0].Path);
-            for (int i = 0; i < 3; i++)
-            {
-                Small(moved, "a.3dm", z: 10 * (i + 1)); // the user keeps editing
-                now += 10_000;
-                Gh.Solve(doc);
-                Gh.Idle();
-            }
+            Assert.False(write.Auto.On);
+            KeepEditing(doc, moved, "a.3dm", ref now);
             Assert.True(write.Files[0].Plan.WillWrite);
             Assert.Equal(0, write.FilesWritten);
-            Assert.Equal(original, File.ReadAllBytes(target)); // never written over automatically
-            Assert.Contains(write.RuntimeMessages(GH_RuntimeMessageLevel.Remark), m => m.Contains("isn't written automatically until you press Write"));
+            Assert.Equal(original, File.ReadAllBytes(Path.Combine(moved, "out", "model.3dm")));
             write.ClickWrite();
             Gh.Idle();
             Assert.Equal(1, write.FilesWritten);
@@ -974,120 +1017,30 @@ public sealed class WriteSafetyGhTests(RhinoHost host, ITestOutputHelper output)
     });
 
     /// <summary>
-    /// Round 8, item 1 (fail safe): the layout changed, so the saved exclusion matches no target (here the definition now
-    /// writes <c>renamed/model.3dm</c>). It isn't dropped silently: while it is unresolved this component writes nothing
-    /// automatically and a remark names it; a press of Write clears it, after which auto-write acts again.
+    /// Round 9: only the user switches Write on every change back on, and when they do, it works: the remark goes, and the
+    /// next change is written automatically.
     /// </summary>
     [RhinoFact]
-    public void AnUnmatchedSavedExclusionKeepsAutoWriteOff() => host.Run(() =>
+    public void SwitchingAutoWriteBackOnWorks() => host.Run(() =>
     {
         Gh.Load();
-        Gh.Register();
-        string project = Folder("layout-changed");
+        string folder = Folder("auto-back-on");
+        string target = Small(folder, "b.3dm", z: 100);
         long now = 0;
         SnapshotSource.Clock = () => now;
         try
         {
-            var (gh, _) = RecoveredProject(project, ref now);
-            using var doc = Reopen(gh);
-            var write = doc.Objects.OfType<WriteModelComponent>().Single();
-            Gh.Set(write.Params.Input[1], new GH_String("renamed/model.3dm"));
-            string target = Path.Combine(project, "renamed", "model.3dm");
-            Gh.Solve(doc);
-            Assert.True(write.Auto.On);
-            for (int i = 0; i < 3; i++)
-            {
-                Small(project, "a.3dm", z: 10 * (i + 1));
-                now += 10_000;
-                Gh.Solve(doc);
-                Gh.Idle();
-            }
-            Assert.True(write.Files[0].Plan.WillWrite);
-            Assert.Equal(0, write.FilesWritten);
-            Assert.False(File.Exists(target));
-            Assert.Contains(write.RuntimeMessages(GH_RuntimeMessageLevel.Remark), m => m.Contains(@"write was interrupted at out\model.3dm") && m.Contains("matches no file here"));
-
-            write.ClickWrite(); // a press writes, and lets the unmatched exclusion go
+            using var d = Build(folder, Small(folder, "a.3dm"), target);
+            Interrupt(d.Doc, d.Write, target);
+            d.Write.CleanUp(0);
             Gh.Idle();
-            Assert.Equal(1, write.FilesWritten);
-            for (int i = 0; i < 2; i++) // (the write's own refresh takes in the first change; the next is auto-written)
-            {
-                Small(project, "a.3dm", z: 90 + i);
-                now += 10_000;
-                Gh.Solve(doc);
-                Gh.Idle();
-            }
-            Assert.True(write.FilesWritten >= 2, $"auto-write didn't act again ({write.FilesWritten} written)");
-            Assert.DoesNotContain(write.RuntimeMessages(GH_RuntimeMessageLevel.Remark), m => m.Contains("matches no file here"));
-        }
-        finally { SnapshotSource.Clock = () => System.Environment.TickCount64; }
-    });
-
-    /// <summary>
-    /// Round 7, item 3 (Sol's repro): Clean up, save the definition, reopen it, and keep editing with auto-write on and
-    /// Backup off. The exclusion was saved with the definition, so nothing is written until a press of Write; after that
-    /// write, the exclusion is gone from the saved definition too.
-    /// </summary>
-    [RhinoFact]
-    public void ReopeningTheDefinitionKeepsARecoveredTargetManual() => host.Run(() =>
-    {
-        Gh.Load();
-        Gh.Register(); // so the saved definition's components can be read back
-        string folder = Folder("cleanup-reopen");
-        string source = Small(folder, "a.3dm"), target = Small(folder, "b.3dm", z: 100);
-        byte[] original = File.ReadAllBytes(target);
-        string gh = Path.Combine(folder, "definition.gh");
-        long now = 0;
-        SnapshotSource.Clock = () => now;
-        try
-        {
-            using (var d = Build(folder, source, target))
-            {
-                ModelWrite.AfterAside = _ => throw new Interruption("Rhino stopped (injected)");
-                try
-                {
-                    d.Write.ClickWrite();
-                    Assert.Throws<Interruption>(() => Gh.Idle());
-                }
-                finally { ModelWrite.AfterAside = null; }
-                Gh.Set(d.Write.Params.Input[6], new GH_Boolean(false)); // Backup off
-                d.Write.SetAuto(true);
-                Gh.Solve(d.Doc);
-                d.Write.CleanUp(0);
-                Gh.Idle();
-                Assert.Equal(original, File.ReadAllBytes(target)); // the original is back
-                Save(d.Doc, gh);
-            }
-
-            using (var doc = Reopen(gh))
-            {
-                var write = doc.Objects.OfType<WriteModelComponent>().Single();
-                Gh.Solve(doc);
-                Assert.True(write.Auto.On);
-                for (int i = 0; i < 3; i++)
-                {
-                    Small(folder, "a.3dm", z: 10 * (i + 1)); // the user keeps editing
-                    now += 10_000;
-                    Gh.Solve(doc);
-                    Gh.Idle();
-                }
-                Assert.True(write.Files[0].Plan.WillWrite);
-                Assert.Equal(0, write.FilesWritten);
-                Assert.Equal(original, File.ReadAllBytes(target)); // never written over automatically
-                Assert.Contains(write.RuntimeMessages(GH_RuntimeMessageLevel.Remark), m => m.Contains("isn't written automatically until you press Write"));
-
-                write.ClickWrite(); // a press writes it, and lifts the exclusion
-                Gh.Idle();
-                Assert.Equal(1, write.FilesWritten);
-                Save(doc, gh);
-            }
-
-            using (var doc = Reopen(gh))
-            {
-                Gh.Solve(doc);
-                var write = doc.Objects.OfType<WriteModelComponent>().Single();
-                Assert.DoesNotContain(write.RuntimeMessages(GH_RuntimeMessageLevel.Remark), m => m.Contains("isn't written automatically until you press Write"));
-            }
+            Assert.False(d.Write.Auto.On);
+            d.Write.SetAuto(true); // the user, when ready
+            Gh.Solve(d.Doc);
+            Assert.True(d.Write.Auto.On);
+            Assert.DoesNotContain(WriteModelComponent.AutoOffNote, d.Write.RuntimeMessages(GH_RuntimeMessageLevel.Remark));
+            KeepEditing(d.Doc, folder, "a.3dm", ref now);
+            Assert.True(d.Write.FilesWritten >= 1, "nothing was written automatically after switching it back on");
         }
         finally { SnapshotSource.Clock = () => System.Environment.TickCount64; }
     });
