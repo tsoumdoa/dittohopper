@@ -218,4 +218,8 @@ public static class RhinoDiff
 {
     public static DiffResult Diff(RhinoSnapshot a, RhinoSnapshot b, DiffSettings? settings = null) =>
         ModelDiff.Diff(a.Model, b.Model, settings, new RhinoGeometryService(a, b));
+
+    /// <summary>The scope-free part of the diff (<see cref="ModelDiff.Match"/>), with Rhino answering the geometry ladder.</summary>
+    public static MatchedDiff Match(RhinoSnapshot a, RhinoSnapshot b, DiffSettings? settings = null) =>
+        ModelDiff.Match(a.Model, b.Model, settings, new RhinoGeometryService(a, b));
 }

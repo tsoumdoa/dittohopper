@@ -98,7 +98,7 @@ public sealed class Review
         string.Join(" · ", Chips.Select(c => c.Text)) + (Gate is { } g ? $" · Gate {g.Layers} {(g.Pass ? "passes" : "fails")}" : "");
 
     /// <summary>
-    /// Builds the review of one diff. <paramref name="gate"/> is a QA gate as in Assert Unchanged: layer patterns, one
+    /// Builds the review of one diff. <paramref name="gate"/> is a QA gate (Model Diff's Gate): layer patterns, one
     /// per item; none means no gate (not the whole model, which every change would fail).
     /// </summary>
     public static Review Build(DiffIndex run, IEnumerable<string>? gate = null)

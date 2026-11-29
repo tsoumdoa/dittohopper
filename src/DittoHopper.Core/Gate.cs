@@ -4,7 +4,7 @@ namespace DittoHopper.Core;
 public sealed record GateResult(string Layers, bool Pass, IReadOnlyList<string> Why);
 
 /// <summary>
-/// The QA gate behind Assert Unchanged and the Review component's Gate input: it passes when nothing on the given layers
+/// The QA gate behind Model Diff's Gate input and its Pass output: it passes when nothing on the given layers
 /// changed. Every pattern must match a layer in A or B, so a typo fails it.
 /// </summary>
 public static class Gate
@@ -39,7 +39,8 @@ public static class Gate
         return new(glob.ToString(), true, [$"Nothing on {glob} changed: {Describe.Plural(checkedObjects, "object")} checked."]);
     }
 
-    private static bool Touches(DiffIndex run, TableEvent e, LayerPatterns glob)
+    /// <summary>True when a table event touches a layer the patterns match, as the gate counts it.</summary>
+    public static bool Touches(DiffIndex run, TableEvent e, LayerPatterns glob)
     {
         if (glob.MatchesAll) return true;
         var (a, b) = (run.ModelA, run.ModelB);

@@ -7,12 +7,23 @@ namespace DittoHopper.Core;
 /// Pipeline: match tables (id, path, name) → match objects (passes 1–5) → infer layers and match groups from
 /// where the objects went → table events → compare pairs through the table maps (geometry ladder) → group into
 /// change sets, with per-object detector flags → layer rows → set-level detector flags.
+/// <para>
+/// The scope ("I meant to change") only flags and groups: <see cref="Match"/> does everything up to comparing, scope
+/// free, and <see cref="Flag"/> applies a scope to it, as often as needed, without matching again.
+/// </para>
 /// </summary>
 public static class ModelDiff
 {
     /// <param name="geometry">Answers deviation and point questions for geometry ladder steps 2–5. Without it,
     /// every pair whose geometry hash differs is <see cref="GeometryLevel.Unclassified"/>.</param>
-    public static DiffResult Diff(ModelSnapshot a, ModelSnapshot b, DiffSettings? settings = null, IGeometryService? geometry = null)
+    public static DiffResult Diff(ModelSnapshot a, ModelSnapshot b, DiffSettings? settings = null, IGeometryService? geometry = null) =>
+        Flag(Match(a, b, settings, geometry));
+
+    /// <summary>
+    /// The scope-free part of a diff: tables and objects matched, table events built, pairs compared (the geometry
+    /// ladder included). The expensive part, and what a new scope doesn't change.
+    /// </summary>
+    public static MatchedDiff Match(ModelSnapshot a, ModelSnapshot b, DiffSettings? settings = null, IGeometryService? geometry = null)
     {
         var ctx = new DiffContext(a, b, settings ?? new DiffSettings(), geometry is not null);
         TableDiff.MatchTables(ctx);
@@ -24,18 +35,32 @@ public static class ModelDiff
         var events = ctx.Events
             .OrderBy(e => e.Table).ThenBy(e => e.Label, StringComparer.Ordinal).ThenBy(e => e.Kind)
             .ThenBy(e => e.Property).ThenBy(e => e.Id, StringComparer.Ordinal).ToList();
-        var flags = new Flagger(ctx, pairs, compared.Displacement);
-        events = flags.ForEvents(events);
+        return new MatchedDiff(a, b, ctx, pairs, compared, events);
+    }
+
+    /// <summary>
+    /// Finishes a matched diff with a scope: detector flags, change sets, layer rows. <paramref name="scope"/> replaces
+    /// the settings' scope (one pattern per item; empty: no scope); null keeps it. Reads the matched diff, never changes
+    /// it, so one match takes any number of scopes.
+    /// </summary>
+    public static DiffResult Flag(MatchedDiff matched, IReadOnlyList<string>? scope = null)
+    {
+        var (ctx, pairs, compared) = (matched.Ctx, matched.Pairs, matched.Compared);
+        var settings = scope is null ? ctx.Settings
+            : ctx.Settings with { ScopeGlob = null, ScopeGlobs = scope.Count == 0 ? null : [.. scope] };
+        var flags = new Flagger(ctx, pairs, compared.Displacement, settings.ScopePatterns);
+        var events = flags.ForEvents(matched.Events);
         var sets = ChangeSets.Build(ctx, compared.Rows, pairs, flags);
         var layers = LayerRows.Build(ctx, sets, events);
         sets = flags.ForSets(sets, layers);
+        var (a, b) = (matched.A, matched.B);
 
         return new DiffResult
         {
             A = a.Info with { Skipped = [.. a.Info.Skipped.Order(StringComparer.Ordinal)] },
             B = b.Info with { Skipped = [.. b.Info.Skipped.Order(StringComparer.Ordinal)] },
             Header = ctx.Header,
-            Settings = ctx.Settings,
+            Settings = settings,
             TableMatches = ctx.AllTableMaps
                 .SelectMany(map => map.Entries.Select(e => new TableMatch(map.Kind, e.A, e.B, e.By, e.Confidence)))
                 .OrderBy(m => m.Table).ThenBy(m => m.A).ToList(),
@@ -47,6 +72,33 @@ public static class ModelDiff
             Layers = layers,
         };
     }
+}
+
+/// <summary>
+/// A diff matched and compared, before any scope is applied (<see cref="ModelDiff.Match"/>). Immutable once built;
+/// <see cref="ModelDiff.Flag"/> reads it.
+/// </summary>
+public sealed class MatchedDiff
+{
+    internal MatchedDiff(ModelSnapshot a, ModelSnapshot b, DiffContext ctx, IReadOnlyList<Pair> pairs, Comparer.Output compared, IReadOnlyList<TableEvent> events)
+    {
+        A = a;
+        B = b;
+        Ctx = ctx;
+        Pairs = pairs;
+        Compared = compared;
+        Events = events;
+    }
+
+    internal DiffContext Ctx { get; }
+    internal IReadOnlyList<Pair> Pairs { get; }
+    internal Comparer.Output Compared { get; }
+    internal IReadOnlyList<TableEvent> Events { get; }
+
+    public ModelSnapshot A { get; }
+    public ModelSnapshot B { get; }
+    /// <summary>The settings it was matched with; a scope given to <see cref="ModelDiff.Flag"/> replaces theirs.</summary>
+    public DiffSettings Settings => Ctx.Settings;
 }
 
 /// <summary>An A layer whose matched objects spread over new B layers: target → count, out of <paramref name="Total"/>.</summary>

@@ -105,7 +105,8 @@ internal sealed class Flagger
     private readonly Dictionary<Guid, Guid> layerBToA = [];
     private readonly Func<string, bool>? inScope;
 
-    public Flagger(DiffContext ctx, IReadOnlyList<Pair> pairs, Dictionary<Guid, double> displacement)
+    /// <param name="scope">The "I meant to change" patterns; changes outside them are flagged. Empty: no scope.</param>
+    public Flagger(DiffContext ctx, IReadOnlyList<Pair> pairs, Dictionary<Guid, double> displacement, IReadOnlyList<string> scope)
     {
         this.ctx = ctx;
         this.displacement = displacement;
@@ -116,7 +117,7 @@ internal sealed class Flagger
         foreach (var e in ctx.Layers.Entries) layerBToA[e.B] = e.A;
         foreach (var (a, split) in ctx.Splits)
             foreach (var (b, _) in split.Targets) layerBToA.TryAdd(b, a);
-        if (ctx.Settings.ScopePatterns is { Count: > 0 } scope)
+        if (scope.Count > 0)
         {
             var globs = scope.Select(LayerGlob.Compile).ToList();
             inScope = path => globs.Any(g => g(path));
