@@ -82,8 +82,9 @@ When B is the open document and you edit it, the diff is **stale** until it runs
 solution that computed it started; a diff that could only see a later model (a component edited the
 model during the solution) is stale too, and the next solution diffs again. B is the open document only
 when nothing is connected to it: a connected B that brings no model (a Snapshot of a missing file) is an
-error. A `.3dm` path is read again when the file changes, even when it is replaced by one of the same
-size and date.
+error. Files work as in Grasshopper's own file components: a `.3dm` file is read again when its size or
+modified time changes, noticed on disk or at the next solution; the full guarantee above is for the live
+document.
 
 ## Components
 

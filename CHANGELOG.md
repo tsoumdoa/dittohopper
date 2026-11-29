@@ -70,5 +70,13 @@
   whose file changed. The live refresh waits for a 400 ms pause after the last edit, not the first. The Compact
   card's verdict has the gate's reasons as its tooltip, and the names outside the card sit on a canvas-coloured
   pill so wires don't strike them through.
+- Review fixes, round 5 (and a scoping decision): files follow Grasshopper's file semantics, and the live document
+  keeps the full guarantee. Content hashing is gone: a file's version is its length and last write time. Folder
+  watchers (`FileWatch`) are shared per folder by the components that read files there, released with the last of
+  them (unloaded or removed), retired by an error until re-armed, and their events are marshalled to the UI thread. A
+  Snapshot of a file gets the same solution-start check as a path in Model Diff, and a file that changed between the
+  solution start and its read makes the result stale. Document tracking starts when DittoHopper loads or its first
+  component is added, so the first live solution counts edits too. The card turns STALE at once when another
+  document becomes the open one.
 - Privacy: a plain test checks that the shipped assemblies reference no networking, never read the user's or
   machine's name and start no process. The README says DittoHopper works offline with no telemetry.
