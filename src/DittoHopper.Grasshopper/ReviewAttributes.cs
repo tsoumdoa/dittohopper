@@ -1,0 +1,362 @@
+using System.Drawing;
+using System.Windows.Forms;
+using DittoHopper.Core;
+using Grasshopper.GUI;
+using Grasshopper.GUI.Canvas;
+using Grasshopper.Kernel;
+using Grasshopper.Kernel.Attributes;
+using Part = DittoHopper.Grasshopper.ReviewPanel.Part;
+
+namespace DittoHopper.Grasshopper;
+
+/// <summary>
+/// Model Diff on the canvas. There is no component capsule: the panel card (<see cref="ReviewPanel"/>) is
+/// the whole component and its <see cref="GH_Attributes{T}.Bounds"/>. Grips sit on the card's edges, inputs left and
+/// outputs right, near the top; their names are drawn outside the card, just above each grip's line so a wire doesn't
+/// strike through them. The card's border shows the state GH's capsule would: selected, warning, error; a disabled
+/// component is faded. Resized by dragging the bottom-right grip; the list scrolls with its scrollbar and ▲ ▼, since
+/// the mouse wheel zooms the canvas. Clicks are handled in canvas units from the last paint's hit regions, so they land
+/// right at any zoom. Below <see cref="ReviewPanel.DetailZoom"/> the panel is a summary, the names are left out, and
+/// clicks fall through to the canvas.
+/// </summary>
+public sealed class ReviewAttributes(ModelDiffComponent owner) : GH_ComponentAttributes(owner)
+{
+    /// <summary>Where the first grip sits below the card's top, the grips' spacing, and each parameter's name box.</summary>
+    private const float ParamTop = 50, CompactTop = 26, ParamStep = 26, ParamHeight = 20, NameGap = 7, GripRadius = 3.5f;
+
+    private new ModelDiffComponent Owner => (ModelDiffComponent)base.Owner;
+
+    public ReviewPanel Panel { get; } = new();
+
+    /// <summary>The list's scroll offset in canvas units.</summary>
+    public float Scroll { get; set; }
+
+    private enum Drag { None, Resize, Thumb }
+    private Drag drag;
+    private PointF dragFrom;
+    private SizeF sizeFrom;
+    private float scrollFrom;
+    private ReviewRow? hover;
+    /// <summary>Set by ▲ ▼: the next paint scrolls the focused row into view.</summary>
+    private bool reveal;
+
+    /// <summary>The card: the panel, and the whole component.</summary>
+    public RectangleF Body => m_innerBounds;
+
+    /// <summary>The card and the parameter names outside it: what must be on screen for any of it to show.</summary>
+    public RectangleF Extent { get; private set; }
+
+    protected override void Layout()
+    {
+        var size = Owner.Compact ? ModelDiffComponent.CompactSize : Owner.PanelSize;
+        var card = new RectangleF((float)Math.Round(Pivot.X), (float)Math.Round(Pivot.Y), size.Width, size.Height);
+        var extent = card;
+        Place(Owner.Params.Input, card, input: true, ref extent);
+        Place(Owner.Params.Output, card, input: false, ref extent);
+        m_innerBounds = card;
+        Bounds = card;
+        Extent = extent;
+    }
+
+    /// <summary>
+    /// Puts each parameter's grip on the card's edge, one per row near the top, and its own bounds over its name outside
+    /// the card, where GH looks for the parameter's tooltip and context menu.
+    /// </summary>
+    private void Place(List<IGH_Param> ps, RectangleF card, bool input, ref RectangleF extent)
+    {
+        for (int i = 0; i < ps.Count; i++)
+        {
+            var p = ps[i];
+            float y = card.Y + (Owner.Compact ? CompactTop : ParamTop) + i * ParamStep;
+            float name = global::Grasshopper.Kernel.GH_FontServer.StringWidth(p.NickName, NameFont) + NameGap + GripRadius + 2;
+            var r = input ? new RectangleF(card.Left - name, y - ParamHeight / 2, name, ParamHeight)
+                : new RectangleF(card.Right, y - ParamHeight / 2, name, ParamHeight);
+            var grip = new PointF(input ? card.Left : card.Right, y);
+            if (p.Attributes is not EdgeParamAttributes edge || !ReferenceEquals(edge.Parent, this))
+                p.Attributes = edge = new EdgeParamAttributes(p, this);
+            edge.Grip = grip;
+            edge.Bounds = r;
+            edge.Pivot = new PointF(r.X + r.Width / 2, y);
+            extent = RectangleF.Union(extent, r);
+        }
+    }
+
+    /// <summary>
+    /// The names' font: GH's own family at the size its parameter names read on the canvas, in canvas units (GH's
+    /// Small font is in points and draws larger on the canvas than the names on a component).
+    /// </summary>
+    private static readonly Font NameFont = new(global::Grasshopper.Kernel.GH_FontServer.FamilyStandard, 10.5f, FontStyle.Regular, GraphicsUnit.Pixel);
+
+    /// <summary>GH's message balloon would cover the card; the card shows the message itself.</summary>
+    public override bool AllowMessageBalloon => false;
+
+    /// <summary>
+    /// The card picks the component (select, drag, box-select by its Bounds). Outside it, only each parameter's own name
+    /// box counts, and Grasshopper resolves a point there to that parameter (tooltip, menu, wiring): it looks into a
+    /// component's parameters only where the component picks. The empty canvas around the names, beside the card, is
+    /// empty canvas.
+    /// </summary>
+    public override bool IsPickRegion(PointF point) =>
+        Body.Contains(point) || Owner.Params.Input.Concat(Owner.Params.Output).Any(p => p.Attributes.Bounds.Contains(point));
+
+    protected override void Render(GH_Canvas canvas, Graphics graphics, GH_CanvasChannel channel)
+    {
+        if (channel != GH_CanvasChannel.Objects)
+        {
+            base.Render(canvas, graphics, channel);
+            return;
+        }
+        // The drawn scale, not the canvas's viewport: an image tile draws through a viewport of its own.
+        float zoom;
+        using (var transform = graphics.Transform)
+        {
+            var m = transform.Elements;
+            zoom = (float)Math.Sqrt(m[0] * m[0] + m[1] * m[1]);
+        }
+        float scroll = Scroll;
+        Panel.Paint(graphics, Body, Owner.View with { Frame = FrameOf(Owner) }, ref scroll, hover, zoom);
+        RenderGrips(graphics, names: zoom >= ReviewPanel.DetailZoom);
+        if (reveal && !Panel.Summary)
+        {
+            reveal = false;
+            var extent = Panel.FocusExtent;
+            if (!extent.IsEmpty)
+            {
+                float view = Panel.ListArea.Height;
+                if (extent.Top < scroll) scroll = extent.Top - 4;
+                else if (extent.Bottom > scroll + view) scroll = Math.Min(extent.Top - 4, extent.Bottom - view + 4);
+                scroll = Math.Clamp(scroll, 0, Panel.MaxScroll);
+                if (scroll != Scroll) canvas.Invalidate();
+            }
+        }
+        Scroll = scroll;
+    }
+
+    /// <summary>
+    /// The state GH's capsule would show, for the card's border: an error or warning (with its message, shown in the
+    /// card), selected, and faded when the component is disabled; and whether its preview is off.
+    /// </summary>
+    public static ReviewPanel.Frame FrameOf(ModelDiffComponent c)
+    {
+        var level = c.RuntimeMessageLevel;
+        bool message = level is GH_RuntimeMessageLevel.Warning or GH_RuntimeMessageLevel.Error;
+        bool selected = c.Attributes?.Selected == true;
+        var border = level == GH_RuntimeMessageLevel.Error ? GH_Skin.palette_error_standard.Fill
+            : level == GH_RuntimeMessageLevel.Warning ? GH_Skin.palette_warning_standard.Fill
+            : selected ? GH_Skin.palette_normal_selected.Fill
+            : Color.Empty;
+        return new ReviewPanel.Frame(
+            border, selected && message ? 3 : selected || message ? 2 : 1, c.Locked,
+            message ? string.Join(" · ", c.RuntimeMessages(level)) : null, level == GH_RuntimeMessageLevel.Error, c.Hidden);
+    }
+
+    private static System.Drawing.Drawing2D.GraphicsPath RoundedRect(RectangleF r, float radius)
+    {
+        var path = new System.Drawing.Drawing2D.GraphicsPath();
+        float d = Math.Min(2 * radius, Math.Min(r.Width, r.Height));
+        if (d <= 0) { path.AddRectangle(r); return path; }
+        path.AddArc(r.X, r.Y, d, d, 180, 90);
+        path.AddArc(r.Right - d, r.Y, d, d, 270, 90);
+        path.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
+        path.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
+        path.CloseFigure();
+        return path;
+    }
+
+    /// <summary>
+    /// The grips on the card's edges and, unless zoomed out, the parameter names outside it: right-aligned to the left
+    /// of an input grip, left-aligned to the right of an output grip, sitting just above the grip's line.
+    /// </summary>
+    private void RenderGrips(Graphics g, bool names)
+    {
+        var state = g.Save();
+        try
+        {
+            g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+            g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAlias;
+            using var fill = new SolidBrush(Color.White);
+            using var edge = new Pen(Color.FromArgb(60, 60, 60), 1);
+            using var ink = new SolidBrush(Owner.Locked ? Color.FromArgb(150, 150, 150) : Color.FromArgb(55, 58, 64));
+            using var back = new SolidBrush(Color.FromArgb(235, GH_Skin.canvas_back));
+            var font = NameFont;
+            float height = font.GetHeight(g);
+            foreach (var (p, input) in Owner.Params.Input.Select(p => (p, true)).Concat(Owner.Params.Output.Select(p => (p, false))))
+            {
+                if (p.Attributes is not EdgeParamAttributes a) continue;
+                var at = a.Grip;
+                var dot = new RectangleF(at.X - GripRadius, at.Y - GripRadius, 2 * GripRadius, 2 * GripRadius);
+                g.FillEllipse(fill, dot);
+                g.DrawEllipse(edge, dot);
+                if (!names) continue;
+                float width = g.MeasureString(p.NickName, font).Width;
+                float x = input ? at.X - NameGap - width + 2 : at.X + NameGap - 2;
+                // A pill in the canvas colour behind the name, so a wire passing under it doesn't strike it through.
+                using (var pill = RoundedRect(new RectangleF(x - 1, at.Y - height - 0.5f, width - 1, height), height / 2))
+                    g.FillPath(back, pill);
+                g.DrawString(p.NickName, font, ink, x, at.Y - height - 0.5f);
+            }
+        }
+        finally { g.Restore(state); }
+    }
+
+    /// <summary>The panel's part under a canvas point, or none when it is zoomed out to its summary.</summary>
+    private ReviewPanel.Hit HitAt(GH_Canvas canvas, PointF p) =>
+        canvas.Viewport.Zoom < ReviewPanel.DetailZoom || !Body.Contains(p) ? default : Panel.HitAt(p);
+
+    public override GH_ObjectResponse RespondToMouseDown(GH_Canvas sender, GH_CanvasMouseEvent e)
+    {
+        if (e.Button != MouseButtons.Left) return base.RespondToMouseDown(sender, e);
+        var hit = HitAt(sender, e.CanvasLocation);
+        // A row as painted. If the component solved since that paint (a new result, a new focus), the row under the
+        // mouse may be another one now: the click only repaints, and the next click acts on what is shown.
+        if (hit.Row is not null && Panel.PaintedRevision != Owner.PanelRevision)
+        {
+            sender.Invalidate();
+            return GH_ObjectResponse.Handled;
+        }
+        ReviewRow? Row() => hit.Row;
+        switch (hit.Part)
+        {
+            case Part.Grip:
+                Owner.RecordUndoEvent("Resize Review");
+                drag = Drag.Resize;
+                dragFrom = e.CanvasLocation;
+                sizeFrom = Owner.PanelSize;
+                return GH_ObjectResponse.Capture;
+            case Part.Thumb:
+                drag = Drag.Thumb;
+                dragFrom = e.CanvasLocation;
+                scrollFrom = Scroll;
+                return GH_ObjectResponse.Capture;
+            case Part.Track:
+                Scroll += (e.CanvasY < Panel.ThumbArea.Top ? -1 : 1) * Math.Max(20, Panel.ListArea.Height - 30);
+                sender.Invalidate();
+                return GH_ObjectResponse.Handled;
+            case Part.Chip:
+                Owner.ToggleFilter((RowFilter)hit.Index);
+                return GH_ObjectResponse.Handled;
+            case Part.Tab:
+                Scroll = 0;
+                Owner.SetTab((ReviewTab)hit.Index);
+                return GH_ObjectResponse.Handled;
+            case Part.Row when Row() is { } row:
+                Owner.Focus(row);
+                return GH_ObjectResponse.Handled;
+            case Part.Zoom:
+                Owner.ZoomToFocus();
+                return GH_ObjectResponse.Handled;
+            case Part.Select:
+                Owner.SelectInRhino();
+                return GH_ObjectResponse.Handled;
+            case Part.Prev or Part.Next:
+                reveal = true;
+                Owner.Move(hit.Part == Part.Next ? +1 : -1);
+                sender.Invalidate();
+                return GH_ObjectResponse.Handled;
+            default:
+                return base.RespondToMouseDown(sender, e);
+        }
+    }
+
+    public override GH_ObjectResponse RespondToMouseDoubleClick(GH_Canvas sender, GH_CanvasMouseEvent e)
+    {
+        var hit = HitAt(sender, e.CanvasLocation);
+        if (hit is { Part: Part.Row, Row: { } row } && Panel.PaintedRevision == Owner.PanelRevision)
+        {
+            Owner.Focus(row);
+            Owner.ZoomToFocus();
+            return GH_ObjectResponse.Handled;
+        }
+        // Anywhere else in the panel a double-click does nothing, rather than open an editor.
+        return hit.Part != Part.None ? GH_ObjectResponse.Handled : base.RespondToMouseDoubleClick(sender, e);
+    }
+
+    public override GH_ObjectResponse RespondToMouseMove(GH_Canvas sender, GH_CanvasMouseEvent e)
+    {
+        switch (drag)
+        {
+            case Drag.Resize:
+                Owner.PanelSize = new SizeF(sizeFrom.Width + e.CanvasX - dragFrom.X, sizeFrom.Height + e.CanvasY - dragFrom.Y);
+                ExpireLayout();
+                sender.Refresh();
+                return GH_ObjectResponse.Handled;
+            case Drag.Thumb:
+                float track = Panel.TrackArea.Height - Panel.ThumbArea.Height;
+                Scroll = scrollFrom + (track > 0 ? (e.CanvasY - dragFrom.Y) * Panel.MaxScroll / track : 0);
+                sender.Invalidate();
+                return GH_ObjectResponse.Handled;
+        }
+        var hit = HitAt(sender, e.CanvasLocation);
+        var row = hit.Part is Part.Row ? hit.Row : null;
+        sender.Cursor = hit.Part == Part.Grip ? Cursors.SizeNWSE : hit.Part is Part.None or Part.Verdict ? Cursors.Default : Cursors.Hand;
+        if (!ReferenceEquals(row, hover))
+        {
+            hover = row;
+            sender.Invalidate();
+        }
+        return base.RespondToMouseMove(sender, e);
+    }
+
+    public override GH_ObjectResponse RespondToMouseUp(GH_Canvas sender, GH_CanvasMouseEvent e)
+    {
+        if (drag == Drag.None) return base.RespondToMouseUp(sender, e);
+        drag = Drag.None;
+        sender.Refresh();
+        return GH_ObjectResponse.Release;
+    }
+
+    public override bool IsTooltipRegion(PointF canvasPoint) =>
+        Body.Contains(canvasPoint) ? Panel.HitAt(canvasPoint).Part is Part.Row or Part.Verdict or Part.Select or Part.Message
+        : NameAt(canvasPoint) is not null || base.IsTooltipRegion(canvasPoint);
+
+    /// <summary>The parameter whose name, outside the card, is under a canvas point.</summary>
+    private IGH_Param? NameAt(PointF point) =>
+        Body.Contains(point) ? null : Owner.Params.Input.Concat(Owner.Params.Output).FirstOrDefault(p => p.Attributes.Bounds.Contains(point));
+
+    public override void SetupTooltip(PointF canvasPoint, GH_TooltipDisplayEventArgs e)
+    {
+        // On a name outside the card, the parameter's own tooltip: its name, description and data.
+        if (NameAt(canvasPoint) is { } param)
+        {
+            param.Attributes.SetupTooltip(canvasPoint, e);
+            return;
+        }
+        var hit = Body.Contains(canvasPoint) ? Panel.HitAt(canvasPoint) : default;
+        var review = Owner.Review;
+        switch (hit.Part)
+        {
+            case Part.Row when hit.Row is { } row:
+                e.Title = row.Name;
+                e.Text = row.Description + (row.Flags.Count > 0 ? Environment.NewLine + "Flagged: " + string.Join(", ", row.Flags) : "") +
+                    Environment.NewLine + "Matched by " + row.Badge + ". Click to focus, double-click to zoom to it.";
+                return;
+            case Part.Verdict:
+                e.Title = Owner.Verdict.Badge + (Owner.Verdict.Pass is bool pass ? " · Pass = " + (pass ? "true" : "false") : "");
+                e.Text = Owner.Stale ? "B is the open document and it changed after this diff, so the diff and its gate no longer describe it, and Pass is False. It clears when the diff is computed again."
+                    : review?.Gate is { } gate ? string.Join(Environment.NewLine, gate.Why) : Owner.Verdict.Text;
+                return;
+            case Part.Message:
+                e.Title = Owner.RuntimeMessageLevel.ToString();
+                e.Text = string.Join(Environment.NewLine, Owner.RuntimeMessages(Owner.RuntimeMessageLevel));
+                return;
+            case Part.Select:
+                e.Title = "Select in Rhino";
+                e.Text = Owner.BDocument is null ? "B is a file: there is nothing in the document to select." : "Selects the focused row's objects in the open document.";
+                return;
+        }
+        base.SetupTooltip(canvasPoint, e);
+    }
+}
+
+/// <summary>
+/// A Review parameter's attributes: its own bounds cover its name outside the card (tooltip, menu, picking), while its
+/// grip, where wires attach, sits on the card's edge.
+/// </summary>
+public sealed class EdgeParamAttributes(IGH_Param param, IGH_Attributes parent) : GH_LinkedParamAttributes(param, parent)
+{
+    /// <summary>The grip's point on the card's edge, set by the component's layout.</summary>
+    public PointF Grip { get; set; }
+
+    public override PointF InputGrip => Grip;
+    public override PointF OutputGrip => Grip;
+}

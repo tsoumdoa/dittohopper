@@ -1,4 +1,5 @@
 using DittoHopper.Core;
+using DittoHopper.Rhino;
 using Grasshopper.Kernel;
 
 namespace DittoHopper.Grasshopper;
@@ -20,8 +21,9 @@ public sealed class DiffFilterComponent : DittoComponent
 
     public DiffFilterComponent()
         : base("Diff Filter", "Filter",
-            "The changed objects of a diff, filtered by kind of change and layer. Info says what changed, what didn't, and how " +
-            "each object was matched.",
+            "The changed objects of a diff, filtered by kind of change and layer, and its table events. Info says what changed, " +
+            "what didn't, and how each object was matched. Kind added, removed or modified gives those objects alone; Events " +
+            "lists the layers, blocks, materials, linetypes and groups added, deleted, renamed or changed.",
             ReviewPanel)
     { }
 
@@ -36,8 +38,7 @@ public sealed class DiffFilterComponent : DittoComponent
             $"Kinds of change to keep: added, removed, modified; a property ({string.Join(", ", Vocabulary.Names)}; moved is placement); " +
             $"flagged (any detector), needs look (flagged and not yet intended) or a detector ({string.Join(", ", DetectorIds)}); " +
             "review (fuzzy pairings to check; a pairing alone is not a change). Several: any of them. Empty: every change and pairing to review. " +
-            "Table events, such as a block definition edited directly or a layer renamed, are not objects: they are listed in " +
-            "Model Diff's Events.",
+            "Table events, such as a block definition edited directly or a layer renamed, are not objects: they are in Events.",
             GH_ParamAccess.list);
         p[1].Optional = true;
         p.AddTextParameter("Layers", "Layers",
@@ -52,6 +53,10 @@ public sealed class DiffFilterComponent : DittoComponent
             GH_ParamAccess.list);
         p.AddTextParameter("Info", "Info",
             "One line per object: what changed, its layer, how many properties did not change, and how it was matched (GUID, key, hash…).",
+            GH_ParamAccess.list);
+        p.AddTextParameter("Events", "Events",
+            "Table events, one line each: layers, blocks, materials, linetypes and groups added, deleted, renamed or changed. With " +
+            "Layers, only the events that touch those layers.",
             GH_ParamAccess.list);
     }
 
@@ -75,12 +80,13 @@ public sealed class DiffFilterComponent : DittoComponent
 
         // Only invalid kinds given: nothing matches, rather than everything.
         var rows = kinds.Count == 0 && unknown.Count > 0 ? [] : Select(run, kinds, layers);
-        var units = Geometry.OutputUnits(run, OnPingDocument()?.RhinoDocument ?? global::Rhino.RhinoDoc.ActiveDoc);
+        var units = run.OutputUnits(OnPingDocument()?.RhinoDocument ?? global::Rhino.RhinoDoc.ActiveDoc);
         if (units.Remark is { } remark) AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, remark);
         da.SetDataList(0, rows.Select(r => r.Pair.B is Guid b
             ? Geometry.ToGoo(run.B.GeometryOf(b), units.B)
             : Geometry.ToGoo(run.A.GeometryOf(r.Pair.A!.Value), units.A)));
         da.SetDataList(1, rows.Select(r => r.Info));
+        da.SetDataList(2, run.Result.TableEvents.Where(e => layers.MatchesAll || Gate.Touches(run, e, layers)).Select(Describe.Event));
         Message = Describe.Plural(rows.Count, "object");
     }
 

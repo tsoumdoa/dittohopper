@@ -21,3 +21,76 @@
   Stamp IDs, on a DittoHopper tab with icons drawn in code. Yak packaging (`tools/Pack-Yak.ps1`)
   and headless Grasshopper tests. Diff Settings' Scope, the Level 1 summary sentence, detector flags and
   fuzzy pairings to review come from the M3 core.
+- v2, version 0.2.0-beta.2 (0.2.0-beta.1 was never published): **Grasshopper first.** The owner tried the v1a
+  Rhino plug-in (PR #9: `DittoHopper.rhp` with the `DittoReview` command, a docked review panel and a viewport HUD)
+  and it was dropped, with `ReviewHub` and the Open Review component; the package holds the `.gha` alone again.
+- **Review** component: the review panel as the component's body on the GH canvas (docs/mocks/v2-gh-panel.html).
+  A → B, a PASS / FAIL / NO GATE / STALE verdict with the gate's first reason and Ok, the summary, filter chips,
+  Changes (Needs a look, Table events, In scope) and Unchanged tabs, rows with tick boxes, flags and layers, the
+  focused row's card (from → to, why, matched by, Zoom to, Select in Rhino, Tick), ticked progress and ▲ ▼.
+  Resizable by its grip, scrolls with its own scrollbar, a summary below 60% canvas zoom. Inputs Result, Scope (a
+  re-diff of the same snapshots for this review only) and Gate; outputs Changes (the ticked rows, or the visible
+  rows, as a result Diff Filter takes), Focus and Ok (gate passes, every needs-a-look row ticked, not stale). The
+  preview draws the focused row bold with A's version dashed. Ticks, size, chips, tab and focus are saved in the .gh
+  file; a tick clears when its change becomes a different one. Clicks expire only this component.
+- Kept from v1a: Core's `Review` presentation model (groups, rows, chips, cards, unchanged layers), the gate,
+  `Vocabulary`, `DiffIndex`, `Describe` and `LayerPatterns` in Core; `DiffRun`, `DiffScene` and `DocumentChanges`
+  in `DittoHopper.Rhino`; Snapshot's live cache keyed by the document change count. New: Core's `ReviewChecklist`
+  (ticks, chips, focus, Ok); `DiffSettings.ScopeGlobs`, several scope patterns (Review's Scope list, one per item).
+- Review fixes before release: ticks acknowledge each object (or event) with a fingerprint of structured snapshot
+  values, so an added object edited in place clears its tick and a Scope that splits a row keeps it; a True Ok held
+  back expires by itself when live B changes or closes, and on load; one result per Review; a click on a row painted
+  before a new result is ignored; corrupt saved state loads as defaults; an empty Result clears the verdict and
+  preview; no preview while the preview is off; the panel's layout is cached and only visible rows are drawn. Row
+  descriptions leave out the layer (it has its own column), and a shape edit reads "12 of 24 control points moved
+  700 mm in Z" (`GeometryChange.Summary`; the card keeps the per-point list). The library version reads 0.2.0-beta.2.
+- **Breaking: the diff is the panel.** Model Diff now runs the diff and is the review panel (new GUID); the earlier
+  Model Diff (Added, Removed, Modified, Events, Result), the Review component and Assert Unchanged are removed, with
+  their GUIDs retired. Model Diff takes A and B as Snapshots or `.3dm` paths, B empty for the open document, live
+  (Snapshot's cache, watch and debounce, shared through `SnapshotSource`); Scope moved from Diff Settings to Model
+  Diff; outputs Result, Changes, Focus, Ok and Pass (the gate alone, replacing Assert Unchanged). Diff Filter gains an
+  Events output (the table events). Right-click → Compact gives a small card. The diff is matched again only for new
+  snapshots or settings (`ModelDiff.Match`); a new Scope only re-flags (`ModelDiff.Flag`), a new Gate only re-checks
+  it, and ticks, focus, chips, tabs and Compact never rerun it. None of 0.1.0-beta.1 or 0.2.0-beta.1 was published.
+- **Breaking: no ticks for now.** Approval and sign-off of a review will be designed later, so the tick boxes, the
+  Tick button, the "n of m ticked" progress, Core's `ReviewChecklist` (tick fingerprints, per-member
+  acknowledgements) and the Ok output are removed. Pass is the one verdict: true when the gate passes and the diff is
+  current, false when the gate fails or the diff is stale (as of the solution start), no data without a Gate; Model
+  Diff's outputs are Result, Changes, Focus and Pass. Changes is the rows the chips show. The verdict line and the
+  footer show "7 changes · 2 need a look"; Compact shows the verdict and the counts. Core's `PanelState` keeps the
+  chips, tab and focus; the saved state is format 3, and an older format's ticks are ignored on read. The tick
+  design is kept in design.md's "Later: approval / sign-off review" note (commit 165a13d).
+- Review fixes, round 4: Pass is judged against the solution start's record of each document's change count, which
+  documents were open and which one was the open one, so an edit made during the solution before a live B is read,
+  a document switch, or a held B's document disposed mid-solution never gives a verdict the start's model wouldn't
+  (the result is STALE, and a follow-up solution diffs again). A connected A or B with no model is an error naming
+  it, never a fallback to the open document. The document watches end when A clears (also with the solver off) and
+  never start while the definition is unloaded; pending refreshes check again before acting. Files are versioned by
+  a content hash (`FileVersions`, hashed only when a check is due), and the solution-start check expires a result
+  whose file changed. The live refresh waits for a 400 ms pause after the last edit, not the first. The Compact
+  card's verdict has the gate's reasons as its tooltip, and the names outside the card sit on a canvas-coloured
+  pill so wires don't strike them through.
+- Review fixes, round 5 (and a scoping decision): files follow Grasshopper's file semantics, and the live document
+  keeps the full guarantee. Content hashing is gone: a file's version is its length and last write time. Folder
+  watchers (`FileWatch`) are shared per folder by the components that read files there, released with the last of
+  them (unloaded or removed), retired by an error until re-armed, and their events are marshalled to the UI thread. A
+  Snapshot of a file gets the same solution-start check as a path in Model Diff, and a file that changed between the
+  solution start and its read makes the result stale. Document tracking starts when DittoHopper loads or its first
+  component is added, so the first live solution counts edits too. The card turns STALE at once when another
+  document becomes the open one.
+- Review fixes, round 6: a pasted (or inserted) Model Diff or Snapshot listens to its new definition's solution start
+  and end (`MovedBetweenDocuments`), and a live B in a solution without a start record fails closed. A Snapshot's
+  stale file read travels on its snapshot to Model Diff. A missing file stays watched and checked, and is read again
+  when it comes back. `DocumentChanges` forgets documents that are gone. The switch test now checks that the
+  active-document event is heard.
+- Review fixes, round 7: the stale-read flag on Snapshot's output is removed (it could keep a held snapshot stale
+  forever, and a script round-trip dropped it). A file that changes during a solution is picked up by Snapshot's
+  automatic follow-up re-read; that solution's verdict may reflect the newer file. Follow-ups are bounded: each is
+  tied to its cause and never asked for twice for the same one, so solutions with nothing changing schedule nothing.
+- Review fixes, round 8: cause keys were both too strict (a repeated document version or restored timestamp
+  suppressed a needed follow-up) and too loose (a path's casing alternating defeated them). They are replaced by a
+  structural rule: follow-ups never chain. A solve that a component's own follow-up started asks for no further one;
+  any other solve may. Changes during a follow-up are caught by the document watch, the folder watcher and the
+  solution-start check.
+- Privacy: a plain test checks that the shipped assemblies reference no networking, never read the user's or
+  machine's name and start no process. The README says DittoHopper works offline with no telemetry.

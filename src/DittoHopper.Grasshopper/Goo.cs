@@ -21,6 +21,80 @@ public abstract class DittoComponent(string name, string nickname, string descri
 
     protected override Bitmap Icon => icon ??= Icons.Create(IconKind);
 
+    private GH_Document? bound;
+
+    /// <summary>
+    /// True from the top-level start of a solution of this component's document, as this component heard it, until that
+    /// solution ends: the solution has a start record for this component. False for a solution it didn't hear start
+    /// (it was just pasted, say), which a component judging "as of the start" must treat as unknown.
+    /// </summary>
+    protected bool InRecordedSolution { get; private set; }
+
+    /// <summary>
+    /// Starts counting document changes before this definition's first solution can capture a document, so an edit made
+    /// in that solution is counted too (<see cref="DocumentChanges.Start"/>; Grasshopper loading DittoHopper starts it as
+    /// well), and listens to the document's solution starts and ends. Every way into a document comes through here or
+    /// <see cref="MovedBetweenDocuments"/>: adding, undoing a delete, opening a file (Add), pasting and inserting a user
+    /// object or cluster contents (Moved).
+    /// </summary>
+    public override void AddedToDocument(GH_Document document)
+    {
+        DocumentChanges.Start();
+        Bind(document);
+        base.AddedToDocument(document);
+    }
+
+    public override void RemovedFromDocument(GH_Document document)
+    {
+        Bind(null);
+        base.RemovedFromDocument(document);
+    }
+
+    /// <summary>
+    /// Pasting (and inserting a user object) builds the objects in a temporary definition, then moves them: listen to
+    /// the new document instead, and drop what belonged to the old one (<see cref="DocumentMoved"/>).
+    /// </summary>
+    public override void MovedBetweenDocuments(GH_Document oldDocument, GH_Document newDocument)
+    {
+        DocumentChanges.Start();
+        Bind(newDocument);
+        DocumentMoved();
+        base.MovedBetweenDocuments(oldDocument, newDocument);
+    }
+
+    /// <summary>Forget whatever was tied to the previous document: solution-start records, pending callbacks.</summary>
+    protected virtual void DocumentMoved() { }
+
+    /// <summary>The top-level start of a solution of this component's document, before anything is computed.</summary>
+    protected virtual void SolutionStarted(GH_Document document) { }
+
+    private void Bind(GH_Document? document)
+    {
+        if (ReferenceEquals(bound, document)) return;
+        if (bound is not null)
+        {
+            bound.SolutionStart -= OnSolutionStart;
+            bound.SolutionEnd -= OnSolutionEnd;
+        }
+        bound = document;
+        InRecordedSolution = false;
+        if (document is null) return;
+        document.SolutionStart += OnSolutionStart;
+        document.SolutionEnd += OnSolutionEnd;
+    }
+
+    private void OnSolutionStart(object sender, GH_SolutionEventArgs e)
+    {
+        if (sender is not GH_Document doc || doc.SolutionState == GH_ProcessStep.Process || !ReferenceEquals(OnPingDocument(), doc)) return;
+        InRecordedSolution = true;
+        SolutionStarted(doc);
+    }
+
+    private void OnSolutionEnd(object sender, GH_SolutionEventArgs e)
+    {
+        if (ReferenceEquals(sender, bound)) InRecordedSolution = false;
+    }
+
     /// <summary>The value inside a goo, a wrapper or a script variable.</summary>
     protected static T? Unwrap<T>(IGH_Goo? goo) where T : class => goo switch
     {
@@ -90,35 +164,9 @@ public sealed class ResultGoo : GH_Goo<DiffRun>
     public override string ToString() => Value?.ToString() ?? "No result";
 }
 
-/// <summary>Turns snapshot geometry into Grasshopper geometry, and converts between units.</summary>
+/// <summary>Turns snapshot geometry into Grasshopper geometry.</summary>
 internal static class Geometry
 {
-    /// <summary>Multiplies lengths in <paramref name="from"/> into <paramref name="to"/>; 1 when either can't be converted.</summary>
-    public static double Scale(Core.UnitSystem from, Core.UnitSystem to) =>
-        Units.MetersPer(from) is double f && Units.MetersPer(to) is double t ? f / t : 1;
-
-    /// <summary>Multiplies lengths in <paramref name="from"/> into the units of a Rhino document.</summary>
-    public static double Scale(Core.UnitSystem from, global::Rhino.RhinoDoc? doc) =>
-        doc is not null && Units.MetersPer(from) is double f && f > 0
-            ? f / global::Rhino.RhinoMath.UnitScale(doc.ModelUnitSystem, global::Rhino.UnitSystem.Meters)
-            : 1;
-
-    /// <summary>
-    /// The one unit rule for every geometry output and the preview: the Rhino document's units, or A's when there is
-    /// no document. Returns the factors for A's and B's lengths, and a remark naming the units when A, B and the
-    /// document don't all agree.
-    /// </summary>
-    public static (double A, double B, string? Remark) OutputUnits(DiffRun run, global::Rhino.RhinoDoc? doc)
-    {
-        var (ua, ub) = (run.A.Model.Info.Units, run.B.Model.Info.Units);
-        if (doc is null)
-            return (1, run.BToA, ua == ub ? null : $"Geometry is in A's units ({ua}): B ({ub}) is converted.");
-        string units = doc.ModelUnitSystem.ToString();
-        bool same = ua == ub && ua.ToString() == units;
-        return (Scale(ua, doc), Scale(ub, doc),
-            same ? null : $"Geometry is in the Rhino document's units ({units}): A is in {ua}, B in {ub}.");
-    }
-
     /// <summary>
     /// Plain GH geometry, a copy the caller owns, scaled by <paramref name="scale"/> about the origin (a unit
     /// conversion). A block instance becomes its insertion point. Null for types Grasshopper has no geometry for.

@@ -53,6 +53,21 @@ public static class Detectors
         FuzzyMatch => "Fuzzy match: the pairing needs review",
         _ => id,
     };
+
+    /// <summary>A detector id as a short chip label: "Tiny nudge", "Outside scope". Unknown ids come back as given.</summary>
+    public static string Label(string id) => id switch
+    {
+        OutsideScope => "Outside scope",
+        DefaultLayer => "Default layer",
+        TinyNudge => "Tiny nudge",
+        ByLayerOverride => "ByLayer overridden",
+        Duplicate => "Duplicate",
+        LockedOrHiddenLayer => "Locked or hidden layer",
+        LoneDeletion => "Lone deletion",
+        MassChange => "Mass change",
+        FuzzyMatch => "Fuzzy match",
+        _ => id,
+    };
 }
 
 /// <summary>Layer path globs, as in <see cref="DiffSettings.ScopeGlob"/>.</summary>
@@ -90,7 +105,8 @@ internal sealed class Flagger
     private readonly Dictionary<Guid, Guid> layerBToA = [];
     private readonly Func<string, bool>? inScope;
 
-    public Flagger(DiffContext ctx, IReadOnlyList<Pair> pairs, Dictionary<Guid, double> displacement)
+    /// <param name="scope">The "I meant to change" patterns; changes outside them are flagged. Empty: no scope.</param>
+    public Flagger(DiffContext ctx, IReadOnlyList<Pair> pairs, Dictionary<Guid, double> displacement, IReadOnlyList<string> scope)
     {
         this.ctx = ctx;
         this.displacement = displacement;
@@ -101,8 +117,11 @@ internal sealed class Flagger
         foreach (var e in ctx.Layers.Entries) layerBToA[e.B] = e.A;
         foreach (var (a, split) in ctx.Splits)
             foreach (var (b, _) in split.Targets) layerBToA.TryAdd(b, a);
-        if (!string.IsNullOrWhiteSpace(ctx.Settings.ScopeGlob))
-            inScope = LayerGlob.Compile(ctx.Settings.ScopeGlob);
+        if (scope.Count > 0)
+        {
+            var globs = scope.Select(LayerGlob.Compile).ToList();
+            inScope = path => globs.Any(g => g(path));
+        }
     }
 
     public IEnumerable<string> ForRow(ChangeRow row)

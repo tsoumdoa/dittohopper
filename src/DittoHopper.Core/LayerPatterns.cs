@@ -1,6 +1,4 @@
-using DittoHopper.Core;
-
-namespace DittoHopper.Grasshopper;
+namespace DittoHopper.Core;
 
 /// <summary>
 /// A Layers input: several layer path patterns, matched with Core's <see cref="LayerGlob"/> (the same rules as Diff
@@ -12,7 +10,7 @@ public sealed class LayerPatterns
     /// <summary>The one help text for every Layers input.</summary>
     public const string Help =
         "Layer paths such as Structure::* (every layer under Structure, not Structure itself), Structure or *Wall*. * matches " +
-        "any text, :: included; ? one character; case is ignored. Several: any of them. Empty: every layer.";
+        "any text, :: included; ? one character; case is ignored. Several, one per item: any of them. Empty: every layer.";
 
     private readonly Dictionary<string, bool> memo = new(StringComparer.Ordinal);
 

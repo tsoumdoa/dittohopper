@@ -31,6 +31,21 @@ internal static class Gh
         GH_Document.EnableSolutions = true;
     }
 
+    /// <summary>
+    /// Registers the .gha's components with Grasshopper's component server, as loading it from a plug-in folder would,
+    /// so a saved .gh file can be read back. Once per run.
+    /// </summary>
+    public static void Register()
+    {
+        var gha = typeof(AssemblyInfo).Assembly;
+        var server = global::Grasshopper.Instances.ComponentServer;
+        // ParseGHA is what Grasshopper calls for each .gha it finds; it isn't public.
+        if (server.EmitObjectProxy(new ModelDiffComponent().ComponentGuid) is null)
+            typeof(GH_ComponentServer).GetMethod("ParseGHA", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance,
+                [typeof(System.Reflection.Assembly), typeof(string)])!.Invoke(server, [gha, gha.Location]);
+        Assert.NotNull(global::Grasshopper.Instances.ComponentServer.EmitObjectProxy(new ModelDiffComponent().ComponentGuid));
+    }
+
     public static T Add<T>(GH_Document doc) where T : GH_Component, new()
     {
         var c = new T();

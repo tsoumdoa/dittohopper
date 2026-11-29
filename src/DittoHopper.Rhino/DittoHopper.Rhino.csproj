@@ -8,5 +8,6 @@
     <PackageReference Include="RhinoCommon" Version="$(RhinoApiVersion)" ExcludeAssets="runtime" />
     <Reference Update="RhinoCommon"><Private>false</Private></Reference>
     <InternalsVisibleTo Include="DittoHopper.Rhino.Tests" />
+    <InternalsVisibleTo Include="DittoHopper.Grasshopper.Tests" />
   </ItemGroup>
 </Project>

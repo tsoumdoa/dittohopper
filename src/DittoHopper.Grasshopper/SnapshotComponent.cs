@@ -1,40 +1,29 @@
+using DittoHopper.Core;
 using DittoHopper.Rhino;
 using Grasshopper.Kernel;
-using Rhino;
-using Rhino.DocObjects;
-using Rhino.DocObjects.Tables;
-using Rhino.FileIO;
 
 namespace DittoHopper.Grasshopper;
 
 /// <summary>
-/// Captures one model: a .3dm file, the active document as it is now, or the active document as last saved.
-/// File reads are cached per file version (path, size, last write time), so re-solving never re-reads an
-/// unchanged file. A live snapshot is re-captured shortly after its document changes; a last-saved one when the
-/// document is saved or another is opened.
-/// <para>
-/// Ownership: snapshots this component publishes are never disposed by it, because downstream data may still
-/// use them after the cache moves on. Dropping a cache entry just lets the GC finalize the geometry.
-/// </para>
+/// Captures one model: a .3dm file, the active document as it is now, or the active document as last saved. The
+/// caching, the document watch and the debounced refresh are <see cref="SnapshotSource"/>'s, shared with Model Diff,
+/// which takes its own snapshots from a path or the open document. Use this component for what Model Diff can't take
+/// directly: a Layers filter, the last save, or a snapshot held back (a Data Dam) before the diff.
 /// </summary>
 public sealed class SnapshotComponent : DittoComponent
 {
-    private readonly Dictionary<string, RhinoSnapshot> cache = [];
-    private readonly Dictionary<(RhinoSnapshot, string), RhinoSnapshot> filtered = [];
-    private readonly HashSet<string> used = [];
-    private readonly HashSet<(RhinoSnapshot, string)> usedViews = [];
-    /// <summary>Serial numbers of the documents this solution captured live, and read the last save of.</summary>
-    private uint? liveDoc, savedDoc;
-    private bool watching, refreshScheduled;
-    private int liveGeneration;
+    private readonly SnapshotSource source;
 
     public SnapshotComponent()
         : base("Snapshot", "Snapshot",
             "Captures a Rhino model for Model Diff: a .3dm file (read without opening it), or the active document. " +
             "File reads are cached until the file changes. A live document snapshot updates itself shortly after you edit; " +
-            "a last-saved one when you save.",
+            "a last-saved one when you save. Model Diff takes a path or the open document itself; use Snapshot to filter " +
+            "layers, to diff the last save, or to hold a snapshot back.",
             DiffPanel)
-    { }
+    {
+        source = new SnapshotSource(this);
+    }
 
     public override Guid ComponentGuid => new("5b0f7e21-3c4a-4f6e-9a51-2d8c1b7e0a01");
     public override GH_Exposure Exposure => GH_Exposure.primary;
@@ -62,38 +51,45 @@ public sealed class SnapshotComponent : DittoComponent
 
     protected override void BeforeSolveInstance()
     {
-        used.Clear();
-        usedViews.Clear();
-        liveDoc = savedDoc = null;
+        fromFollowUp = followUpExpired;
+        followUpExpired = false;
+        source.Begin();
         Message = null;
         base.BeforeSolveInstance();
     }
 
+    /// <summary>How many times it solved: for tests.</summary>
+    internal int Solves { get; private set; }
+
     protected override void SolveInstance(IGH_DataAccess da)
     {
-        string? source = null;
-        da.GetData(0, ref source);
+        Solves++;
+        string? path = null;
+        da.GetData(0, ref path);
         var glob = new LayerPatterns(Texts(da, 1));
         bool saved = false;
         da.GetData(2, ref saved);
-        if (saved && !string.IsNullOrWhiteSpace(source))
+        if (saved && !string.IsNullOrWhiteSpace(path))
             AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, "Saved only applies to the active document, when Source is empty: ignored.");
 
-        RhinoSnapshot? snapshot;
+        RhinoSnapshot snapshot;
+        string label;
+        // Say which kind of snapshot this is even when taking it fails.
+        if (string.IsNullOrWhiteSpace(path)) Message = saved ? "Last saved" : "Live";
         try
         {
-            snapshot = string.IsNullOrWhiteSpace(source) ? FromDocument(saved) : FromFile(Resolve(source));
+            snapshot = string.IsNullOrWhiteSpace(path) ? source.Document(saved, out label) : source.File(path, out label);
         }
         catch (Exception ex) when (ex is IOException or InvalidOperationException or InvalidDataException or UnauthorizedAccessException)
         {
             AddRuntimeMessage(GH_RuntimeMessageLevel.Error, ex.Message);
             return;
         }
-        if (snapshot is null) return;
+        Message = label;
 
         if (!glob.MatchesAll)
         {
-            snapshot = Filter(snapshot, glob);
+            snapshot = source.Filter(snapshot, glob);
             if (snapshot.Model.Objects.Count == 0)
                 AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, $"No objects on layers matching {glob}.");
         }
@@ -102,215 +98,56 @@ public sealed class SnapshotComponent : DittoComponent
 
     protected override void AfterSolveInstance()
     {
-        foreach (var key in cache.Keys.Where(k => !used.Contains(k)).ToList())
-            Forget(key);
-        foreach (var key in filtered.Keys.Where(k => !usedViews.Contains(k)).ToList())
-            filtered.Remove(key);
-        Watch(liveDoc is not null || savedDoc is not null);
+        source.End();
+        // The file changed during this solution before it was read: the next solution, whose start includes the change,
+        // reads it again (and expires what is downstream). Never from a solve its own follow-up started: follow-ups don't
+        // chain; a change during the follow-up is caught by the folder watcher or the solution-start check. What this
+        // solution passed on may reflect the newer file (Grasshopper's file semantics).
+        if (source.StaleRead && !fromFollowUp && OnPingDocument() is { } doc && !followUp)
+        {
+            followUp = true;
+            FollowUps++;
+            doc.ScheduleSolution(SnapshotSource.RefreshDelay, scheduled =>
+            {
+                followUp = false;
+                if (!ReferenceEquals(OnPingDocument(), scheduled) || Locked) return;
+                followUpExpired = true;
+                ExpireSolution(false);
+            });
+        }
         base.AfterSolveInstance();
     }
 
-    private RhinoSnapshot? FromDocument(bool saved)
-    {
-        var doc = OnPingDocument()?.RhinoDocument ?? RhinoDoc.ActiveDoc;
-        if (doc is null)
-        {
-            AddRuntimeMessage(GH_RuntimeMessageLevel.Error, "There is no active Rhino document.");
-            return null;
-        }
-        if (!saved)
-        {
-            liveDoc = doc.RuntimeSerialNumber;
-            Message = "Live";
-            return Cached($"doc:{doc.RuntimeSerialNumber}:{liveGeneration}", () => RhinoSnapshot.FromDocument(doc));
-        }
-        savedDoc = doc.RuntimeSerialNumber;
-        Message = "Last saved";
-        string? path = doc.Path;
-        if (string.IsNullOrEmpty(path) || !File.Exists(path))
-            throw new InvalidOperationException(
-                "This document has not been saved yet, so there is no last save to compare with. Save it once, then try again.");
-        return FromFile(path, Path.GetFileName(path) + " (last saved)");
-    }
+    private bool followUp, followUpExpired, fromFollowUp;
 
-    private RhinoSnapshot FromFile(string path, string? label = null)
-    {
-        var file = new FileInfo(path);
-        if (!file.Exists) throw new IOException($"File not found: {path}");
-        if (label is null) Message = file.Name;
-        string key = $"file:{file.FullName.ToUpperInvariant()}:{file.Length}:{file.LastWriteTimeUtc.Ticks}:{label}";
-        return Cached(key, () =>
-        {
-            using var model = File3dm.Read(file.FullName) ?? throw new IOException($"Could not read '{path}' as a Rhino file.");
-            return RhinoSnapshot.FromFile(model, label ?? file.Name);
-        });
-    }
-
-    private RhinoSnapshot Cached(string key, Func<RhinoSnapshot> create)
-    {
-        used.Add(key);
-        if (!cache.TryGetValue(key, out var s))
-            cache[key] = s = create();
-        return s;
-    }
-
-    /// <summary>Strips the quotes Explorer's "Copy as path" adds, and resolves relative paths against this definition's folder.</summary>
-    private string Resolve(string source)
-    {
-        string path = source.Trim().Trim('"');
-        if (!Path.IsPathRooted(path) && OnPingDocument()?.FilePath is { Length: > 0 } gh)
-            path = Path.Combine(Path.GetDirectoryName(gh)!, path);
-        return path;
-    }
-
-    /// <summary>Keeps matching layers (and their parents, so paths stay whole) and the objects on matching layers.</summary>
-    private RhinoSnapshot Filter(RhinoSnapshot s, LayerPatterns glob)
-    {
-        var key = (s, string.Join("\n", glob.Text));
-        usedViews.Add(key);
-        if (filtered.TryGetValue(key, out var hit)) return hit;
-
-        var model = s.Model;
-        var paths = DiffRun.LayerPaths(model);
-        var byId = model.Layers.GroupBy(l => l.Id).ToDictionary(g => g.Key, g => g.First());
-        var matching = model.Layers.Where(l => glob.Matches(paths.GetValueOrDefault(l.Id))).Select(l => l.Id).ToHashSet();
-        var keep = new HashSet<Guid>(matching);
-        foreach (var id in matching)
-            for (var p = byId[id].ParentId; p is Guid parent && byId.ContainsKey(parent) && keep.Add(parent);)
-                p = byId[parent].ParentId;
-
-        var view = s.WithModel(model with
-        {
-            Layers = [.. model.Layers.Where(l => keep.Contains(l.Id))],
-            Objects = [.. model.Objects.Where(o => matching.Contains(o.LayerId))],
-        });
-        filtered[key] = view;
-        return view;
-    }
-
-    /// <summary>Drops a cache entry. Never disposes: published data may still use the snapshot.</summary>
-    private void Forget(string key)
-    {
-        if (!cache.Remove(key, out var s)) return;
-        foreach (var k in filtered.Keys.Where(k => ReferenceEquals(k.Item1, s)).ToList())
-            filtered.Remove(k);
-    }
-
-    private void ForgetAll()
-    {
-        cache.Clear();
-        filtered.Clear();
-    }
-
-    private void Watch(bool on)
-    {
-        if (on == watching) return;
-        watching = on;
-        if (on)
-        {
-            RhinoDoc.AddRhinoObject += OnObject;
-            RhinoDoc.DeleteRhinoObject += OnObject;
-            RhinoDoc.UndeleteRhinoObject += OnObject;
-            RhinoDoc.ReplaceRhinoObject += OnReplace;
-            RhinoDoc.ModifyObjectAttributes += OnAttributes;
-            RhinoDoc.LayerTableEvent += OnLayers;
-            RhinoDoc.InstanceDefinitionTableEvent += OnBlocks;
-            RhinoDoc.MaterialTableEvent += OnMaterials;
-            RhinoDoc.GroupTableEvent += OnGroups;
-            RhinoDoc.LinetypeTableEvent += OnLinetypes;
-            RhinoDoc.DocumentPropertiesChanged += OnProperties;
-            RhinoDoc.EndSaveDocument += OnSaved;
-            RhinoDoc.EndOpenDocument += OnSwitched;
-            RhinoDoc.NewDocument += OnSwitched;
-            RhinoDoc.CloseDocument += OnSwitched;
-            RhinoDoc.ActiveDocumentChanged += OnSwitched;
-        }
-        else
-        {
-            RhinoDoc.AddRhinoObject -= OnObject;
-            RhinoDoc.DeleteRhinoObject -= OnObject;
-            RhinoDoc.UndeleteRhinoObject -= OnObject;
-            RhinoDoc.ReplaceRhinoObject -= OnReplace;
-            RhinoDoc.ModifyObjectAttributes -= OnAttributes;
-            RhinoDoc.LayerTableEvent -= OnLayers;
-            RhinoDoc.InstanceDefinitionTableEvent -= OnBlocks;
-            RhinoDoc.MaterialTableEvent -= OnMaterials;
-            RhinoDoc.GroupTableEvent -= OnGroups;
-            RhinoDoc.LinetypeTableEvent -= OnLinetypes;
-            RhinoDoc.DocumentPropertiesChanged -= OnProperties;
-            RhinoDoc.EndSaveDocument -= OnSaved;
-            RhinoDoc.EndOpenDocument -= OnSwitched;
-            RhinoDoc.NewDocument -= OnSwitched;
-            RhinoDoc.CloseDocument -= OnSwitched;
-            RhinoDoc.ActiveDocumentChanged -= OnSwitched;
-        }
-    }
-
-    // Edits refresh only a live snapshot of the document they happened in.
-    private void OnObject(object? sender, RhinoObjectEventArgs e) => Edited(e.TheObject?.Document);
-    private void OnReplace(object? sender, RhinoReplaceObjectEventArgs e) => Edited(e.Document);
-    private void OnAttributes(object? sender, RhinoModifyObjectAttributesEventArgs e) => Edited(e.Document);
-    private void OnLayers(object? sender, LayerTableEventArgs e) => Edited(e.Document);
-    private void OnBlocks(object? sender, InstanceDefinitionTableEventArgs e) => Edited(e.Document);
-    private void OnMaterials(object? sender, MaterialTableEventArgs e) => Edited(e.Document);
-    private void OnGroups(object? sender, GroupTableEventArgs e) => Edited(e.Document);
-    private void OnLinetypes(object? sender, LinetypeTableEventArgs e) => Edited(e.Document);
-    private void OnProperties(object? sender, DocumentEventArgs e) => Edited(e.Document);
-
-    private void Edited(RhinoDoc? doc)
-    {
-        if (doc is not null && doc.RuntimeSerialNumber == liveDoc) Refresh(live: true);
-    }
-
-    /// <summary>Saving changes the file a last-saved snapshot reads (its cache key follows the file version).</summary>
-    private void OnSaved(object? sender, DocumentSaveEventArgs e)
-    {
-        if (e.Document is { } doc && doc.RuntimeSerialNumber == savedDoc) Refresh(live: false);
-    }
-
-    /// <summary>Another document may now be the active one: both kinds of document snapshot re-capture.</summary>
-    private void OnSwitched(object? sender, EventArgs e) => Refresh(live: true);
+    /// <summary>How many follow-up solutions this component asked for: for tests of the bound.</summary>
+    internal int FollowUps { get; private set; }
 
     /// <summary>
-    /// Expires this component once edits pause, on the UI thread, rather than on every event. A live refresh also
-    /// moves the live cache key on, so the next solution re-captures the document.
+    /// The top-level solution start: if the file this component read has changed on disk since (its length or last write
+    /// time), expire it and its downstream now, so this solution reads the new version before anything uses the old one.
+    /// The folder watcher does the same between solutions; this catches a missed or late event.
     /// </summary>
-    private void Refresh(bool live) => RhinoApp.InvokeOnUiThread(new Action(() =>
+    protected override void SolutionStarted(GH_Document document)
     {
-        if (live) liveGeneration++;
-        if (refreshScheduled || Locked || OnPingDocument() is not { } doc) return;
-        refreshScheduled = true;
-        doc.ScheduleSolution(400, _ =>
-        {
-            refreshScheduled = false;
-            ExpireSolution(false);
-        });
-    }));
+        if (source.Preflight() && !Locked) ExpireSolution(false);
+    }
+
+    protected override void DocumentMoved()
+    {
+        followUp = followUpExpired = fromFollowUp = false;
+        source.Moved();
+    }
 
     public override void RemovedFromDocument(GH_Document document)
     {
-        Watch(false);
-        ForgetAll();
+        source.Removed();
         base.RemovedFromDocument(document);
     }
 
     public override void DocumentContextChanged(GH_Document document, GH_DocumentContext context)
     {
-        switch (context)
-        {
-            case GH_DocumentContext.Close:
-                Watch(false);
-                ForgetAll();
-                break;
-            case GH_DocumentContext.Unloaded:
-                Watch(false);
-                break;
-            case GH_DocumentContext.Loaded when liveDoc is not null || savedDoc is not null:
-                // Edits made while this definition was in the background weren't seen.
-                Watch(true);
-                Refresh(live: true);
-                break;
-        }
+        source.ContextChanged(context);
         base.DocumentContextChanged(document, context);
     }
 }

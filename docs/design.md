@@ -9,7 +9,8 @@ DittoHopper compares two Rhino models and shows what changed, and just as clearl
 - **Start here:** build the UI-free diff core first (Architecture through Geometry below), tested against fixture file pairs. Then build the Grasshopper components on top.
 - **Settled:** items under Decisions were agreed with the owner. Don't reopen them without asking.
 - **Unsettled:** nothing is open right now. Items marked proposed are suggestions and can still change.
-- **Mocks:** seven interactive HTML mocks from the design session are listed under Sources. They show the intended look; this doc is the spec.
+- **Mocks:** the interactive HTML mocks are listed under Sources. They show the intended look; this doc is the spec. The current UI is [v2-gh-panel.html](mocks/v2-gh-panel.html).
+- **Direction (2026-11-29):** Grasshopper first. The v1a Rhino plug-in and viewport HUD were tried and dropped. The diff is the panel: Model Diff runs the diff and its body is the review panel on the GH canvas (see Decisions).
 - **Terms:** A is the baseline model, B the later one. A *pair* is one A object matched to one B object. *Added* exists only in B, *removed* only in A.
 
 ## Purpose and goals
@@ -29,16 +30,16 @@ Goals:
 4. Make matching explainable. Every pair records how it was matched and how confident that is.
 5. Give the same inputs the same result every time, so a diff can be signed off and re-checked.
 
-Non-goals for v0 and v1:
+Non-goals for v0 to v2:
 
-- Merging two models. A per-change "Restore from A" action is in scope for v1.
+- Merging two models. A per-change "Restore from A" action is in scope later.
 - Writing to either model unless the user explicitly asks (Stamp IDs, Restore from A). The diff itself is read-only.
 
 ## Architecture
 
-Build one UI-free diff core (a plain .NET 8 library with no Rhino types; a separate Rhino adapter snapshots models into it) and put three thin shells on it. Grasshopper is the right first shell, but it is a poor place to review 300 changes, so it can't be the only one.
+Build one UI-free diff core (a plain .NET 8 library with no Rhino types; a separate Rhino adapter snapshots models into it) and put thin shells on it. Grasshopper is the shell: Model Diff runs the diff and is the review panel on the canvas, where people review the changes; the other components filter, draw and automate.
 
-*Architecture: inputs (two .3dm files / active doc vs last save / snapshot history) -> Diff core [Snapshot -> Match tables -> Match objects -> Compare -> Group + flag] -> DiffResult -> shells: Grasshopper components (v0), Rhino panel + conduit (v1), Headless on Rhino.Compute (later).*
+*Architecture: inputs (two .3dm files / active doc vs last save / snapshot history) -> Diff core [Snapshot -> Match tables -> Match objects -> Compare -> Group + flag] -> DiffResult -> shells: Grasshopper components (v0), Model Diff's panel on the GH canvas (v2), Headless on Rhino.Compute (later).*
 
 Any two inputs can be A and B. The core's result is plain data, so every shell shows the same answer.
 
@@ -47,15 +48,11 @@ Any two inputs can be A and B. The core's result is plain data, so every shell s
 | Shell | Phase | Who it serves | What it does |
 | --- | --- | --- | --- |
 | Grasshopper components | v0 | Computational designers | Automate diffs, filter results, run QA gates, bake, export reports |
-| Rhino plug-in: `DittoReview` command, review panel, viewport HUD | v1 | Modelers, PMs, reviewers | Browse, zoom to, review and sign off. No GH needed |
+| Model Diff as the review panel on the GH canvas | v2 | Modelers, PMs, reviewers | Diff, browse, zoom to and gate, in one component |
+| ~~Rhino plug-in: `DittoReview` command, docked panel, viewport HUD~~ | ~~v1a~~ | | Tried and dropped (2026-11-29), see Decisions |
 | Headless (Rhino.Compute) | Later | Teams, CI | Diff on every save, or in CI on each commit |
 
-**Packaging (decided 2026-11-28):** from v1, DittoHopper is mainly a Rhino plug-in. One Yak package ships two plug-ins on the same core:
-
-- `DittoHopper.rhp` holds the `DittoReview` command, the review panel and the viewport HUD. Most people review here.
-- `DittoHopper.gha` holds the Grasshopper components, which are for automation and QA gates. Open Review hands a result to the `.rhp`'s panel.
-
-The shared assemblies sit in one package folder, so both plug-ins load the same copy.
+**Packaging (decided 2026-11-29, replacing 2026-11-28's two plug-ins):** one Yak package, `dittohopper`, with one plug-in: `DittoHopper.Grasshopper.gha`, with the shared `DittoHopper.Core.dll` and `DittoHopper.Rhino.dll` beside it. There is no `.rhp`.
 
 **Why GH fits:** computational designers already work there. The diff is data, so added and moved objects feed filters, tags, bakes and reports. Rule-based QA ("fail if anything on `Structure::*` changed") falls out naturally. GH is also the fastest way to iterate on the matching logic.
 
@@ -211,7 +208,7 @@ Rule: a set needs a look when it is not yet marked intended, and it is either fl
 
 ## UX
 
-The output people want is a sentence like "Outside `Facade::*`, only 28 objects changed, in 3 sets", not 300 rows. The review UI gets there in three levels of detail: matrix → change sets → one object. Both surfaces (GH and the Rhino panel) use the same colors and the same evidence badges.
+The output people want is a sentence like "Outside `Facade::*`, only 28 objects changed, in 3 sets", not 300 rows. The review UI gets there in three levels of detail: matrix → change sets → one object. Every surface (the GH components and the Review panel) uses the same colors and the same evidence badges.
 
 **Colors:** added = green, removed = red (shown as a ghost), modified = amber, table events = blue, unchanged = grey.
 
@@ -227,41 +224,42 @@ The output people want is a sentence like "Outside `Facade::*`, only 28 objects 
 
 **Layer flow view.** A Sankey with A layers on the left and B layers on the right. Objects that stayed are faint bands; moves stand out; an unexpected move into `Default` is in the warning color. Untouched layers are collapsed. Clicking a band selects those objects in Rhino.
 
-**Viewport (Rhino panel, v1):**
+**Viewport (later; the Rhino panel that was to carry these was dropped):**
 
 - Color modes: *Status* (default), *By property* (one color per changed property), *Layer from → to* (fill = new layer color, halo = old layer color).
 - Layout modes: Overlay, Side by side, Swipe, Changes only. A's previous state can show as a ghost.
 - Unchanged objects draw in a dark slate (`#374151`): it must stay readable against Rhino's default grey background and against white.
 
-**Viewport HUD (v1, see [v1-review.html](mocks/v1-review.html)).** A `DisplayConduit` draws in 2D over the view. It is display-only, so every action lives in the panel.
+**No viewport HUD (decided 2026-11-29).** The v1a HUD (card, tags, nudge rings, strip; [v1-review.html](mocks/v1-review.html), superseded) was dropped with the plug-in. Words appear only in the panel; the viewport shows geometry: Diff Preview's colours, and Model Diff's focused row.
 
-- **Card (default, with tags):** A → B with units and tolerance; the summary sentence; counts as chips (needs a look, modified, added, removed, table events, unchanged); the gate result; review progress.
-- **Tags:** leader labels on each "needs a look" object and on the selected row. They follow the objects as the view orbits. A change too small to see (a tiny nudge) gets a ring.
-- **Strip:** one line of counts at the bottom, for small screens. The HUD can also be turned off.
+**Model Diff, the review panel (v2, see [v2-gh-panel.html](mocks/v2-gh-panel.html)).** Model Diff runs the diff and its body is the review panel (decided 2026-11-29: "the diff is the panel"; the separate Review and Assert Unchanged components were folded into it). On the DittoHopper tab's Diff panel: no grey capsule, the white card is the whole component (rounded, a thin neutral border, a faint shadow). Input grips sit on its left edge and output grips on its right, near the top; their names are drawn outside the card, just above each grip's line, so a wire doesn't strike through them. The border carries the state the capsule would: selected green, warning orange, error red (the message shows as a one-line strip under the header, the full text in its tooltip); a disabled component is faded, and "preview off" shows beside the title.
 
-**Review panel behavior:**
+- **Inputs:** *A*, a Snapshot or a .3dm path (read and cached like Snapshot's); *B*, a Snapshot, a path, or, with nothing connected, the open document, live (the shared `SnapshotSource`: the same cache, document watch and debounce as Snapshot: a live snapshot is taken again once edits have paused for 400 ms, each edit starting the pause again). A connected A or B that brings no model (a Snapshot of a missing file, say) is an error naming it: the result and preview go, Pass is False with a Gate, and B never falls back to the open document. A file is cached by its version, its length and last write time (`FileVersion`), as Grasshopper's own file components see it; *Settings*, optional; *Scope*, optional layer globs, "I meant to change", the one place for a scope; *Gate*, optional layer globs that must not change (`*` for the whole model). Scope and Gate are lists, one pattern per item; a comma is part of a layer name, never a separator. With several items on A or B, the first is used and a warning says so. Only the card and the names' own boxes pick the component; the canvas beside the card stays empty canvas, and a name's tooltip is its parameter's.
+- **Outputs:** *Result*, the whole diff (for Diff Filter and Diff Preview). *Changes*, the rows the filter chips show, as a result holding only their change sets and table events (the whole diff with every chip on). *Focus*, the focused row's geometry (B's, or A's for removed objects). *Pass*, the one verdict: true when the gate passes and the diff is current (not stale, judged as of the solution start; see Evaluation order), false when the gate fails or the diff is stale, no data without a Gate; its reasons are in the verdict line's tooltip. (Ok, which also needed every *Needs a look* row ticked, was removed with the ticks on 2026-11-29.) The added, removed and modified objects and the table events come from Diff Filter.
+- **Caching:** the diff is matched and compared (`ModelDiff.Match`) only when A, B or the settings change; Scope only flags and groups, so a new Scope re-flags the matched diff (`ModelDiff.Flag`) without matching again; a new Gate only re-checks the gate. Focus, chips, tabs and Compact never touch the diff. Tests count the computations.
+- **Compact:** right-click → Compact gives a small card with the verdict and "7 changes · 2 need a look", grips and names as normal; saved with the file. The full panel is the default.
+- **Panel:** the logo, title and A → B; the verdict line (PASS / FAIL / NO GATE / STALE badge, the gate and its first reason, and "2 need a look" on the right); the summary sentence; filter chips (Needs a look, Modified, Added, Removed, Events toggle rows; Unchanged shows its count); tabs Changes and Unchanged (identical objects per layer). Rows are grouped *Needs a look*, *Table events*, *In scope* (or *Changes*); causes first, objects second. Each row has a stripe in its kind's colour at the left padding, its name, a description of at most two lines (without the layer, which has its own column; a shape edit in a few words, "12 of 24 control points moved 700 mm in Z", with the per-point list in the card), flags and its layer. The focused row expands into a card: each property from → to, why it is flagged, "Matched by", and Zoom to and Select in Rhino. The footer shows "7 changes · 2 need a look", and Prev ▲ ▼ Next for the previous and next visible row.
+- **Interaction:** click a row to focus it, double-click to zoom to it. The mouse wheel zooms the canvas, so the list scrolls with its own scrollbar and ▲ ▼. Resize by dragging the bottom-right grip (default about 520 × 560 overall, minimum about 380 × 350); the size is saved. Hit regions are in canvas units, so clicks land at any canvas zoom. Below 60 % canvas zoom the panel draws only the verdict and the counts. A click expires only this component.
+- **Panel state:** the size, chips, tab, focus and Compact are saved in the .gh file (format 3; formats 1 and 2 also held ticks, which are ignored on read). The focus is kept by the row's identity (its event, or its kind, property and objects), so it survives a solve of the same change and a new Scope. The logic is Core's `PanelState`, unit tested. Resizing and Compact can be undone and mark the file modified; tab, chips, focus and scrolling are view state, saved with the next save without making the file dirty.
+- **One diff:** one Model Diff compares one A with one B, and outputs only for that one.
+- **Saved state** is read defensively: a missing, older, newer or corrupt chunk loads as defaults and never throws.
+- **Viewport:** the component's preview (it follows the preview toggle) draws only the focused row: bold in its kind's colour, and its A version as a thin dashed ghost. Diff Preview still colours everything.
+- **Zoom to** zooms the active view to the focused row. **Select in Rhino** works only when B is the open document (live); otherwise it says B is a file.
+- **Stale:** when B is the open document and it changes or closes after the diff (`DocumentChanges`), or the diff read a model newer than its solution's start (an edit made during the solution before Model Diff read B), or another document is now the open one that a live B reads, the verdict line says "Model changed since this diff" and Pass is false until a solve with a new diff. A stale diff never shows PASS. A True Pass expires the component by itself when B changes or closes, and is checked again when the definition loads, so a held result can't keep it True.
+- **Evaluation order (decided 2026-11-29):** Pass reflects the model as of the start of the solution that computed it, regardless of component order. At each top-level solution start Model Diff captures every document's change count, which documents are open and which have closed (`DocumentChanges.Capture`), and the open document; it judges Pass against that record, never by looking documents up later: a snapshot of B taken at another change count than the start's (older, or newer because an edit came during the solution) or of a document that wasn't open then is stale, and so is a live B of another document than the one open at the start. When a live B was read after such an edit, Model Diff asks for a follow-up solution, whose start includes the edit. In the same step, before any object is computed, a cached True Pass that the record outdates (an edit, a close, a document switch, even a document disposed without a close event), or a cached result whose A or B file has another version now, expires Model Diff and its downstream, so that solution recomputes it before anything reads it. Model Diff never changes its outputs during a solution: an edit made while one runs (a component writing to the model, even upstream of Model Diff) is picked up by the next solution, which the edit schedules. Outside a solution the edit expires Model Diff at once. The solution it asks for waits as long as the live Snapshot's debounce (400 ms), never less, so it doesn't make a live diff upstream rebuild sooner; pending checks are coalesced and re-checked just before they expire Model Diff. **Files follow Grasshopper's file semantics; the live document has the full guarantee (decided 2026-11-29).** With B the open document (nothing connected), Pass reflects the model as of the solution start and is never stale-True in a new solution, as above; document tracking starts when Grasshopper loads DittoHopper or the first DittoHopper component is added, so even the first solution's edits count. A file (A or B as a path, or a Snapshot of a file) is read when its component solves; a change on disk (its length or last write time) is noticed by a watcher on its folder (`FileWatch`: one per folder, shared by the components that read files there, released with the last of them; an error retires it until a component re-arms it, and its events are marshalled to the UI thread and debounced, never acting mid-solution) and by a metadata check at every solution start, and either expires the component that read it, so the next solution re-reads it; a Snapshot's expiry reaches Model Diff through the wire, and a Data Dam can still hold a revision. A file that changes during a solution (its length or time at the read differs from the solution start's) is picked up by an automatic follow-up solution: the component that read it (Snapshot, or Model Diff for a path in A or B) asks for one, which reads it again. A path read directly by Model Diff also makes that solution's result stale (Pass False); through a Snapshot, the verdict computed in that same solution may already reflect the newer file. A missing file stays watched and checked, so it is read again when it comes back. Follow-ups never chain: a solve that a component's own follow-up started never asks for another one, so there is at most one follow-up in a row per component, and with nothing changing outside, solutions schedule nothing. Any other solve (an input change, a refresh, a document event, the user) may ask again. A change made during a follow-up solution is caught by the event-driven paths: the document watch and its refresh, the folder watcher, and the solution-start check. Out of scope: a file written by an upstream component during the same solution (with or without a change to its length or time), including the first read of a path; the verdict of the solution in which a file changed reflecting the newer file (the follow-up settles it); a replacement that keeps the length and both timestamps; and a watcher event delivered late, racing a solution (the next solution's check catches it). Every way into a definition keeps the solution-start record: a component listens to its definition's solution start and end from when it is added (a new component, an undone delete, an opened file) or moved there (a paste, an inserted user object), and a live B in a solution without a start record for the component fails closed (STALE, Pass False) after its one follow-up. `DocumentChanges` forgets documents once they are gone (their counts, settings and close markers), so a capture costs as much as the open documents. The document watches (Model Diff's, and its snapshot source's) exist only while there is a live result and the definition is loaded: they end when A clears, even with the solver off, they never start while the definition is unloaded or closing, and a pending refresh checks again that the component is still in that definition, loaded and unlocked before it acts.
+- **Empty A:** the verdict, outputs and preview of the last diff go; the chips and focus stay for when it comes back. The preview draws nothing while the component's preview is off.
+- **Later: approval / sign-off review.** Ticks (and Ok, which needed every *Needs a look* row ticked) were removed on 2026-11-29 so that approval and sign-off can be designed as a whole. The tick design is at commit 165a13d, in `ReviewChecklist` and its tests: each tick acknowledged a row's members (each object of a change set with its kind of change and property, or the table event) with a fingerprint built from the snapshots' structured values (geometry hash and representation, transforms, attributes, table entries, the change's from → to, the geometry verdict); every field and list item a length-prefixed part, so values can't collide by concatenation; a change with a root cause (a nested block edited inside) carried that event's fingerprint; blocks hashed through every reachable definition at any depth, cycles marked; and per-member acknowledgements, so a Scope that splits or joins rows keeps the ticks. Lessons from Sol's reviews: a tick must clear when its change becomes a different one (an added object edited in place, a move of another distance), not only when the row's text changes; display text is not a fingerprint; a stale hit region must never tick the row now under it; and the verdict a tick feeds must be judged as of the solution start, like Pass.
 
-- **Header:** A → B (each side is a file, or the document live or as last saved), Scope, Gate, and the summary sentence.
-- **Tabs:** Changes, Layers (the matrix) and Unchanged. Unchanged lists what was checked and found identical, per layer, so a quiet result can be trusted.
-- Changes are grouped as *Needs a look*, then *Table events*, then *In scope* (or *Changes* when no scope is set).
-- Hovering a row highlights its objects; selecting a row dims everything else and shows the object card.
-- Causes first, objects second. Table events sit at the top and expand to their objects.
-- Review is a to-do list. Rows can be ticked off, and that state is saved with the DiffResult, so a team can sign off "v12 → v13".
-- Confidence is always visible as a badge. Fuzzy pairs get an Unlink button.
-- Keyboard: J and K move to the next and previous row; Space marks it reviewed.
-
-**Grasshopper components (v0):**
+**Grasshopper components (v2):**
 
 | Component | Inputs | Outputs | Notes |
 | --- | --- | --- | --- |
-| Snapshot | Source (file path or active doc), Layers filter | Snap | Cached per file version, so a slider downstream doesn't re-read the 3dm |
-| Diff Settings | Key (stable-key name), Tol (default auto), Ignore (property toggles) | Cfg |  |
-| Model Diff | A, B, Cfg | Added, Removed, Modified, Events, Result | Outputs plain GH geometry and attributes |
-| Diff Filter | Result, Kind (e.g. moved), Layer glob | Objects, Info |  |
+| Snapshot | Source (file path or active doc), Layers filter, Saved | Snapshot | Cached per file version; for a Layers filter, the last save, or a snapshot held back |
+| Diff Settings | Key (stable-key name), Tolerance (default auto), Ignore (property toggles) | Settings | Scope moved to Model Diff |
+| Model Diff | A, B, Settings, Scope, Gate | Result, Changes, Focus, Pass | The diff and the review panel (above). Replaces the earlier Model Diff, Review and Assert Unchanged |
+| Diff Filter | Result, Kind (e.g. moved, added), Layer glob | Objects, Info, Events | The objects by kind, and the table events |
 | Diff Preview | Result, Ghost A | None (viewport preview) | Status colors |
-| Assert Unchanged | Result, Layers glob | Pass, Why | A QA gate; can run headless |
-| Stamp IDs | Objects, Key | Objects | Opt-in; writes `diff:uid` |
-| Open Review | Result | None | Sends the result to the Rhino panel |
+| Stamp IDs | Objects, Key, Run | Objects | Opt-in utility; writes `diff:uid` |
 
 ## Data model
 
@@ -400,11 +398,15 @@ The building blocks are in RhinoCommon. Rigid-transform fitting, sequence diffs 
 | Stamp IDs | Manual only, when the user runs the command or component | Decided |
 | Rhino target | Rhino 8.20+ on .NET 8 only (replaces the earlier net48 + net7 plan) | Decided |
 | Worksessions, linked blocks, referenced files | Not in v1; skipped and noted in the result header | Decided |
-| Object join and split | v0 and v1 report removed + added; v2 links them ("split into 3", "joined from 4") | Decided |
+| Object join and split | Reported as removed + added for now; a later version links them ("split into 3", "joined from 4") | Decided |
 | Restore from A with a missing layer or block | Recreate the layer or block from A, and list what was recreated | Decided |
 | Detector thresholds | Keep the starting values (lone deletion ≤ 3 objects, mass change ≥ 3 layers); tune on real files | Decided |
-| Platform | UI-free core; GH components v0; from v1 mainly a Rhino plug-in (`.rhp`: command, panel, HUD), with the GH components in the same Yak package; headless later | Decided |
-| Viewport HUD | Card + tags by default; Strip and Off as options; display-only | Decided |
+| Platform | UI-free core; GH components v0; ~~from v1 mainly a Rhino plug-in (`.rhp`: command, panel, HUD)~~ superseded 2026-11-29: Grasshopper first, see the next row; headless later | Decided |
+| No ticks for now (2026-11-29) | The owner removed ticks: approval and sign-off will be designed later, as a whole. Ok goes with them; Pass is the one verdict (the gate, and false when stale); Changes is the visible rows. See "Later: approval / sign-off review" under UX | Decided |
+| The diff is the panel (2026-11-29) | "I don't see the benefit of separating the panel from the diff runner": Model Diff runs the diff and is the review panel; Review and Assert Unchanged are folded into it (Pass replaces Assert Unchanged), Scope moves from Diff Settings to Model Diff, and Model Diff takes paths and the open document directly. Five components plus the Stamp IDs utility. Breaking: new GUID, the old ones retired (none was published) | Decided |
+| Grasshopper first (2026-11-29) | The owner tried the v1a Rhino plug-in (PR #9: `DittoReview`, the docked panel, the viewport HUD) and didn't enjoy it. Dropped: the `.rhp`, the HUD, `ReviewHub` and Open Review. The review panel is the Review component on the GH canvas (since folded into Model Diff, see the row above). Supersedes the 2026-11-28 decision that v1 is mainly a Rhino plug-in | Decided |
+| Viewport HUD | ~~Card + tags by default; Strip and Off as options~~ Dropped 2026-11-29: no text or HUD in the viewport | Decided |
+| Privacy | Works fully offline: no network code, no telemetry, never reads who the user is. The panel's state lives only in the .gh file. A plain test guards the shipped assemblies | Decided |
 | Object matching | Five-pass cascade, each pair with `matchedBy` and confidence | Proposed |
 | Geometry classification | Six-level ladder, steps 2–5 only on hash-differing pairs | Proposed |
 
@@ -416,15 +418,10 @@ None right now. The owner answered the seven earlier questions on 2026-11-27; th
 
 1. **v0a, core and fixtures.** Snapshot, table diff, matching passes 1–3, property compare, ladder steps 1–3, change sets, JSON output. Gate: the fixture suite passes, and noise is measured on two or three real project revisions.
 2. **v0, Grasshopper.** The components in the UX table, matching passes 4–5, ladder steps 4–5, detectors. Gate: the owner uses it on a real revision and trusts the result.
-3. **v1a, Rhino plug-in.** `DittoHopper.rhp` in the same Yak package. It adds:
-   - the `DittoReview` command: the document vs its last save, or vs a file;
-   - the review panel with the Changes and Unchanged tabs, the object card, and J/K navigation;
-   - the HUD: card, tags, nudge ring and strip;
-   - status colours and the ghost drawn by the plug-in's conduit;
-   - zoom to and select in Rhino;
-   - an Open Review component in GH.
-4. **v1b, review state.** The Layers matrix tab; ticks, "intended" and sign-off saved with the result; Restore from A; the layer flow view; the other viewport modes.
-5. **Later.** Snapshot history sidecar, headless runs on Rhino.Compute or CI, per-face Brep matching, object join and split detection (v2), then worksessions, linked blocks and referenced files.
+3. ~~**v1a, Rhino plug-in.**~~ Built (PR #9), tried by the owner and dropped on 2026-11-29. Its presentation model (Core's `Review`), the gate, `DiffScene` and `DocumentChanges` carried over.
+4. **v2, the diff is the panel (0.2.0-beta.2).** Model Diff as the review panel on the GH canvas, as specified under UX: grouped rows, chips, card, the panel's state saved in the .gh file, Result / Changes / Focus / Pass, Compact, the focused row in the viewport, stale detection.
+5. **v2b, review state.** The Layers matrix tab; approval and sign-off of a review (see "Later: approval / sign-off review"), "intended"; Restore from A; the layer flow view; the other viewport modes.
+6. **Later.** Snapshot history sidecar, headless runs on Rhino.Compute or CI, per-face Brep matching, object join and split detection, then worksessions, linked blocks and referenced files.
 
 ## Test plan
 
@@ -455,8 +452,9 @@ Interactive HTML mocks from the design session. Open them in a browser:
 - [p1-gh-fit.html](mocks/p1-gh-fit.html): GH fit and architecture
 - [p2-matching.html](mocks/p2-matching.html): GUID vs cascade demo
 - [p3-layers.html](mocks/p3-layers.html): layer mapping and root causes
-- [p4-ui.html](mocks/p4-ui.html): GH definition and Rhino review panel
+- [p4-ui.html](mocks/p4-ui.html): GH definition and Rhino review panel. **Superseded 2026-11-29**: its Open Review and Rhino panel were dropped; see v2-gh-panel
 - [p5-props-a.html](mocks/p5-props-a.html): scope, matrix and change sets
 - [p5-props-b.html](mocks/p5-props-b.html): object cards, layer flow, viewport modes, detectors
 - [p6-geometry.html](mocks/p6-geometry.html): geometry ladder and examples
-- [v1-review.html](mocks/v1-review.html): v1 review panel and viewport HUD, using real output from a generated revision (added 2026-11-28; supersedes panel B of p4-ui)
+- [v1-review.html](mocks/v1-review.html): v1 review panel and viewport HUD, using real output from a generated revision (added 2026-11-28; supersedes panel B of p4-ui). **Superseded 2026-11-29** by v2-gh-panel
+- [v2-gh-panel.html](mocks/v2-gh-panel.html): Model Diff as the review panel on the Grasshopper canvas (a path into A, B empty), with the viewport, Compact and zoomed-out states (added 2026-11-29; the current UI)

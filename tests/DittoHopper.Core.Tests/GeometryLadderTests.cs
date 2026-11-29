@@ -218,6 +218,33 @@ public class GeometryLadderTests
         Assert.Equal(new PropertyChange(PropertyKind.Geometry, null, null, "edited"), Assert.Single(r.ChangeSets).Change);
     }
 
+    /// <summary>
+    /// A row reads the summary: points that moved together as one move ("moved 50 mm in Z"), otherwise how far the
+    /// farthest went. The card keeps the per-point list (capped), from the full detail.
+    /// </summary>
+    [Fact]
+    public void Step4_ARowSummarisesTheEditAndTheCardListsThePoints()
+    {
+        var (a, b, ids) = Edited(2);
+        var square = Corners;
+        var together = With(With(square, 0, new Vec3(0, 0, 700)), 1, new Vec3(0, 0, 700));
+        var apart = With(With(square, 0, new Vec3(0, 0, 700)), 2, new Vec3(0, 0, 50));
+        var g = new FakeGeometry();
+        g.Arrays[ids[0]] = new StructureArrays(square, together, true, false, PointOrder.Fixed);
+        g.Arrays[ids[1]] = new StructureArrays(square, apart, true, false, PointOrder.Fixed);
+
+        var r = ModelDiff.Diff(a.Build(), b.Build(), geometry: g);
+        var first = r.Geometry.Single(x => x.A == ids[0]);
+        var second = r.Geometry.Single(x => x.A == ids[1]);
+        Assert.Equal("2 of 4 control points moved 700 mm in Z", first.Summary);
+        Assert.Equal("2 of 4 control points moved: #0 by 700 mm, #1 by 700 mm", first.Detail);
+        Assert.Equal("2 of 4 control points moved, up to 700 mm", second.Summary);
+
+        var change = new PropertyChange(PropertyKind.Geometry, null, null, "edited");
+        Assert.Equal("edited: 2 of 4 control points moved 700 mm in Z", Describe.Change(change, first));
+        Assert.Equal("edited: " + first.Detail, Describe.Change(change, first, full: true));
+    }
+
     [Fact]
     public void Step4_AMovedSeamAndAFlipAreUndoneBeforeComparingIndices()
     {

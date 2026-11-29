@@ -54,6 +54,7 @@ internal static class GeometryEdits
                         {
                             Level = GeometryLevel.Edited,
                             Detail = Note(best.Note, RigidFit.Describe(best.Motion, units, tol) + ", then " + Listing(residual, n, what, units, tol)),
+                            Summary = Note(best.Note, RigidFit.Describe(best.Motion, units, tol) + ", then " + Summarise(residual, n, what, units, tol)),
                             Rigid = GeometryLadder.Round(best.Motion, tol),
                             MaxDeviation = GeometryLadder.Round(residual.Max(m => m.Distance), tol),
                             MovedIndices = [.. residual.Select(m => m.Index)],
@@ -64,6 +65,7 @@ internal static class GeometryEdits
             {
                 Level = GeometryLevel.Edited,
                 Detail = Note(note, Listing(moved, n, what, units, tol)),
+                Summary = Note(note, Summarise(moved, n, what, units, tol)),
                 MaxDeviation = GeometryLadder.Round(moved.Max(m => m.Distance), tol),
                 MovedIndices = [.. moved.Select(m => m.Index)],
             };
@@ -75,12 +77,19 @@ internal static class GeometryEdits
             var parts = new List<string>();
             if (diff.Inserted > 0) parts.Add($"{diff.Inserted} inserted");
             if (diff.Removed > 0) parts.Add($"{diff.Removed} removed");
-            if (diff.Moved.Count > 0) parts.Add($"{diff.Moved.Count} moved ({Indexed(diff.Moved, units, tol)})");
+            var brief = new List<string>(parts);
+            if (diff.Moved.Count > 0)
+            {
+                parts.Add($"{diff.Moved.Count} moved ({Indexed(diff.Moved, units, tol)})");
+                brief.Add($"{diff.Moved.Count} moved (up to {RigidFit.Length(diff.Moved.Max(m => m.Distance), units, tol)})");
+            }
             parts.Add($"{diff.Untouched} untouched");
+            brief.Add($"{diff.Untouched} untouched");
             return change with
             {
                 Level = GeometryLevel.Edited,
                 Detail = Note(diff.Note, "vertices: " + string.Join(", ", parts)),
+                Summary = Note(diff.Note, "vertices: " + string.Join(", ", brief)),
                 MaxDeviation = diff.Moved.Count > 0 ? GeometryLadder.Round(diff.Moved.Max(m => m.Distance), tol) : null,
                 MovedIndices = [.. diff.Moved.Select(m => m.Index)],
             };
@@ -146,7 +155,8 @@ internal static class GeometryEdits
         return broke;
     }
 
-    private readonly record struct MovedPoint(int Index, double Distance);
+    /// <summary>A point that moved: its index, how far, and by what (B less A, after any rigid part).</summary>
+    private readonly record struct MovedPoint(int Index, double Distance, Vec3 Delta);
 
     /// <summary>Indices whose points are more than <paramref name="tol"/> apart, after moving A's by <paramref name="move"/>.</summary>
     private static List<MovedPoint> MovedPoints(IReadOnlyList<Vec3> a, IReadOnlyList<Vec3> b, double tol, Xform? move)
@@ -154,8 +164,9 @@ internal static class GeometryEdits
         var moved = new List<MovedPoint>();
         for (int i = 0; i < a.Count; i++)
         {
-            double d = Vec3.Distance(move is null ? a[i] : move.Apply(a[i]), b[i]);
-            if (d > tol) moved.Add(new MovedPoint(i, d));
+            var from = move is null ? a[i] : move.Apply(a[i]);
+            double d = Vec3.Distance(from, b[i]);
+            if (d > tol) moved.Add(new MovedPoint(i, d, b[i] - from));
         }
         return moved;
     }
@@ -255,7 +266,7 @@ internal static class GeometryEdits
         {
             int paired = Math.Min(gapA.Count, gapB.Count);
             for (int k = 0; k < paired; k++)
-                moved.Add(new MovedPoint(gapA[k], Vec3.Distance(a[gapA[k]], b[gapB[k]])));
+                moved.Add(new MovedPoint(gapA[k], Vec3.Distance(a[gapA[k]], b[gapB[k]]), b[gapB[k]] - a[gapA[k]]));
             removed += gapA.Count - paired;
             inserted += gapB.Count - paired;
             gapA.Clear();
@@ -289,6 +300,19 @@ internal static class GeometryEdits
 
     private static string Listing(List<MovedPoint> moved, int total, string what, UnitSystem units, double tol) =>
         $"{moved.Count} of {total} {what} moved: {Indexed(moved, units, tol)}";
+
+    /// <summary>
+    /// The edit in a few words: "12 of 24 control points moved 700 mm in Z" when every moved point moved by the same
+    /// vector (within the tolerance), else "12 of 24 control points moved, up to 700 mm".
+    /// </summary>
+    private static string Summarise(List<MovedPoint> moved, int total, string what, UnitSystem units, double tol)
+    {
+        var first = moved[0].Delta;
+        bool together = moved.All(m => Vec3.Distance(m.Delta, first) <= tol);
+        return together
+            ? $"{moved.Count} of {total} {what} {RigidFit.Describe(Xform.Translation(first.X, first.Y, first.Z), units, tol)}"
+            : $"{moved.Count} of {total} {what} moved, up to {RigidFit.Length(moved.Max(m => m.Distance), units, tol)}";
+    }
 
     /// <summary>"#2 by 50 mm, #5 by 3 mm", the first few by index, then how many more.</summary>
     private static string Indexed(IReadOnlyList<MovedPoint> moved, UnitSystem units, double tol)

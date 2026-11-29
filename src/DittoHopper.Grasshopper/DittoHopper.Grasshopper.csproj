@@ -13,5 +13,7 @@
     <PackageReference Include="Grasshopper" Version="$(RhinoApiVersion)" ExcludeAssets="runtime" />
     <PackageReference Include="RhinoCommon" Version="$(RhinoApiVersion)" ExcludeAssets="runtime" />
     <Reference Update="Grasshopper;GH_IO;RhinoCommon"><Private>false</Private></Reference>
+    <!-- Test hooks: a clock for the debounce, and file-version state. -->
+    <InternalsVisibleTo Include="DittoHopper.Grasshopper.Tests" />
   </ItemGroup>
 </Project>

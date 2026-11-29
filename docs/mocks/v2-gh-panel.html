@@ -1,0 +1,267 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>DittoHopper — Model Diff, the review panel on the Grasshopper canvas (mock)</title>
+<style>
+  :root {
+    --canvas: #d4d4d4; --grid: #c9c9c9; --comp: #c6c6c6; --comp-edge: #3a3a3a; --wire: #4a4a4a;
+    --ink: #1f2328; --muted: #6b7280; --line: #d9dce1; --paper: #fbfbfa;
+    --mod: #e8a33d; --add: #2e9e5b; --rem: #d0453a; --evt: #4b7bd8; --unch: #9ca3af; --look: #b45309;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 13px/1.35 "Segoe UI", system-ui, sans-serif; color: var(--ink); }
+  .page-wrap { width: 1060px; zoom: var(--fit, 1); }
+  @media (max-width: 1100px) { .page-wrap { --fit: 0.67; } }
+  header.page { padding: 0 0 8px; }
+  header.page h1 { margin: 0 0 4px; font-size: 18px; }
+  header.page p { margin: 0; color: var(--muted); max-width: 980px; }
+  .stage { display: flex; flex-direction: column; gap: 14px; }
+  .canvas {
+    position: relative; width: 1060px; height: 640px; border: 1px solid #a9a9a9; border-radius: 4px; overflow: hidden;
+    background-color: var(--canvas);
+    background-image: linear-gradient(var(--grid) 1px, transparent 1px), linear-gradient(90deg, var(--grid) 1px, transparent 1px);
+    background-size: 24px 24px;
+  }
+  .canvas > .tag { position: absolute; left: 10px; top: 8px; font-size: 11px; color: #555; }
+  svg.wires { position: absolute; inset: 0; pointer-events: none; }
+  /* Grasshopper-like components */
+  .gh { position: absolute; background: var(--comp); border: 1.5px solid var(--comp-edge); border-radius: 6px; display: flex; font-size: 11px; box-shadow: 0 1px 0 rgba(0,0,0,.15); }
+  .gh .io { display: flex; flex-direction: column; justify-content: space-around; padding: 4px 5px; gap: 3px; }
+  .gh .io.r { text-align: right; }
+  .gh .mid { background: #4c4c4c; color: #fff; writing-mode: vertical-rl; transform: rotate(180deg); text-align: center; padding: 4px 3px; font-weight: 600; letter-spacing: .3px; }
+  .ghpanel { position: absolute; background: #fffbe0; border: 1.5px solid var(--comp-edge); padding: 4px 6px; font: 11px Consolas, monospace; }
+
+  /* The review panel component */
+  /* No component capsule: the card is the whole component. Grips sit on its edges; names are outside, just above each grip's line. */
+  .review { position: absolute; left: 500px; top: 54px; width: 466px; height: 548px; display: flex; }
+  .review .io { position: absolute; top: 0; display: flex; flex-direction: column; font-size: 10.5px; color: #373a40; }
+  .review .io span { position: relative; height: 26px; line-height: 14px; white-space: nowrap; }
+  .review .io span::after { content: ""; position: absolute; top: 15px; width: 7px; height: 7px; border-radius: 50%; background: #fff; border: 1px solid #3c3c3c; }
+  .review .io.l { right: 100%; padding-top: 36px; text-align: right; }
+  .review .io.l span { padding-right: 7px; }
+  .review .io.l span::after { right: -4.5px; }
+  .review .io.r { left: 100%; padding-top: 36px; }
+  .review .io.r span { padding-left: 7px; }
+  .review .io.r span::after { left: -4.5px; }
+  .review .body { flex: 1; background: var(--paper); border: 1px solid #b4b8bf; border-radius: 7px; box-shadow: 0 2px 2px rgba(0,0,0,.11); display: flex; flex-direction: column; overflow: hidden; position: relative; }
+  .review.selected .body { border: 2px solid #8ed14a; }
+  .review.warning .body { border: 2px solid #f39c12; }
+  .grip { position: absolute; right: 1px; bottom: 1px; width: 12px; height: 12px; background: linear-gradient(135deg, transparent 50%, #8b8b8b 50%, #8b8b8b 60%, transparent 60%, transparent 72%, #8b8b8b 72%, #8b8b8b 82%, transparent 82%); }
+  .hd { padding: 8px 10px 6px; border-bottom: 1px solid var(--line); }
+  .hd .title { display: flex; align-items: center; gap: 7px; font-weight: 600; }
+  .hd .title .logo { width: 16px; height: 16px; }
+  .hd .title .src { margin-left: auto; font-weight: 400; color: var(--muted); font-size: 11px; }
+  .verdict { display: flex; gap: 8px; align-items: center; margin-top: 6px; font-size: 12px; }
+  .badge { font-weight: 700; font-size: 11px; padding: 1px 7px; border-radius: 9px; color: #fff; }
+  .badge.fail { background: var(--rem); } .badge.pass { background: var(--add); }
+  .verdict code, .sum code { background: #eef0f3; padding: 0 4px; border-radius: 3px; font-size: 11px; }
+  .sum { margin-top: 5px; font-size: 12px; color: #374151; }
+  .chips { display: flex; flex-wrap: wrap; gap: 5px; padding: 7px 10px; border-bottom: 1px solid var(--line); }
+  .chip { border: 1px solid var(--line); border-radius: 11px; padding: 1px 8px 1px 6px; font-size: 11px; display: flex; gap: 5px; align-items: center; cursor: pointer; background: #fff; user-select: none; }
+  .chip i { width: 8px; height: 8px; border-radius: 50%; display: inline-block; }
+  .chip.off { opacity: .45; }
+  .chip b { font-weight: 600; }
+  .tabs { display: flex; gap: 2px; padding: 0 8px; border-bottom: 1px solid var(--line); }
+  .tabs button { border: 0; background: none; padding: 5px 8px; font: inherit; font-size: 12px; color: var(--muted); border-bottom: 2px solid transparent; cursor: pointer; }
+  .tabs button.on { color: var(--ink); border-bottom-color: var(--ink); font-weight: 600; }
+  .tabs em { font-style: normal; font-size: 10px; background: #eef0f3; border-radius: 7px; padding: 0 5px; margin-left: 4px; }
+  .list { flex: 1; overflow: hidden; position: relative; }
+  .scroll { position: absolute; right: 2px; top: 4px; width: 5px; height: 46%; border-radius: 3px; background: #c4c8ce; }
+  .grp { padding: 6px 10px 2px; font-size: 10.5px; text-transform: uppercase; letter-spacing: .5px; color: var(--muted); display: flex; gap: 6px; }
+  .grp.look { color: var(--look); }
+  .row { display: grid; grid-template-columns: 4px 1fr auto; gap: 8px; align-items: start; padding: 5px 12px 5px 10px; cursor: pointer; border-left: 0; }
+  .row:hover { background: #f1f3f5; }
+  .row.sel { background: #fff4df; }
+  .stripe { width: 4px; border-radius: 2px; align-self: stretch; }
+  .row .nm { font-weight: 600; font-size: 12px; }
+  .row .ds { font-size: 11.5px; color: #4b5563; }
+  .row .fl { display: flex; gap: 4px; margin-top: 2px; flex-wrap: wrap; }
+  .row .fl span { font-size: 10px; border-radius: 3px; padding: 0 4px; background: #fdecd3; color: #8a4b08; }
+  .row .ly { font-size: 10.5px; color: var(--muted); white-space: nowrap; margin-top: 2px; }
+  .card { margin: 0 10px 6px 33px; padding: 6px 8px; border: 1px solid #f0d9ae; background: #fffaf0; border-radius: 4px; font-size: 11.5px; }
+  .card table { border-collapse: collapse; width: 100%; }
+  .card td { padding: 1px 4px 1px 0; vertical-align: top; }
+  .card td.p { color: var(--muted); width: 90px; }
+  .card .from { color: #9b2c2c; text-decoration: line-through; text-decoration-color: rgba(155,44,44,.45); }
+  .card .to { color: #1d6b3f; }
+  .card .acts { display: flex; gap: 6px; margin-top: 5px; }
+  .card .acts span { font-size: 10.5px; border: 1px solid #d8c59e; border-radius: 3px; padding: 0 6px; background: #fff; }
+  .card .meta { color: var(--muted); font-size: 10.5px; margin-top: 3px; }
+  .ft { border-top: 1px solid var(--line); padding: 5px 10px; font-size: 11px; color: var(--muted); display: flex; gap: 10px; align-items: center; }
+  .ft .nav span { border: 1px solid var(--line); border-radius: 3px; padding: 0 5px; background: #fff; color: var(--ink); margin-left: 3px; }
+
+  /* side column */
+  .side { width: 1060px; display: grid; grid-template-columns: 1.15fr 1fr 1fr; gap: 14px; align-items: start; }
+  .box { background: #fff; border: 1px solid #d5d8dc; border-radius: 6px; padding: 10px 12px; }
+  .box h3 { margin: 0 0 6px; font-size: 13px; }
+  .box ul { margin: 0; padding-left: 17px; } .box li { margin: 3px 0; }
+  .vp { position: relative; height: 210px; background: linear-gradient(#a5abb2, #9da3aa); border-radius: 4px; overflow: hidden; }
+  .vp .lbl { position: absolute; left: 6px; top: 4px; font-size: 10.5px; color: #222; }
+  .zoomed { position: relative; height: 112px; background-color: var(--canvas); background-image: linear-gradient(var(--grid) 1px, transparent 1px), linear-gradient(90deg, var(--grid) 1px, transparent 1px); background-size: 12px 12px; border-radius: 4px; }
+  .mini { position: absolute; left: 70px; top: 18px; width: 200px; height: 76px; }
+  .mini .in { background: var(--paper); border: 1px solid #b4b8bf; border-radius: 6px; box-shadow: 0 2px 2px rgba(0,0,0,.11); height: 100%; padding: 4px 8px; font-size: 11px; }
+  .mini .big { font-size: 15px; font-weight: 700; }
+  .unch .row { grid-template-columns: 1fr auto; }
+</style>
+</head>
+<body>
+<div class="page-wrap">
+<header class="page">
+  <h1>Model Diff, the review panel on the Grasshopper canvas: mock</h1>
+  <p>No Rhino plug-in, no viewport overlay. The diff is the panel: <b>Model Diff</b> runs the diff and is the panel. The minimal setup is a Panel holding a .3dm path, wired into A, with B empty for the open document (live). It is a Grasshopper component that is the panel: no grey capsule around it, grips on the card's edges, parameter names outside it. Its border shows the state the capsule would (selected green, warning orange, error red; faded when disabled). You drag it larger or smaller like a Panel. Its list is live: click a row and the object lights up in the Rhino viewport. Changes passes on the rows the chips show; Pass is the gate's verdict, false when the model changed since the diff. <i>Click the chips, tabs and rows; the mock is interactive.</i></p>
+</header>
+
+<div class="stage">
+  <div class="canvas" id="canvas">
+    <div class="tag">Grasshopper canvas · DittoHopper tab</div>
+    <svg class="wires" width="1060" height="640">
+      <path d="M236 110 C 380 110, 400 110, 500 110" stroke="#4a4a4a" stroke-width="2.2" fill="none"/>
+      <path d="M150 430 C 330 430, 400 188, 500 188" stroke="#4a4a4a" stroke-width="1.6" fill="none"/>
+      <path d="M150 500 C 330 500, 400 214, 500 214" stroke="#4a4a4a" stroke-width="1.6" fill="none"/>
+      <path d="M966 110 C 1000 110, 1010 110, 1040 110" stroke="#4a4a4a" stroke-width="2" fill="none"/>
+      <path d="M966 110 C 1040 110, 940 590, 1000 590" stroke="#4a4a4a" stroke-width="1.6" fill="none" opacity=".55"/>
+    </svg>
+
+    <div class="ghpanel" style="left:14px;top:100px;white-space:nowrap;">C:\Projects\Tower\tower-rev12.3dm</div>
+    <div style="position:absolute;left:14px;top:128px;font-size:10.5px;color:#444">A: a path (or a Snapshot). B empty: this document, live.</div>
+
+    <div class="ghpanel" style="left:60px;top:418px;">Facade::*</div>
+    <div class="ghpanel" style="left:60px;top:488px;">Structure::*</div>
+
+    <div class="gh" style="left:1000px;top:568px;height:46px;">
+      <div class="io"><span>D</span><span>F</span></div><div class="mid">Preview</div>
+    </div>
+    <div style="position:absolute;left:640px;top:620px;font-size:10.5px;color:#444">Diff Preview on Result: colours every object; the focused row draws on top.</div>
+
+    <!-- Model Diff: the diff is the panel -->
+    <div class="review" id="review">
+      <div class="io l"><span>A</span><span>B</span><span>Settings</span><span>Scope</span><span>Gate</span></div>
+      <div class="body">
+        <div class="hd">
+          <div class="title">
+            <svg class="logo" viewBox="0 0 64 64"><rect width="64" height="64" rx="14" fill="#262a30"/><line x1="40.5" y1="27" x2="34.5" y2="47" stroke="#9ca3af" stroke-opacity=".4" stroke-width="10" stroke-linecap="round"/><line x1="24.5" y1="27" x2="18.5" y2="47" stroke="#f3f4f6" stroke-width="10" stroke-linecap="round"/><line x1="45.5" y1="17" x2="39.5" y2="37" stroke="#e8a33d" stroke-width="10" stroke-linecap="round"/></svg>
+            Model Diff
+            <span class="src">rev12.3dm → this document</span>
+          </div>
+          <div class="verdict" id="verdict"></div>
+          <div class="sum">Outside <code>Facade::*</code>, <b>2 objects changed</b>. 3 layers untouched. 37 of 42 objects identical.</div>
+        </div>
+        <div class="chips" id="chips"></div>
+        <div class="tabs" id="tabs">
+          <button data-t="changes" class="on">Changes<em id="nchg">7</em></button>
+          <button data-t="unchanged">Unchanged<em>37</em></button>
+        </div>
+        <div class="list" id="list"><div class="scroll"></div></div>
+        <div class="ft">
+          <span id="prog">7 changes · 2 need a look</span>
+          <span class="nav" style="margin-left:auto">Prev <span>▲</span><span>▼</span> Next</span>
+        </div>
+        <div class="grip" title="drag to resize"></div>
+      </div>
+      <div class="io r"><span>Result</span><span>Changes</span><span>Focus</span><span>Pass</span></div>
+    </div>
+    <div class="ghpanel" style="left:984px;top:206px;width:72px;font-size:10px;">Pass: the gate; false when stale</div>
+  </div>
+
+  <div class="side">
+    <div class="box">
+      <h3>Rhino viewport (no overlay)</h3>
+      <div class="vp">
+        <span class="lbl">Perspective</span>
+        <svg width="100%" height="100%" viewBox="0 0 340 210">
+          <g stroke="#374151" stroke-width="1" fill="none" opacity=".75">
+            <rect x="40" y="60" width="40" height="110"/><rect x="85" y="60" width="40" height="110"/>
+            <rect x="175" y="60" width="40" height="110"/><rect x="220" y="60" width="40" height="110"/><rect x="265" y="60" width="40" height="110"/>
+          </g>
+          <rect x="130" y="35" width="40" height="135" fill="rgba(232,163,61,.25)" stroke="#e8a33d" stroke-width="3"/>
+          <rect x="130" y="60" width="40" height="110" fill="none" stroke="#d0453a" stroke-width="1" stroke-dasharray="4 3"/>
+        </svg>
+      </div>
+      <ul style="margin-top:8px">
+        <li>The focused row draws bold in its colour. Its A version is drawn as a dashed ghost, so you see the change, not only the new object.</li>
+        <li>Everything else stays as Diff Preview draws it. With no Preview component, only the focused row is drawn.</li>
+        <li>No card, tags or strip in the viewport. Words only appear in the panel.</li>
+      </ul>
+    </div>
+    <div class="box">
+      <h3>Zoomed out on the canvas</h3>
+      <div class="zoomed"><div class="mini"><div class="in"><div class="big">FAIL <span style="color:#6b7280;font-weight:400;font-size:11px">Structure::*</span></div>7 changes · 2 need a look</div></div></div>
+      <p style="margin:6px 0 0;color:#6b7280">Below about 60% canvas zoom the panel draws just the verdict and counts (the same frameless card; the parameter names are left out), so a big definition stays readable.</p>
+    </div>
+    <div class="box">
+      <h3>Inputs and outputs</h3>
+      <ul>
+        <li><b>A</b> a .3dm path or a Snapshot · <b>B</b> the same, or empty for this document (live) · <b>Settings</b> · <b>Scope</b> · <b>Gate</b> (layer globs, optional).</li>
+        <li><b>Result</b> the whole diff, for Diff Filter (objects by kind, and table events) and Diff Preview.</li>
+        <li><b>Changes</b> the rows the chips show (Diff Filter takes them).</li>
+        <li><b>Focus</b> geometry of the focused row, for your own preview or Bake.</li>
+        <li><b>Pass</b> true when the gate passes and the diff is current; false when it fails or the model changed since (stale); no data without a Gate. Use it to gate a Bake or Data Dam.</li>
+        <li>Right-click → <b>Compact</b> for a small card: the verdict and "7 changes · 2 need a look". No ticks for now: approval and sign-off come later.</li>
+      </ul>
+    </div>
+  </div>
+</div>
+
+<script>
+const C = { modified: 'var(--mod)', added: 'var(--add)', removed: 'var(--rem)', event: 'var(--evt)' };
+const rows = [
+  { g: 'Needs a look', id: 'grid', name: 'Grid-C', kind: 'modified', desc: 'Layer Grid → Default', flags: ['Moved to Default', 'Outside scope'], layer: 'Grid', card: [['Layer', 'Grid', 'Default']], match: 'key · certain' },
+  { g: 'Needs a look', id: 'nudge', name: 'C-08', kind: 'modified', desc: 'Moved 0.04 mm in X', flags: ['Tiny nudge', 'Outside scope'], layer: 'Structure::Columns', card: [['Position', 'x 12 000.00', 'x 12 000.04']], match: 'key · certain' },
+  { g: 'Table events', id: 'color', name: 'Facade::Panels', kind: 'event', desc: 'Layer colour black → steel blue · 17 ByLayer objects look different', flags: [], layer: 'layer table', card: [['Colour', 'black', 'steel blue']], match: '—' },
+  { g: 'In scope · Facade::*', id: 's04', name: 'FP-S04', kind: 'modified', desc: 'Moved 150 mm in −Y', flags: [], layer: 'Facade::Panels', card: [['Position', 'y 4 200', 'y 4 050'], ['Geometry', 'same shape', 'moved, not reshaped']], match: 'key · certain' },
+  { g: 'In scope · Facade::*', id: 's07', name: 'FP-S07', kind: 'modified', desc: 'Shape: top raised 700 mm · 12 of 24 control points', flags: [], layer: 'Facade::Panels', card: [['Geometry', 'height 3 100', 'height 3 800'], ['Name', 'FP-S07', 'FP-S07']], match: 'key · certain' },
+  { g: 'In scope · Facade::*', id: 'n06', name: 'FP-N06', kind: 'removed', desc: 'Removed from Facade::Panels', flags: [], layer: 'Facade::Panels', card: [['Object', 'on Facade::Panels', '—']], match: '—' },
+  { g: 'In scope · Facade::*', id: 'n06ab', name: 'FP-N06a, FP-N06b', kind: 'added', desc: '2 added on Facade::Panels', flags: ['A split of FP-N06?'], layer: 'Facade::Panels', card: [['Objects', '—', '2 surfaces, same footprint as FP-N06']], match: '—' },
+];
+const unchanged = [['Structure::Columns', '11 of 12 identical'], ['Structure::Slabs', '6 identical'], ['Facade::Mullions', '14 identical'], ['Site', '5 identical'], ['Default', '1 identical']];
+const st = { sel: 0, tab: 'changes', off: new Set() };
+const chipDefs = [['look', 'Needs a look', 'var(--look)'], ['modified', 'Modified', C.modified], ['added', 'Added', C.added], ['removed', 'Removed', C.removed], ['event', 'Events', C.event]];
+const count = k => k === 'look' ? rows.filter(r => r.g === 'Needs a look').length : rows.filter(r => r.kind === k).length;
+const visible = () => rows.filter(r => !st.off.has(r.kind) && !(st.off.has('look') && r.g === 'Needs a look'));
+
+function render() {
+  const look = count('look');
+  document.getElementById('verdict').innerHTML =
+    `<span class="badge fail">FAIL</span><span>Gate <code>Structure::*</code>: C-08 moved</span>` +
+    `<span style="margin-left:auto;color:var(--look)">${look ? look + ' need a look' : ''}</span>`;
+  document.getElementById('chips').innerHTML = chipDefs.map(([k, t, c]) =>
+    `<span class="chip ${st.off.has(k) ? 'off' : ''}" data-k="${k}"><i style="background:${c}"></i>${t} <b>${count(k)}</b></span>`).join('') +
+    `<span class="chip" style="cursor:default"><i style="background:var(--unch)"></i>Unchanged <b>37</b></span>`;
+  document.querySelectorAll('#tabs button').forEach(b => b.classList.toggle('on', b.dataset.t === st.tab));
+  const L = document.getElementById('list');
+  let h = '<div class="scroll"></div>';
+  if (st.tab === 'changes') {
+    let g = null;
+    visible().forEach(r => {
+      if (r.g !== g) { g = r.g; h += `<div class="grp ${g === 'Needs a look' ? 'look' : ''}">${g === 'Needs a look' ? '⚠ ' : ''}${g}</div>`; }
+      const sel = rows[st.sel] === r;
+      h += `<div class="row ${sel ? 'sel' : ''}" data-i="${rows.indexOf(r)}">
+        <span class="stripe" style="background:${C[r.kind]}"></span>
+        <div><div class="nm">${r.name}</div><div class="ds">${r.desc}</div>${r.flags.length ? `<div class="fl">${r.flags.map(f => `<span>${f}</span>`).join('')}</div>` : ''}</div>
+        <span class="ly">${r.layer}</span></div>`;
+      if (sel) h += `<div class="card"><table>${r.card.map(([p, a, b]) => `<tr><td class="p">${p}</td><td><span class="from">${a}</span> → <span class="to">${b}</span></td></tr>`).join('')}</table>
+        <div class="meta">Matched by ${r.match}</div>
+        <div class="acts"><span>Zoom to</span><span>Select in Rhino</span></div></div>`;
+    });
+  } else {
+    h += '<div class="grp">Unchanged by layer</div>' + unchanged.map(([l, n]) =>
+      `<div class="row" style="grid-template-columns:4px 1fr auto"><span class="stripe" style="background:var(--unch)"></span><div class="nm" style="font-weight:500">${l}</div><span class="ly">${n}</span></div>`).join('');
+  }
+  L.innerHTML = h;
+  document.getElementById('prog').textContent = `${rows.length} changes · ${count('look')} need a look`;
+}
+document.getElementById('review').addEventListener('click', e => {
+  const chip = e.target.closest('.chip[data-k]'), tab = e.target.closest('#tabs button'), row = e.target.closest('.row[data-i]');
+  if (chip) { const k = chip.dataset.k; st.off.has(k) ? st.off.delete(k) : st.off.add(k); }
+  else if (tab) st.tab = tab.dataset.t;
+  else if (row) st.sel = +row.dataset.i;
+  else if (e.target.closest('.nav span')) { const v = visible(); let i = v.indexOf(rows[st.sel]); i = e.target.textContent === '▲' ? Math.max(0, i - 1) : Math.min(v.length - 1, i + 1); st.sel = rows.indexOf(v[i]); }
+  else return;
+  render();
+});
+render();
+</script>
+</div>
+</body>
+</html>

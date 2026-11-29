@@ -1,4 +1,6 @@
+using Describe = DittoHopper.Core.Describe;
 using System.Drawing;
+using DittoHopper.Rhino;
 using DittoHopper.Rhino.Tests;
 using Grasshopper.Kernel;
 using Grasshopper.Kernel.Data;
@@ -21,10 +23,11 @@ public sealed class ComponentTests(RhinoHost host, ITestOutputHelper output)
     {
         ["Snapshot"] = (new("5b0f7e21-3c4a-4f6e-9a51-2d8c1b7e0a01"), "Diff"),
         ["Diff Settings"] = (new("5b0f7e21-3c4a-4f6e-9a51-2d8c1b7e0a02"), "Diff"),
-        ["Model Diff"] = (new("5b0f7e21-3c4a-4f6e-9a51-2d8c1b7e0a03"), "Diff"),
+        // The diff is the panel (2026-11-29): 0a0a. Retired, never reused: 0a03 the earlier Model Diff, 0a06 Assert
+        // Unchanged, 0a08 Open Review, 0a09 Review.
+        ["Model Diff"] = (new("5b0f7e21-3c4a-4f6e-9a51-2d8c1b7e0a0a"), "Diff"),
         ["Diff Filter"] = (new("5b0f7e21-3c4a-4f6e-9a51-2d8c1b7e0a04"), "Review"),
         ["Diff Preview"] = (new("5b0f7e21-3c4a-4f6e-9a51-2d8c1b7e0a05"), "Review"),
-        ["Assert Unchanged"] = (new("5b0f7e21-3c4a-4f6e-9a51-2d8c1b7e0a06"), "Review"),
         ["Stamp IDs"] = (new("5b0f7e21-3c4a-4f6e-9a51-2d8c1b7e0a07"), "Write"),
     };
 
@@ -55,39 +58,62 @@ public sealed class ComponentTests(RhinoHost host, ITestOutputHelper output)
         var info = new AssemblyInfo();
         Assert.Equal(new Guid("e59805d1-fcad-4d4f-b916-57b439bf9d91"), info.Id);
         Assert.Equal(new Size(24, 24), info.Icon.Size);
+        // The library version Grasshopper (and Yak) read is the release version, pre-release tag included.
+        Assert.Equal(System.Diagnostics.FileVersionInfo.GetVersionInfo(typeof(AssemblyInfo).Assembly.Location).ProductVersion, info.Version);
         Assert.Equal(GH_LoadingInstruction.Proceed, new DittoHopperPriority().PriorityLoad());
     });
 
-    /// <summary>Snapshot A and B → Model Diff → Diff Filter, Diff Preview and two Assert Unchanged, solved.</summary>
+    /// <summary>
+    /// Snapshot A and B → Model Diff (Gate: the test's pattern) → Diff Filter and Diff Preview; and a second Model Diff on
+    /// the same snapshots with Gate * (the whole model), solved. Model Diff's Pass and its gate reasons are what Assert
+    /// Unchanged's Pass and Why were.
+    /// </summary>
     private sealed record Definition(GH_Document Doc, SnapshotComponent A, SnapshotComponent B, ModelDiffComponent Diff,
-        DiffFilterComponent Filter, DiffPreviewComponent Preview, AssertUnchangedComponent Gate, AssertUnchangedComponent Whole)
+        DiffFilterComponent Filter, DiffPreviewComponent Preview, ModelDiffComponent Whole)
     {
-        public ResultGoo Result => (ResultGoo)Assert.Single(Gh.Out(Diff, 4));
-        public bool Pass(AssertUnchangedComponent gate) => ((GH_Boolean)Assert.Single(Gh.Out(gate, 0))).Value;
-        public Dictionary<DiffPreviewComponent.Status, int> Statuses =>
+        public ResultGoo Result => (ResultGoo)Assert.Single(Gh.Out(Diff, 0));
+        public static bool Pass(ModelDiffComponent gate) => ((GH_Boolean)Assert.Single(Gh.Out(gate, 3))).Value;
+        public static IReadOnlyList<string> Why(ModelDiffComponent gate) => gate.Review!.Gate!.Why;
+        public Dictionary<DiffScene.Status, int> Statuses =>
             Preview.Items.GroupBy(i => i.Status).ToDictionary(g => g.Key, g => g.Count());
+
+        /// <summary>The counts the earlier Model Diff showed under itself: "+1 −0 ~1 · 0 events · 1 to review".</summary>
+        public string Counts
+        {
+            get
+            {
+                var run = Result.Value;
+                int review = run.Result.Matches.Count(m => m.NeedsReview);
+                return $"+{run.Added.Count} −{run.Removed.Count} ~{run.Modified.Count} · {Describe.Plural(run.Result.TableEvents.Count, "event")}" +
+                    (review > 0 ? $" · {review} to review" : "");
+            }
+        }
     }
 
     private static Definition Solve(FixturePair pair, string? kind = null, string? gate = null)
     {
         var doc = new GH_Document { Enabled = true };
         var d = new Definition(doc, Gh.Add<SnapshotComponent>(doc), Gh.Add<SnapshotComponent>(doc), Gh.Add<ModelDiffComponent>(doc),
-            Gh.Add<DiffFilterComponent>(doc), Gh.Add<DiffPreviewComponent>(doc), Gh.Add<AssertUnchangedComponent>(doc), Gh.Add<AssertUnchangedComponent>(doc));
+            Gh.Add<DiffFilterComponent>(doc), Gh.Add<DiffPreviewComponent>(doc), Gh.Add<ModelDiffComponent>(doc));
         Gh.Set(d.A.Params.Input[0], new GH_String(pair.A));
         Gh.Set(d.B.Params.Input[0], new GH_String(pair.B));
-        Gh.Wire(d.A.Params.Output[0], d.Diff.Params.Input[0]);
-        Gh.Wire(d.B.Params.Output[0], d.Diff.Params.Input[1]);
-        foreach (var c in new GH_Component[] { d.Filter, d.Preview, d.Gate, d.Whole })
-            Gh.Wire(d.Diff.Params.Output[4], c.Params.Input[0]);
+        foreach (var diff in new[] { d.Diff, d.Whole })
+        {
+            Gh.Wire(d.A.Params.Output[0], diff.Params.Input[0]);
+            Gh.Wire(d.B.Params.Output[0], diff.Params.Input[1]);
+        }
+        foreach (var c in new GH_Component[] { d.Filter, d.Preview })
+            Gh.Wire(d.Diff.Params.Output[0], c.Params.Input[0]);
         if (kind is not null) Gh.Set(d.Filter.Params.Input[1], new GH_String(kind));
-        if (gate is not null) Gh.Set(d.Gate.Params.Input[1], new GH_String(gate));
+        if (gate is not null) Gh.Set(d.Diff.Params.Input[4], new GH_String(gate));
+        Gh.Set(d.Whole.Params.Input[4], new GH_String("*"));
         Gh.Solve(doc);
         return d;
     }
 
     private static void SetGate(Definition d, string pattern)
     {
-        Gh.Set(d.Gate.Params.Input[1], new GH_String(pattern));
+        Gh.Set(d.Diff.Params.Input[4], new GH_String(pattern));
         Gh.Solve(d.Doc);
     }
 
@@ -96,7 +122,7 @@ public sealed class ComponentTests(RhinoHost host, ITestOutputHelper output)
         RhinoDoc.ActiveDoc is { } doc ? RhinoMath.UnitScale(UnitSystem.Millimeters, doc.ModelUnitSystem) : 1;
 
     [RhinoFact]
-    public void SnapshotDiffFilterAndAssertSolveOnAFixturePair() => host.Run(() =>
+    public void SnapshotModelDiffGateAndDiffFilterSolveOnAFixturePair() => host.Run(() =>
     {
         Gh.Load();
         var pair = FixturePair.Create("gh-definition", BuildModel, b =>
@@ -107,7 +133,7 @@ public sealed class ComponentTests(RhinoHost host, ITestOutputHelper output)
         var d = Solve(pair, kind: "moved", gate: "Structure::*");
         using var doc = d.Doc;
 
-        foreach (var c in new GH_Component[] { d.A, d.B, d.Diff, d.Filter, d.Gate, d.Whole, d.Preview })
+        foreach (var c in new GH_Component[] { d.A, d.B, d.Diff, d.Filter, d.Whole, d.Preview })
             Assert.True(Gh.Errors(c).Length == 0, $"{c.Name}: {Gh.Errors(c)}"); // remarks (header notes) are fine
         Assert.Equal("A.3dm", d.A.Message);
 
@@ -120,37 +146,44 @@ public sealed class ComponentTests(RhinoHost host, ITestOutputHelper output)
         Assert.Contains("Matched 3 by key", report); // names unique in both models: pass 1
         Assert.Contains("• 1 object on Walls: moved 500 mm in X", report);
         Assert.Contains("• 1 object added on Walls", report);
-        Assert.Single(Gh.Out(d.Diff, 0)); // added line
-        Assert.Empty(Gh.Out(d.Diff, 1));
-        Assert.IsType<GH_Brep>(Assert.Single(Gh.Out(d.Diff, 2))); // moved wall
-        Assert.Empty(Gh.Out(d.Diff, 3));
-        Assert.Equal("+1 −0 ~1 · 0 events", d.Diff.Message);
+        Assert.Single(d.Result.Value.Added); // the added line
+        Assert.Empty(d.Result.Value.Removed);
+        Assert.Single(d.Result.Value.Modified); // the moved wall
+        Assert.Empty(d.Result.Value.Result.TableEvents);
+        Assert.Equal("+1 −0 ~1 · 0 events", d.Counts);
 
         Assert.IsType<GH_Brep>(Assert.Single(Gh.Out(d.Filter, 0)));
         var info = Assert.Single(Gh.Texts(d.Filter, 1));
         output.WriteLine(info);
         Assert.Matches(@"^W-01 · moved 500 mm in X · Walls · \d+ properties unchanged · matched by key$", info);
 
-        Assert.True(d.Pass(d.Gate));
-        Assert.Equal(["Nothing on Structure::* changed: 1 object checked."], Gh.Texts(d.Gate, 1)); // the column; the slab is on Structure itself
-        Assert.False(d.Pass(d.Whole));
-        Assert.Equal(["1 object on Walls: moved 500 mm in X", "1 object added on Walls"], Gh.Texts(d.Whole, 1));
+        Assert.True(Definition.Pass(d.Diff));
+        Assert.Equal(["Nothing on Structure::* changed: 1 object checked."], Definition.Why(d.Diff)); // the column; the slab is on Structure itself
+        Assert.False(Definition.Pass(d.Whole));
+        Assert.Equal(["1 object on Walls: moved 500 mm in X", "1 object added on Walls"], Definition.Why(d.Whole));
 
         var statuses = d.Statuses;
-        Assert.Equal(2, statuses[DiffPreviewComponent.Status.Unchanged]);
-        Assert.Equal(1, statuses[DiffPreviewComponent.Status.Added]);
-        Assert.Equal(1, statuses[DiffPreviewComponent.Status.Modified]);
-        Assert.Equal(1, statuses[DiffPreviewComponent.Status.Previous]);
+        Assert.Equal(2, statuses[DiffScene.Status.Unchanged]);
+        Assert.Equal(1, statuses[DiffScene.Status.Added]);
+        Assert.Equal(1, statuses[DiffScene.Status.Modified]);
+        Assert.Equal(1, statuses[DiffScene.Status.Previous]);
         Assert.True(d.Preview.ClippingBox.IsValid);
 
         // A pattern that matches no layer fails the gate instead of passing it.
         SetGate(d, "Strcture::*");
-        Assert.False(d.Pass(d.Gate));
-        Assert.StartsWith("No layer in A or B matches Strcture::*", Assert.Single(Gh.Texts(d.Gate, 1)));
-        Gh.Set(d.Gate.Params.Input[1], new GH_String("Walls"), new GH_String("Fascade"));
+        Assert.False(Definition.Pass(d.Diff));
+        Assert.StartsWith("No layer in A or B matches Strcture::*", Assert.Single(Definition.Why(d.Diff)));
+        Gh.Set(d.Diff.Params.Input[4], new GH_String("Walls"), new GH_String("Fascade"));
         Gh.Solve(d.Doc);
-        Assert.False(d.Pass(d.Gate));
-        Assert.StartsWith("No layer in A or B matches Fascade,", Assert.Single(Gh.Texts(d.Gate, 1)));
+        Assert.False(Definition.Pass(d.Diff));
+        Assert.StartsWith("No layer in A or B matches Fascade,", Assert.Single(Definition.Why(d.Diff)));
+        // No Gate: no Pass at all, and the badge says so.
+        ((GH_PersistentParam<GH_String>)d.Diff.Params.Input[4]).PersistentData.Clear();
+        d.Diff.Params.Input[4].ExpireSolution(false);
+        Gh.Solve(d.Doc);
+        Assert.Empty(Gh.Out(d.Diff, 3));
+        Assert.Equal("NO GATE", d.Diff.Verdict.Badge);
+        SetGate(d, "Structure::*");
 
         Gh.Set(d.Filter.Params.Input[1], new GH_String("bogus"));
         Gh.Solve(d.Doc);
@@ -159,18 +192,17 @@ public sealed class ComponentTests(RhinoHost host, ITestOutputHelper output)
         Gh.Set(d.Filter.Params.Input[1], new GH_String("moved"));
         Gh.Solve(d.Doc);
 
-        // Scope: what I meant to change. Nothing outside Walls changed.
-        var settings = Gh.Add<DiffSettingsComponent>(d.Doc);
-        Gh.Set(settings.Params.Input[3], new GH_String("Walls"));
-        Gh.Wire(settings.Params.Output[0], d.Diff.Params.Input[2]);
+        // Scope, on Model Diff: what I meant to change. Nothing outside Walls changed.
+        Gh.Set(d.Diff.Params.Input[3], new GH_String("Walls"));
         Gh.Solve(d.Doc);
         Assert.StartsWith("Nothing outside Walls changed.", d.Result.ToString());
-        Gh.Set(settings.Params.Input[3], new GH_String("Structure::*"));
+        Gh.Set(d.Diff.Params.Input[3], new GH_String("Structure::*"));
         Gh.Solve(d.Doc);
         output.WriteLine(d.Result.ToString());
         Assert.StartsWith("Outside Structure::*, 2 objects changed in 2 sets.", d.Result.ToString());
         Assert.Contains(Gh.Texts(d.Filter, 1), i => i.Contains("[flagged: Outside the declared scope]", StringComparison.Ordinal));
-        d.Diff.Params.Input[2].RemoveAllSources();
+        ((GH_PersistentParam<GH_String>)d.Diff.Params.Input[3]).PersistentData.Clear();
+        d.Diff.Params.Input[3].ExpireSolution(false);
         Gh.Solve(d.Doc);
 
         // Re-solving with the same file versions reuses the cached snapshots and the diff.
@@ -195,14 +227,14 @@ public sealed class ComponentTests(RhinoHost host, ITestOutputHelper output)
         using var doc = d.Doc;
         output.WriteLine(d.Result.ToString());
 
-        Assert.False(d.Pass(d.Gate));
-        Assert.Contains(Gh.Texts(d.Gate, 1), w => w.StartsWith("Layer renamed: Structure → Frame", StringComparison.Ordinal));
+        Assert.False(Definition.Pass(d.Diff));
+        Assert.Contains(Definition.Why(d.Diff), w => w.StartsWith("Layer renamed: Structure → Frame", StringComparison.Ordinal));
         SetGate(d, "Frame::*");
-        Assert.False(d.Pass(d.Gate));
+        Assert.False(Definition.Pass(d.Diff));
         SetGate(d, "Walls");
-        Assert.Equal(["1 object on Walls: moved 100 mm in Z"], Gh.Texts(d.Gate, 1));
-        Assert.Equal(2, d.Statuses[DiffPreviewComponent.Status.Modified]);
-        Assert.Equal(1, d.Statuses[DiffPreviewComponent.Status.Event]); // the slab on the renamed layer
+        Assert.Equal(["1 object on Walls: moved 100 mm in Z"], Definition.Why(d.Diff));
+        Assert.Equal(2, d.Statuses[DiffScene.Status.Modified]);
+        Assert.Equal(1, d.Statuses[DiffScene.Status.Event]); // the slab on the renamed layer
     });
 
     [RhinoFact]
@@ -233,8 +265,8 @@ public sealed class ComponentTests(RhinoHost host, ITestOutputHelper output)
         output.WriteLine(d.Result.ToString());
         Assert.Equal(0.001, MillimetresToDoc(), 9);
 
-        Assert.Equal("+0 −0 ~1 · 0 events", d.Diff.Message);
-        var wall = ((GH_Brep)Assert.Single(Gh.Out(d.Diff, 2))).Value.GetBoundingBox(true);
+        Assert.Equal("+0 −0 ~1 · 0 events", d.Counts);
+        var wall = ((GH_Brep)Assert.Single(Gh.Out(d.Filter, 0))).Value.GetBoundingBox(true);
         Assert.Equal(0.5, wall.Min.X, 6); // in the document's metres, as the preview draws it
         Assert.Equal(4.5, wall.Max.X, 6);
         Assert.Contains(d.Diff.RuntimeMessages(GH_RuntimeMessageLevel.Remark),
@@ -244,12 +276,12 @@ public sealed class ComponentTests(RhinoHost host, ITestOutputHelper output)
 
         // The preview draws A and B in the document's units, on top of each other.
         double toDoc = MillimetresToDoc();
-        var slab = Assert.Single(d.Preview.Items, i => i.Status == DiffPreviewComponent.Status.Unchanged
+        var slab = Assert.Single(d.Preview.Items, i => i.Status == DiffScene.Status.Unchanged
             && i.Geometry.GetBoundingBox(i.Xform).Max.Y > 7000 * toDoc);
         Assert.Equal(8000 * toDoc, slab.Geometry.GetBoundingBox(slab.Xform).Max.X, 3);
-        var moved = Assert.Single(d.Preview.Items, i => i.Status == DiffPreviewComponent.Status.Modified);
+        var moved = Assert.Single(d.Preview.Items, i => i.Status == DiffScene.Status.Modified);
         Assert.Equal(500 * toDoc, moved.Geometry.GetBoundingBox(moved.Xform).Min.X, 3);
-        var previous = Assert.Single(d.Preview.Items, i => i.Status == DiffPreviewComponent.Status.Previous);
+        var previous = Assert.Single(d.Preview.Items, i => i.Status == DiffScene.Status.Previous);
         Assert.Equal(4000 * toDoc, previous.Geometry.GetBoundingBox(previous.Xform).Max.X, 6);
     }
 
@@ -263,9 +295,9 @@ public sealed class ComponentTests(RhinoHost host, ITestOutputHelper output)
         using var doc = d.Doc;
         output.WriteLine(d.Result.ToString());
 
-        Assert.Empty(Gh.Out(d.Diff, 3));
-        Assert.Equal("+0 −0 ~0 · 0 events", d.Diff.Message);
-        Assert.True(d.Pass(d.Whole));
+        Assert.Empty(d.Result.Value.Result.TableEvents);
+        Assert.Equal("+0 −0 ~0 · 0 events", d.Counts);
+        Assert.True(Definition.Pass(d.Whole));
         var member = Assert.Single(d.Preview.Items);
         Assert.IsAssignableFrom<Curve>(member.Geometry);
         double toDoc = MillimetresToDoc();
@@ -303,9 +335,9 @@ public sealed class ComponentTests(RhinoHost host, ITestOutputHelper output)
         var d = Solve(pair);
         using var doc = d.Doc;
 
-        Assert.Equal("+0 −0 ~0 · 1 event", d.Diff.Message);
-        Assert.Equal(1, d.Statuses[DiffPreviewComponent.Status.Event]);
-        Assert.Equal(1, d.Statuses[DiffPreviewComponent.Status.Unchanged]);
+        Assert.Equal("+0 −0 ~0 · 1 event", d.Counts);
+        Assert.Equal(1, d.Statuses[DiffScene.Status.Event]);
+        Assert.Equal(1, d.Statuses[DiffScene.Status.Unchanged]);
     });
 
     [RhinoFact]
@@ -318,19 +350,19 @@ public sealed class ComponentTests(RhinoHost host, ITestOutputHelper output)
         using var doc = d.Doc;
         string report = d.Result.ToString();
         output.WriteLine(report);
-        output.WriteLine(string.Join(System.Environment.NewLine, Gh.Texts(d.Whole, 1)));
+        output.WriteLine(string.Join(System.Environment.NewLine, Definition.Why(d.Whole)));
 
         Assert.Contains("1 pairing needs review.", report);
         Assert.Contains("• Pairings to review: 1 fuzzy match", report);
         Assert.DoesNotContain("pairing needs review ·", report);
-        Assert.EndsWith(" · 1 to review", d.Diff.Message);
+        Assert.EndsWith(" · 1 to review", d.Counts);
         var info = Assert.Single(Gh.Texts(d.Filter, 1));
         Assert.Contains("pairing needs review", info);
         Assert.Matches(@"matched by fuzzy 0\.\d\d · needs review$", info);
-        Assert.False(d.Pass(d.Gate));
-        Assert.Contains(Gh.Texts(d.Gate, 1), w => w.EndsWith("pairing needs review", StringComparison.Ordinal));
+        Assert.False(Definition.Pass(d.Diff));
+        Assert.Contains(Definition.Why(d.Diff), w => w.EndsWith("pairing needs review", StringComparison.Ordinal));
         // The pairing gets no colour of its own: the box is amber only for its real shape change.
-        Assert.DoesNotContain(d.Preview.Items, i => i.Status == DiffPreviewComponent.Status.Removed || i.Status == DiffPreviewComponent.Status.Added);
+        Assert.DoesNotContain(d.Preview.Items, i => i.Status == DiffScene.Status.Removed || i.Status == DiffScene.Status.Added);
 
         static void Box(File3dm f, double height)
         {
@@ -414,11 +446,54 @@ public sealed class ComponentTests(RhinoHost host, ITestOutputHelper output)
         }
     });
 
+    /// <summary>
+    /// A live snapshot is cached per document version (DocumentChanges): a light's new intensity, which its own event
+    /// list once missed, gives a new snapshot on recompute; with no change, the cached one is reused.
+    /// </summary>
+    [RhinoFact]
+    public void ALiveSnapshotFollowsEveryChangeTheTrackerCounts() => host.Run(() =>
+    {
+        Gh.Load();
+        using var rhino = RhinoDoc.CreateHeadless(null);
+        var previous = RhinoDoc.ActiveDoc;
+        RhinoDoc.ActiveDoc = rhino;
+        try
+        {
+            int index = rhino.Lights.Add(new Light { LightStyle = LightStyle.WorldPoint, Location = new Point3d(0, 0, 3000), Intensity = 0.5 });
+            Guid light = rhino.Lights[index].Id;
+            using var doc = new GH_Document { Enabled = true };
+            var snap = Gh.Add<SnapshotComponent>(doc);
+            Gh.Solve(doc);
+            var first = ((SnapshotGoo)Assert.Single(Gh.Out(snap, 0))).Value;
+            ulong Hash(RhinoSnapshot s) => s.Model.Objects.Single(o => o.Id == light).Geometry.Hash;
+
+            snap.ExpireSolution(false);
+            Gh.Solve(doc);
+            Assert.Same(first, ((SnapshotGoo)Assert.Single(Gh.Out(snap, 0))).Value);
+
+            var brighter = rhino.Lights[index].LightGeometry;
+            brighter.Intensity = 0.9;
+            Assert.True(rhino.Lights.Modify(index, brighter));
+            // A headless document raises no events: count the light-table change as DocumentChanges' handler does.
+            DocumentChanges.Note(rhino);
+            snap.ExpireSolution(false);
+            Gh.Solve(doc);
+            var second = ((SnapshotGoo)Assert.Single(Gh.Out(snap, 0))).Value;
+            Assert.NotSame(first, second);
+            Assert.NotEqual(Hash(first), Hash(second));
+            Assert.Equal(DocumentChanges.Count(rhino), second.DocumentVersion);
+        }
+        finally
+        {
+            RhinoDoc.ActiveDoc = previous;
+        }
+    });
+
     /// <summary>Unchanged context once drew in the viewport's own grey and vanished.</summary>
     [RhinoFact]
     public void UnchangedObjectsStandOutFromTheDefaultViewportBackground() => host.Run(() =>
     {
-        var unchanged = DiffPreviewComponent.ColorOf(DiffPreviewComponent.Status.Unchanged);
+        var unchanged = DiffScene.ColorOf(DiffScene.Status.Unchanged);
         var background = global::Rhino.ApplicationSettings.AppearanceSettings.ViewportBackgroundColor;
         output.WriteLine($"viewport background {background}, unchanged {unchanged}");
         Assert.True(Contrast(unchanged, background) >= 3, $"{Contrast(unchanged, background):0.00}:1 on {background}");
