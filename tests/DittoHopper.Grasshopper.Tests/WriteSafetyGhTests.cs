@@ -277,7 +277,7 @@ public sealed class WriteSafetyGhTests(RhinoHost host, ITestOutputHelper output)
         var notes = d.Write.Files[0].Notes;
         output.WriteLine(string.Join(" | ", notes));
         Assert.Contains(notes, n => n.Contains("the file on disk") && n.Contains("embedded file") && n.Contains("this write removes it"));
-        Assert.Contains(notes, n => n.Contains("named views and view layouts") && n.Contains("not checked"));
+        Assert.DoesNotContain(notes, n => n.Contains("setting"));
     });
 
     /// <summary>
@@ -450,11 +450,11 @@ public sealed class WriteSafetyGhTests(RhinoHost host, ITestOutputHelper output)
         string target = Small(folder, "b.3dm", z: 100);
         using var d = Build(folder, Small(folder, "a.3dm"), target);
         Assert.True(d.Write.Summary.CanWrite, d.Write.Summary.Blocked);
-        ModelWrite.BeforePublish = _ => throw new InvalidProgramException("Rhino stopped (injected)");
+        ModelWrite.BeforePublish = _ => throw new Interruption("Rhino stopped (injected)");
         try
         {
             d.Write.ClickWrite();
-            Assert.Throws<InvalidProgramException>(() => Gh.Idle());
+            Assert.Throws<Interruption>(() => Gh.Idle());
         }
         finally { ModelWrite.BeforePublish = null; }
         // The journal is found by the next review of that file.
@@ -507,5 +507,134 @@ public sealed class WriteSafetyGhTests(RhinoHost host, ITestOutputHelper output)
             Assert.Contains(d.Write.Files[0].Notes, n => n.Contains("Point object can't be written exactly"));
         }
         finally { ModelWriter.CarryUserText = true; }
+    });
+
+    // ---- Round 3 ----
+
+    /// <summary>Round 3, item 4: each queued write's deadline is checked just before it runs, not once per drain.</summary>
+    [RhinoFact]
+    public void EachQueuedWriteChecksItsOwnDeadline() => host.Run(() =>
+    {
+        long now = 1_000_000;
+        var real = UiQueue.Clock;
+        UiQueue.Clock = () => now;
+        try
+        {
+            bool secondRan = false;
+            string? secondDropped = null;
+            UiQueue.Post(() => now += UiQueue.TimeoutMs + 1, _ => { }); // the first takes longer than the bound
+            UiQueue.Post(() => secondRan = true, why => secondDropped = why);
+            Gh.Idle();
+            Assert.False(secondRan);
+            Assert.Contains("waited more than 10 s", secondDropped);
+            Assert.Equal(0, UiQueue.Pending);
+        }
+        finally { UiQueue.Clock = real; }
+    });
+
+    /// <summary>The Model's own file, written by DittoHopper, then read by File3dm and written again with <paramref name="add"/>.</summary>
+    private static (string Source, string Target) WithExtra(string folder, string name, Action<File3dm>? add)
+    {
+        string source = Path.Combine(folder, "a.3dm"), target = Path.Combine(folder, name);
+        if (!File.Exists(source)) ModelWriter.Write(ModelReader.FromFile(Small(folder, "base.3dm")), source, 8);
+        using var f = File3dm.Read(source);
+        add?.Invoke(f);
+        Assert.True(f.Write(target, 8));
+        return (source, target);
+    }
+
+    /// <summary>
+    /// Round 3, item 5 (Sol's repros): a file on disk that holds an embedded file (a PNG) or a named view the Model doesn't
+    /// is never skipped as unchanged, and what the write would remove is listed. The same file without them is skipped.
+    /// </summary>
+    [RhinoFact]
+    public void AnEmbeddedFileOrNamedViewOnDiskIsNeverSkipped() => host.Run(() =>
+    {
+        Gh.Load();
+        string folder = Folder("disk-tables");
+        string png = Path.Combine(folder, "logo.png");
+        using (var bmp = new System.Drawing.Bitmap(4, 4)) bmp.Save(png, System.Drawing.Imaging.ImageFormat.Png);
+        // The control: written again without anything added, it is the same file.
+        var (source, plain) = WithExtra(folder, "plain.3dm", null);
+        using (var d = Build(folder, source, plain)) Assert.Equal(FileStatus.NoChange, d.Write.Files[0].Plan.Status);
+
+        var (_, embedded) = WithExtra(folder, "embedded.3dm", f => Assert.True(f.EmbeddedFiles.Add(png)));
+        using (var d = Build(folder, source, embedded))
+        {
+            var file = d.Write.Files[0];
+            output.WriteLine($"{file.Plan.Status}: {file.Plan.Summary} | {string.Join(" | ", file.Notes)}");
+            Assert.True(file.Plan.WillWrite);
+            Assert.Contains(file.Notes, n => n.Contains("embedded file") && n.Contains("this write removes it"));
+        }
+        var (_, viewed) = WithExtra(folder, "viewed.3dm", f => f.AllNamedViews.Add(new ViewInfo { Name = "Front door" }));
+        using (var d = Build(folder, source, viewed))
+        {
+            var file = d.Write.Files[0];
+            output.WriteLine($"{file.Plan.Status}: {file.Plan.Summary} | {string.Join(" | ", file.Notes)}");
+            Assert.True(file.Plan.WillWrite);
+            Assert.Contains(file.Notes, n => n.Contains("1 named view (Front door)") && n.Contains("this write removes it"));
+        }
+    });
+
+    /// <summary>
+    /// Round 3, item 6 (Sol's repro): a model in custom units (SurveyLink, 0.201168 m) is never written, since RhinoCommon's
+    /// file writer can't write their name and scale: the file would be rescaled. The row says so.
+    /// </summary>
+    [RhinoFact]
+    public void CustomUnitsAreNeverWrittenSilently() => host.Run(() =>
+    {
+        Gh.Load();
+        string folder = Folder("custom-units");
+        string source = Path.Combine(folder, "survey.3dm");
+        var doc = RhinoDoc.CreateHeadless(null);
+        try
+        {
+            doc.Objects.AddLine(new Point3d(0, 0, 0), new Point3d(100, 0, 0));
+            Assert.True(doc.SetCustomUnitSystem(true, "SurveyLink", 0.201168, false));
+            Assert.True(doc.WriteFile(source, new FileWriteOptions()));
+        }
+        finally { doc.Dispose(); }
+        string target = Path.Combine(folder, "out.3dm");
+        using var d = Build(folder, source, target);
+        var file = d.Write.Files[0];
+        Assert.Equal(FileStatus.Error, file.Plan.Status);
+        Assert.Contains("custom units", file.Plan.Summary);
+        Assert.Contains(file.Model.Losses, l => l.Contains("custom units"));
+        d.Write.ClickWrite();
+        Gh.Idle();
+        Assert.False(File.Exists(target));
+    });
+
+    /// <summary>
+    /// Round 3, item 10: on a drive that can't confirm file identity, the row says so, paths are compared as text, and
+    /// auto-write never writes (the upstream guard can't be confirmed).
+    /// </summary>
+    [RhinoFact]
+    public void ADriveThatCantConfirmIdentityIsNotedAndNeverAutoWritten() => host.Run(() =>
+    {
+        Gh.Load();
+        string folder = Folder("unconfirmed");
+        string target = Path.Combine(folder, "b.3dm");
+        PathIdentity.Unconfirmable = _ => true;
+        try
+        {
+            Assert.False(PathIdentity.Confirmed(target));
+            using var d = Build(folder, Small(folder, "a.3dm"), target, solve: false);
+            d.Write.SetAuto(true);
+            Gh.Solve(d.Doc);
+            var file = d.Write.Files[0];
+            Assert.Contains(file.Notes, n => n.Contains("this drive can't confirm file identity; aliases may not be detected"));
+            Assert.True(file.Plan.WillWrite);
+            Assert.Equal(0, d.Write.FilesWritten);
+            Assert.False(File.Exists(target));
+            Assert.Contains(d.Write.RuntimeMessages(GH_RuntimeMessageLevel.Remark), m => m.Contains("can't confirm file identity"));
+            // Pressing Write still writes.
+            d.Write.SetAuto(false);
+            Gh.Solve(d.Doc);
+            d.Write.ClickWrite();
+            Gh.Idle();
+            Assert.True(File.Exists(target), d.Write.Status);
+        }
+        finally { PathIdentity.Unconfirmable = null; }
     });
 }

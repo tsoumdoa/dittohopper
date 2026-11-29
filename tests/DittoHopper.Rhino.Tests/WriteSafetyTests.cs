@@ -1,5 +1,7 @@
 using System.Drawing;
 using System.Reflection;
+using System.Security.AccessControl;
+using System.Security.Principal;
 using System.Text;
 using DittoHopper.Core;
 using Rhino.DocObjects;
@@ -429,8 +431,8 @@ public sealed class WriteSafetyTests(RhinoHost host, ITestOutputHelper output)
         string second = Path.Combine(folder, "second.3dm");
         File.WriteAllText(second, "the second file before the write");
         var jobs = new[] { new WriteJob(m, first, FileVersion.Of(first)), new WriteJob(m, second, FileVersion.Of(second)) };
-        Hook(ref ModelWrite.BeforePublish, p => { if (p == second) throw new InvalidProgramException("Rhino stopped (injected)"); },
-            () => Assert.Throws<InvalidProgramException>(() => ModelWrite.WriteAll(jobs, backup: false, 8)));
+        Hook(ref ModelWrite.BeforePublish, p => { if (p == second) throw new Interruption("Rhino stopped (injected)"); },
+            () => Assert.Throws<Interruption>(() => ModelWrite.WriteAll(jobs, backup: false, 8)));
         var one = Assert.Single(ModelWrite.Interrupted(first));
         Assert.Contains("it replaced this file", one);
         Assert.Contains("writing 2 files", one);
@@ -590,6 +592,255 @@ public sealed class WriteSafetyTests(RhinoHost host, ITestOutputHelper output)
         Assert.NotNull(light);
         output.WriteLine($"layers {string.Join(", ", back.AllLayers.Select(l => $"{l.Index}:{l.Name}"))}; light on {light!.Attributes.LayerIndex}");
         Assert.Equal("Lights", back.AllLayers.FindIndex(light.Attributes.LayerIndex)?.Name);
+    });
+
+    // ---- Round 3 ----
+
+    private static string StagingFile(string folder, string name) =>
+        Directory.GetFiles(folder, $"~{name}.dittohopper-*.tmp").Single(f => !f.Contains("-old-"));
+
+    /// <summary>
+    /// Round 3, item 1 (Sol's repro): the staging file is swapped for another file by its path between staging and
+    /// publishing. It can't be: the write holds it from creation and publishes it through that handle, so the target gets
+    /// the Model and nothing else.
+    /// </summary>
+    [RhinoFact]
+    public void AStagingFileCantBeSwappedBeforeItIsPublished() => host.Run(() =>
+    {
+        var (m, target) = Target("staging-swap", exists: false);
+        string folder = Path.GetDirectoryName(target)!;
+        string? swapped = null;
+        IReadOnlyList<WriteOutcome> outcomes = [];
+        Hook(ref ModelWrite.AfterStaging, _ =>
+        {
+            string staged = StagingFile(folder, "target");
+            try
+            {
+                File.Delete(staged);
+                File.WriteAllText(staged, "a substitute");
+                swapped = "swapped";
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                swapped = ex.GetType().Name;
+            }
+        }, () => outcomes = ModelWrite.WriteAll([new WriteJob(m, target, null)], backup: false, 8));
+        output.WriteLine($"swap attempt: {swapped}");
+        Assert.True(Assert.Single(outcomes).Written, outcomes[0].Message);
+        Assert.Equal(m.Fingerprint.Value, ModelReader.FromFile(target).Fingerprint.Value);
+        Assert.Empty(Leftovers(folder));
+    });
+
+    private static readonly SecurityIdentifier Guests = new(WellKnownSidType.BuiltinGuestsSid, null);
+
+    /// <summary>
+    /// Round 3, item 2: a replaced file keeps the original's access rules (an explicit deny rule) and its alternate data
+    /// streams (a named one, and the mark of the web, which is kept as the original had it).
+    /// </summary>
+    [RhinoFact]
+    public void AReplacementKeepsTheOriginalsAccessRulesAndStreams() => host.Run(() =>
+    {
+        var (m, target) = Target("acl-streams");
+        var info = new FileInfo(target);
+        var security = info.GetAccessControl();
+        security.AddAccessRule(new FileSystemAccessRule(Guests, FileSystemRights.Write, AccessControlType.Deny));
+        info.SetAccessControl(security);
+        File.WriteAllText(target + ":note", "a stream to keep");
+        File.WriteAllText(target + ":Zone.Identifier", "[ZoneTransfer]\r\nZoneId=3\r\n");
+        var outcome = Assert.Single(ModelWrite.WriteAll([new WriteJob(m, target, FileVersion.Of(target))], backup: true, 8));
+        Assert.True(outcome.Written, outcome.Message);
+        Assert.Equal(m.Fingerprint.Value, ModelReader.FromFile(target).Fingerprint.Value);
+        var rules = new FileInfo(target).GetAccessControl().GetAccessRules(true, false, typeof(SecurityIdentifier)).Cast<FileSystemAccessRule>();
+        Assert.Contains(rules, r => r.IdentityReference.Equals(Guests) && r.AccessControlType == AccessControlType.Deny && r.FileSystemRights.HasFlag(FileSystemRights.WriteData));
+        Assert.Equal("a stream to keep", File.ReadAllText(target + ":note"));
+        Assert.Contains("ZoneId=3", File.ReadAllText(target + ":Zone.Identifier"));
+        // The backup is the original file itself: its own rules and streams.
+        Assert.Equal("a stream to keep", File.ReadAllText(outcome.Backup! + ":note"));
+    });
+
+    /// <summary>Round 3, item 2: when the original's access rules can't be copied, the file isn't replaced, and nothing is written.</summary>
+    [RhinoFact]
+    public void AccessRulesThatCantBeCopiedRefuseTheReplacement() => host.Run(() =>
+    {
+        var (m, target) = Target("acl-refused");
+        IReadOnlyList<WriteOutcome> outcomes = [];
+        Hook(ref ModelWrite.BeforeSecurity, _ => throw new UnauthorizedAccessException("no right to set the access rules (injected)"),
+            () => outcomes = ModelWrite.WriteAll([new WriteJob(m, target, FileVersion.Of(target))], backup: false, 8));
+        var outcome = Assert.Single(outcomes);
+        Assert.False(outcome.Written);
+        Assert.Contains("access rules can't be copied", outcome.Message);
+        Assert.Contains("isn't replaced", outcome.Message);
+        Assert.Equal("the file on disk before the write", File.ReadAllText(target));
+        Assert.Empty(Leftovers(Path.GetDirectoryName(target)!));
+    });
+
+    /// <summary>
+    /// Round 3, item 3 (Sol's repro, three jobs): a file appears at the absent target while a later target is being
+    /// checked. Before the first replacement every absent target is checked again, so nothing is written.
+    /// </summary>
+    [RhinoFact]
+    public void AFileAppearingAtAnAbsentTargetDuringTheChecksWritesNothing() => host.Run(() =>
+    {
+        var (m, first) = Target("three-jobs");
+        string folder = Path.GetDirectoryName(first)!;
+        string absent = Path.Combine(folder, "absent.3dm"), third = Path.Combine(folder, "third.3dm");
+        File.WriteAllText(third, "the third file before the write");
+        var jobs = new[] { new WriteJob(m, first, FileVersion.Of(first)), new WriteJob(m, absent, null), new WriteJob(m, third, FileVersion.Of(third)) };
+        IReadOnlyList<WriteOutcome> outcomes = [];
+        Hook(ref ModelWrite.BeforeLock, p => { if (p == third) File.WriteAllText(absent, "appeared while third.3dm was checked"); },
+            () => outcomes = ModelWrite.WriteAll(jobs, backup: false, 8));
+        Assert.All(outcomes, o => Assert.False(o.Written, o.Message));
+        Assert.Contains("appeared", outcomes[1].Message);
+        Assert.Contains("no file was changed", outcomes[0].Message);
+        Assert.Equal("the file on disk before the write", File.ReadAllText(first));
+        Assert.Equal("the third file before the write", File.ReadAllText(third));
+        Assert.Equal("appeared while third.3dm was checked", File.ReadAllText(absent));
+        Assert.Empty(Leftovers(folder));
+    });
+
+    /// <summary>Round 3, item 5: named views are read, carried and written (RhinoCommon's file reader lists them).</summary>
+    [RhinoFact]
+    public void NamedViewsSurviveAWrite() => host.Run(() =>
+    {
+        string folder = Folder("named-views");
+        string source = Path.Combine(folder, "source.3dm");
+        using (var f = new File3dm())
+        {
+            Base(f);
+            var view = new ViewInfo { Name = "Front door" };
+            view.Viewport.SetCameraLocation(new Point3d(10, 10, 10));
+            f.AllNamedViews.Add(view);
+            Assert.True(f.Write(source, 8));
+        }
+        var m = ModelReader.FromFile(source);
+        string target = Path.Combine(folder, "written.3dm");
+        ModelWriter.Write(m, target, 8);
+        using var back = File3dm.Read(target);
+        Assert.NotNull(back.AllNamedViews.FindName("Front door"));
+        Assert.Equal(m.Fingerprint.Value, ModelReader.FromFile(target).Fingerprint.Value);
+    });
+
+    /// <summary>
+    /// Round 3, item 6: every file setting is carried (display precision, linetype scale, the current colour…), and
+    /// written as the source has it; none is listed as lost.
+    /// </summary>
+    [RhinoFact]
+    public void FileSettingsSurviveAWrite() => host.Run(() =>
+    {
+        string folder = Folder("settings");
+        string source = Path.Combine(folder, "source.3dm");
+        void Set(File3dmSettings s, string name, object value) => typeof(File3dmSettings).GetProperty(name)!.SetValue(s, value);
+        object? Get(File3dmSettings s, string name) => typeof(File3dmSettings).GetProperty(name)!.GetValue(s);
+        var wanted = new Dictionary<string, object> { ["ModelDistanceDisplayPrecision"] = 5, ["LinetypeDisplayScale"] = 2.5, ["PageDistanceDisplayPrecision"] = 4 };
+        using (var f = new File3dm())
+        {
+            Base(f);
+            foreach (var (k, v) in wanted) Set(f.Settings, k, v);
+            Assert.True(f.Write(source, 8));
+        }
+        Dictionary<string, object?> before;
+        using (var f = File3dm.Read(source)) before = wanted.Keys.Concat(["CurrentColor", "CurrentPlotColor"]).ToDictionary(k => k, k => Get(f.Settings, k));
+        var m = ModelReader.FromFile(source);
+        Assert.DoesNotContain(m.Losses, l => l.Contains("setting"));
+        string target = Path.Combine(folder, "written.3dm");
+        ModelWriter.Write(m, target, 8);
+        using var back = File3dm.Read(target);
+        foreach (var (k, v) in before) Assert.Equal(v, Get(back.Settings, k));
+    });
+
+    /// <summary>Round 3, item 7: a journal that can't be written before the old file moves aside stops the write cleanly.</summary>
+    [RhinoFact]
+    public void AJournalFailureBeforeTheOldFileMovesWritesNothing() => host.Run(() =>
+    {
+        var (m, target) = Target("journal-before");
+        IReadOnlyList<WriteOutcome> outcomes = [];
+        Hook(ref ModelWrite.JournalWrite, state => { if (state == "staged") throw new IOException("disk full (injected)"); },
+            () => outcomes = ModelWrite.WriteAll([new WriteJob(m, target, FileVersion.Of(target))], backup: false, 8));
+        Assert.False(Assert.Single(outcomes).Written);
+        Assert.Contains("journal could not be written", outcomes[0].Message);
+        Assert.Equal("the file on disk before the write", File.ReadAllText(target));
+        Assert.Empty(Leftovers(Path.GetDirectoryName(target)!));
+    });
+
+    /// <summary>
+    /// Round 3, item 7 (Sol's repro): a journal that can't be written once the old file is aside puts the original back,
+    /// instead of leaving the target missing.
+    /// </summary>
+    [RhinoFact]
+    public void AJournalFailureAfterTheOldFileMovedPutsItBack() => host.Run(() =>
+    {
+        var (m, target) = Target("journal-after");
+        IReadOnlyList<WriteOutcome> outcomes = [];
+        Hook(ref ModelWrite.JournalWrite, state => { if (state == "aside") throw new IOException("disk full (injected)"); },
+            () => outcomes = ModelWrite.WriteAll([new WriteJob(m, target, FileVersion.Of(target))], backup: false, 8));
+        var outcome = Assert.Single(outcomes);
+        Assert.False(outcome.Written);
+        Assert.Contains("journal couldn't be written", outcome.Message);
+        Assert.Contains("the original file was put back", outcome.Message);
+        Assert.Equal("the file on disk before the write", File.ReadAllText(target));
+        Assert.Empty(Leftovers(Path.GetDirectoryName(target)!));
+    });
+
+    /// <summary>Round 3, item 7: no exception escapes the commit without an outcome, at any step.</summary>
+    [RhinoFact]
+    public void AnUnexpectedExceptionAnywhereEndsInAnOutcome() => host.Run(() =>
+    {
+        var (m, target) = Target("unexpected");
+        IReadOnlyList<WriteOutcome> outcomes = [];
+        Hook(ref ModelWrite.BeforePublish, _ => throw new InvalidOperationException("something unforeseen (injected)"),
+            () => outcomes = ModelWrite.WriteAll([new WriteJob(m, target, FileVersion.Of(target))], backup: true, 8));
+        Assert.False(Assert.Single(outcomes).Written);
+        Assert.Contains("the original file was put back", outcomes[0].Message);
+        Assert.Equal("the file on disk before the write", File.ReadAllText(target));
+        // After the new file is in: written, and the old file's place is said.
+        Hook(ref ModelWrite.BeforeBackup, _ => throw new InvalidOperationException("something unforeseen (injected)"),
+            () => outcomes = ModelWrite.WriteAll([new WriteJob(m, target, FileVersion.Of(target))], backup: true, 8));
+        var written = Assert.Single(outcomes);
+        Assert.True(written.Written, written.Message);
+        Assert.NotNull(written.Recovery);
+        Assert.Equal("the file on disk before the write", File.ReadAllText(written.Recovery!));
+    });
+
+    /// <summary>
+    /// Round 3, item 8 (Sol's repros): files named like a journal that aren't one for this target ("{}", "[]", another
+    /// target's) are reported and left alone, never trusted, never deleted, and never make the review throw.
+    /// </summary>
+    [RhinoFact]
+    public void FilesNamedLikeAJournalAreLeftAlone() => host.Run(() =>
+    {
+        var (m, target) = Target("lookalikes");
+        string folder = Path.GetDirectoryName(target)!;
+        string empty = Path.Combine(folder, "~target.dittohopper-journal-1.json"), array = Path.Combine(folder, "~target.dittohopper-journal-2.json");
+        string other = Path.Combine(folder, "~target.dittohopper-journal-3.json");
+        File.WriteAllText(empty, "{}");
+        File.WriteAllText(array, "[]");
+        File.WriteAllText(other, """{"magic":"DittoHopper write journal","schema":2,"target":"other.3dm","state":"aside"}""");
+        var notes = ModelWrite.Interrupted(target);
+        Assert.Equal(3, notes.Count);
+        Assert.All(notes, n => Assert.Contains("isn't one for this file", n));
+        var outcome = Assert.Single(ModelWrite.WriteAll([new WriteJob(m, target, FileVersion.Of(target))], backup: false, 8));
+        Assert.True(outcome.Written, outcome.Message);
+        Assert.True(File.Exists(empty) && File.Exists(array) && File.Exists(other));
+        Assert.Equal("[]", File.ReadAllText(array));
+    });
+
+    /// <summary>Round 3, item 9: a folder's journal names only that folder's files, by leaf name: no other folder, no full path.</summary>
+    [RhinoFact]
+    public void AJournalNamesOnlyItsOwnFolder() => host.Run(() =>
+    {
+        var (m, first) = Target("journal-folders");
+        string elsewhere = Directory.CreateDirectory(Path.Combine(Path.GetDirectoryName(first)!, "elsewhere-secret")).FullName;
+        string second = Path.Combine(elsewhere, "second.3dm");
+        File.WriteAllText(second, "before");
+        var jobs = new[] { new WriteJob(m, first, FileVersion.Of(first)), new WriteJob(m, second, FileVersion.Of(second)) };
+        Hook(ref ModelWrite.BeforePublish, p => { if (p == first) throw new Interruption("Rhino stopped (injected)"); },
+            () => Assert.Throws<Interruption>(() => ModelWrite.WriteAll(jobs, backup: false, 8)));
+        string journal = File.ReadAllText(Directory.GetFiles(Path.GetDirectoryName(first)!, "~target.dittohopper-journal-*.json").Single());
+        output.WriteLine(journal);
+        Assert.Contains("\"target.3dm\"", journal);
+        Assert.DoesNotContain("second", journal);
+        Assert.DoesNotContain("elsewhere-secret", journal);
+        Assert.DoesNotContain(Path.GetDirectoryName(first)!.Replace("\\", "\\\\"), journal);
     });
 
     // ---- Lights and render settings ----

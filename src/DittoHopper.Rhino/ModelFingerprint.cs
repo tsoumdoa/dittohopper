@@ -87,6 +87,9 @@ public static class ModelFingerprint
         // always be read (a block definition whose id was set is looked up by its old one).
         using var file = File3dm.FromByteArray(bytes) ?? throw new InvalidDataException("The built model could not be read back.");
         Audit(m, file, written, losses);
+        losses.AddRange(m.Carried.Uncarried(file.Settings));
+        if (m.Settings.Units == global::Rhino.UnitSystem.CustomUnits)
+            losses.Add("its custom units (their name and scale) can't be written by RhinoCommon's file writer");
         return new Built(Of(file, bytes), losses);
     }
 
@@ -105,7 +108,7 @@ public static class ModelFingerprint
     public static Fingerprint OfFile(string path) => OfBytes(File.ReadAllBytes(path));
 
     private static Fingerprint Of(File3dm f, byte[] bytes) =>
-        Entries(f).Add("settings", "archive", new ExactHash("archive").Add(ArchiveVersion(bytes)).Finish()).Build();
+        Entries(f).Add("archive", "version", new ExactHash("archive").Add(ArchiveVersion(bytes)).Finish()).Build();
 
     /// <summary>The .3dm version in a file's header ("3D Geometry File Format" and the version, right-aligned in 8 characters).</summary>
     internal static long ArchiveVersion(byte[] bytes) =>
@@ -162,6 +165,14 @@ public static class ModelFingerprint
         fp.Add("settings", "preview", Preview(f.GetPreviewImage()));
         int cplane = 0;
         foreach (var c in f.AllNamedConstructionPlanes) fp.Add("cplane", $"{cplane++}", Properties(new ExactHash("cplane"), c).Finish());
+        // Every other table the file reader lists, so a file holding anything a write wouldn't put there is never "unchanged".
+        // (Never AllViews: in RhinoCommon it shares one table with AllNamedViews and, read first, empties both.)
+        foreach (var v in f.AllNamedViews) fp.Add("named-view", v.Name ?? "", Properties(new ExactHash("named-view"), v).Finish());
+        foreach (var e in f.EmbeddedFiles) fp.Add("embedded", e.Filename ?? e.Id.ToString(), Content("embedded", e));
+        foreach (var r in f.RenderMaterials) fp.Add("render", "material:" + Key(r), Content("render", r));
+        foreach (var r in f.RenderEnvironments) fp.Add("render", "environment:" + Key(r), Content("render", r));
+        foreach (var r in f.RenderTextures) fp.Add("render", "texture:" + Key(r), Content("render", r));
+        foreach (var d in f.PlugInData) fp.Add("plug-in", d.PlugInId.ToString(), new ExactHash("plug-in").Add(d.PlugInId).Finish());
         for (int i = 0; i < f.Strings.Count; i++)
             if (f.Strings.GetKey(i) is { } key) fp.Add("text", key, new ExactHash("text").Add(f.Strings.GetValue(i)).Finish());
         foreach (var x in f.AllLayers) fp.Add("layer", x.Id.ToString(), Json(x, "layer"));
@@ -207,6 +218,36 @@ public static class ModelFingerprint
     }
 
     private static UInt128 Json(global::Rhino.Runtime.CommonObject o, string tag) => new ExactHash(tag).Add(Normalised(o)).Finish();
+
+    /// <summary>An entry with no settled serialization of its own (render content, an embedded file): its serialization when
+    /// it has one, else its id, kind, name and XML, as far as RhinoCommon exposes them.</summary>
+    private static UInt128 Content(string tag, object o)
+    {
+        var h = new ExactHash(tag).Add(o.GetType().FullName);
+        if (o is global::Rhino.Runtime.CommonObject co)
+        {
+            try { return h.Add(Normalised(co)).Finish(); }
+            catch (Exception ex) when (ex is InvalidOperationException or NotSupportedException or ArgumentException) { }
+        }
+        foreach (string name in new[] { "Id", "TypeId", "Name", "Filename", "Xml" })
+            if (o.GetType().GetProperty(name) is { } p)
+            {
+                try { h.Add(name).Add(p.GetValue(o)?.ToString()); }
+                catch (System.Reflection.TargetInvocationException) { h.Add(name).Add("?"); }
+            }
+        return h.Finish();
+    }
+
+    private static string Key(object o)
+    {
+        try { return o.GetType().GetProperty("Id")?.GetValue(o)?.ToString() ?? o.GetHashCode().ToString(System.Globalization.CultureInfo.InvariantCulture); }
+        catch (System.Reflection.TargetInvocationException) { return "?"; }
+    }
+
+    /// <summary>One value's exact hash, as the settings fingerprint takes it: for checking settings one by one.</summary>
+    internal static UInt128 Value(object? value) => Properties(new ExactHash("value"), new Box(value)).Finish();
+
+    private sealed record Box(object? Value);
 
     /// <summary>An object's opennurbs serialization, normalised (<see cref="ArchiveNormaliser"/>), with volatile ids zeroed.</summary>
     internal static byte[] Normalised(global::Rhino.Runtime.CommonObject o, IReadOnlyList<Guid>? members = null) =>

@@ -393,6 +393,19 @@ public sealed class AuthoringTests
         Assert.Contains("2 objects differ", Quiet(2, "object").Summary);
     }
 
+    /// <summary>Round 3, item 11: a change of .3dm version alone says "file version changes", not "settings changed".</summary>
+    [Fact]
+    public void AVersionOnlyChangeSaysFileVersionChanges()
+    {
+        var plan = FilePlan.Decide(Facts(V1, "d1") with
+        {
+            Review = new ReviewCounts(0, 0, 0, 0, 10), DifferingSections = ["archive"], DiskArchiveVersion = 7, WriteVersion = 8,
+        }, 8);
+        Assert.Equal(FileStatus.Quiet, plan.Status);
+        Assert.Contains("file version changes (7 → 8)", plan.Summary);
+        Assert.DoesNotContain("settings", plan.Summary);
+    }
+
     [Fact]
     public void ExactHashesArePrefixedAndUnsnapped()
     {

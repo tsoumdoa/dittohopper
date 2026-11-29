@@ -17,6 +17,7 @@ public static class NativeFile
     }
 
     private const uint GenericRead = 0x80000000, Delete = 0x00010000, ReadAttributes = 0x80;
+    // (Rights used by the staging file and the lock: see CreateExclusive and OpenExclusive.)
     private const uint OpenExisting = 3, BackupSemantics = 0x02000000;
     private const int FileRenameInfoClass = 3, FileDispositionInfoClass = 4;
 
@@ -29,10 +30,148 @@ public static class NativeFile
     /// </summary>
     public static SafeFileHandle OpenExclusive(string path, out int error)
     {
-        var h = CreateFileW(path, GenericRead | Delete | ReadAttributes, 0, IntPtr.Zero, OpenExisting, 0, IntPtr.Zero);
+        var h = CreateFileW(path, GenericRead | Delete | ReadAttributes | ReadControl, 0, IntPtr.Zero, OpenExisting, 0, IntPtr.Zero);
         error = h.IsInvalid ? Marshal.GetLastWin32Error() : 0;
         return h;
     }
+
+    private const uint GenericWrite = 0x40000000, ReadControl = 0x00020000, WriteDac = 0x00040000, WriteOwner = 0x00080000, Synchronize = 0x00100000;
+
+    /// <summary>
+    /// Creates a new file (never an existing one) and holds it with no sharing, with every right a staging file needs: its
+    /// bytes, its streams and its security written, then renamed into place or deleted, all through this one handle.
+    /// Invalid on failure, with the Win32 error (<see cref="FileExists"/> when the name is taken).
+    /// </summary>
+    public static SafeFileHandle CreateExclusive(string path, out int error)
+    {
+        var h = CreateFileW(path, GenericRead | GenericWrite | Delete | ReadAttributes | ReadControl | WriteDac | WriteOwner, 0, IntPtr.Zero, 1 /* CREATE_NEW */, 0, IntPtr.Zero);
+        error = h.IsInvalid ? Marshal.GetLastWin32Error() : 0;
+        return h;
+    }
+
+    /// <summary>Forces what was written through the handle to the disk.</summary>
+    public static bool Flush(SafeFileHandle h) => FlushFileBuffers(h);
+
+    /// <summary>
+    /// The named data streams of an open file (<c>:name:$DATA</c>, the unnamed main stream left out), read through its
+    /// handle. Null when Windows can't list them.
+    /// </summary>
+    public static IReadOnlyList<string>? Streams(SafeFileHandle h)
+    {
+        int size = 64 * 1024;
+        IntPtr buffer = Marshal.AllocHGlobal(size);
+        try
+        {
+            if (!GetFileInformationByHandleEx(h, 7 /* FileStreamInfo */, buffer, (uint)size))
+                return Marshal.GetLastWin32Error() == 38 /* ERROR_HANDLE_EOF: no streams */ ? [] : null;
+            var names = new List<string>();
+            for (int at = 0; ;)
+            {
+                int next = Marshal.ReadInt32(buffer, at);
+                int length = Marshal.ReadInt32(buffer, at + 4);
+                string name = Marshal.PtrToStringUni(buffer + at + 24, length / 2);
+                if (name != "::$DATA") names.Add(name);
+                if (next == 0) break;
+                at += next;
+            }
+            return names;
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(buffer);
+        }
+    }
+
+    /// <summary>Reads a named stream of an open file (<c>:name:$DATA</c>) through its handle.</summary>
+    public static byte[] ReadStream(SafeFileHandle file, string stream)
+    {
+        using var s = Relative(file, stream, GenericRead, 1 /* FILE_OPEN */);
+        long length = RandomAccess.GetLength(s);
+        var bytes = new byte[length];
+        for (int read = 0; read < length;)
+        {
+            int n = RandomAccess.Read(s, bytes.AsSpan(read), read);
+            if (n == 0) break;
+            read += n;
+        }
+        return bytes;
+    }
+
+    /// <summary>Writes a new named stream on an open file (<c>:name:$DATA</c>) through its handle.</summary>
+    public static void WriteStream(SafeFileHandle file, string stream, byte[] bytes)
+    {
+        using var s = Relative(file, stream, GenericWrite, 2 /* FILE_CREATE */);
+        RandomAccess.Write(s, bytes, 0);
+        FlushFileBuffers(s);
+    }
+
+    /// <summary>
+    /// The file system of the volume an open file is on ("NTFS", "ReFS", "FAT32", "exFAT"…), or null when Windows can't say.
+    /// </summary>
+    public static string? FileSystem(SafeFileHandle h)
+    {
+        var name = new char[64];
+        return GetVolumeInformationByHandleW(h, null, 0, out _, out _, out _, name, (uint)name.Length) ? new string(name).TrimEnd('\0') : null;
+    }
+
+    /// <summary>A stream of an open file, opened relative to its handle (so the file's own no-sharing lock still holds).</summary>
+    private static SafeFileHandle Relative(SafeFileHandle file, string stream, uint access, uint disposition)
+    {
+        IntPtr text = Marshal.StringToHGlobalUni(stream);
+        IntPtr name = Marshal.AllocHGlobal(IntPtr.Size * 2);
+        try
+        {
+            Marshal.WriteInt16(name, 0, (short)(stream.Length * 2));
+            Marshal.WriteInt16(name, 2, (short)(stream.Length * 2));
+            Marshal.WriteIntPtr(name, IntPtr.Size, text);
+            var attributes = new ObjectAttributes
+            {
+                Length = Marshal.SizeOf<ObjectAttributes>(), RootDirectory = file.DangerousGetHandle(), ObjectName = name, Attributes = 0x40, // case-insensitive
+            };
+            int status = NtCreateFile(out var h, access | Synchronize, ref attributes, out _, IntPtr.Zero, 0x80, 7, disposition,
+                0x20 | 0x40 /* synchronous, not a directory */, IntPtr.Zero, 0);
+            if (status != 0)
+            {
+                h.Dispose();
+                throw new IOException($"The stream {stream} couldn't be opened (NTSTATUS 0x{status:x8}).");
+            }
+            return h;
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(name);
+            Marshal.FreeHGlobal(text);
+        }
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct ObjectAttributes
+    {
+        public int Length;
+        public IntPtr RootDirectory, ObjectName;
+        public uint Attributes;
+        public IntPtr SecurityDescriptor, SecurityQualityOfService;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct IoStatusBlock
+    {
+        public IntPtr Status, Information;
+    }
+
+    [DllImport("ntdll")]
+    private static extern int NtCreateFile(out SafeFileHandle handle, uint access, ref ObjectAttributes attributes, out IoStatusBlock status,
+        IntPtr allocation, uint fileAttributes, uint share, uint disposition, uint options, IntPtr ea, uint eaLength);
+
+    [DllImport("kernel32", SetLastError = true)]
+    private static extern bool FlushFileBuffers(SafeFileHandle h);
+
+    [DllImport("kernel32", SetLastError = true)]
+    private static extern bool GetFileInformationByHandleEx(SafeFileHandle h, int infoClass, IntPtr info, uint size);
+
+    [DllImport("kernel32", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool GetVolumeInformationByHandleW(SafeFileHandle h, char[]? volume, uint volumeSize, out uint serial,
+        out uint maxComponent, out uint flags, char[] fileSystem, uint fileSystemSize);
 
     /// <summary>Opens an existing file or folder only to read its attributes, sharing everything (it locks nothing).</summary>
     public static SafeFileHandle OpenForIdentity(string path) =>

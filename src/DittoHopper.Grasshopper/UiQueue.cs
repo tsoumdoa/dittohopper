@@ -28,6 +28,8 @@ internal static class UiQueue
     /// <summary>The clock deadlines are measured with (milliseconds): tests replace it.</summary>
     internal static Func<long> Clock = () => Environment.TickCount64;
 
+    private static string Late => $"it waited more than {TimeoutMs / 1000} s for Grasshopper and Rhino to be free";
+
     private sealed record Item(Action Run, Action<string> Expired, long Deadline);
 
     private static readonly List<Item> pending = [];
@@ -71,15 +73,24 @@ internal static class UiQueue
         foreach (var late in pending.Where(i => now > i.Deadline).ToList())
         {
             pending.Remove(late);
-            late.Expired($"it waited more than {TimeoutMs / 1000} s for Grasshopper and Rhino to be free");
+            late.Expired(Late);
         }
         int ran = 0;
         if (!AnySolving(alsoCheck))
         {
             var work = pending.ToList();
             pending.Clear();
-            foreach (var item in work) item.Run();
-            ran = work.Count;
+            foreach (var item in work)
+            {
+                // Each item's deadline is checked just before it runs: an earlier item may have taken the time.
+                if (Clock() > item.Deadline)
+                {
+                    item.Expired(Late);
+                    continue;
+                }
+                item.Run();
+                ran++;
+            }
         }
         if (pending.Count == 0 && hooked)
         {

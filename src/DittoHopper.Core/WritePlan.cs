@@ -102,10 +102,12 @@ public sealed record FilePlan(FileFacts Facts, FileStatus Status, string Summary
         {
             "layer" => "layers", "material" => "materials", "linetype" => "linetypes", "dimstyle" => "dimension styles",
             "group" => "groups", "hatch-pattern" => "hatch patterns", "block" => "block definitions", "text" => "document user text",
+            "view" => "views", "named-view" => "named views", "embedded" => "embedded files", "render" => "render content", "plug-in" => "plug-in data",
             _ => null,
         }).OfType<string>().ToList();
         if (tables.Count > 0) parts.Add($"tables changed ({string.Join(", ", tables)})");
-        if (f.DiskArchiveVersion is int v && f.WriteVersion is int w && v != w) parts.Add($"the file is version {v}, the write is version {w}");
+        if (sections.Contains("archive"))
+            parts.Add(f.DiskArchiveVersion is int v && f.WriteVersion is int w ? $"file version changes ({v} → {w})" : "file version changes");
         return parts.Count > 0 ? string.Join("; ", parts) : "the file differs in data the review doesn't compare";
     }
 }

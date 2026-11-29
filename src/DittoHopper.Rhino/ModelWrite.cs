@@ -1,3 +1,4 @@
+using System.Security.AccessControl;
 using System.Text.Json;
 using DittoHopper.Core;
 using Microsoft.Win32.SafeHandles;
@@ -54,6 +55,9 @@ public static class ModelWrite
 
     /// <summary>Test hook: each staging file's path, once it is created and before its bytes are written.</summary>
     internal static Action<string>? StagingCreated;
+
+    /// <summary>Test hooks: before the old file's security is copied (with the target); before each journal update (with the state).</summary>
+    internal static Action<string>? BeforeSecurity, JournalWrite;
 
     /// <summary>The first backup name tried for <paramref name="path"/>: <c>name.bak.3dm</c> beside it.</summary>
     public static string BackupPath(string path) => Path.Combine(Path.GetDirectoryName(path)!, Path.GetFileNameWithoutExtension(path) + ".bak.3dm");
@@ -156,31 +160,33 @@ public static class ModelWrite
         // Names the write will use: never a target, a planned file, a staging file or another backup.
         var reserved = new HashSet<FileKey>(jobs.Select(j => PathIdentity.Of(j.Path)).Concat((planned ?? []).Select(PathIdentity.Of)));
         var attempt = new Attempt();
-        var staged = new string[n];
-        try
-        {
-            for (int i = 0; i < n; i++)
-            {
-                byte[] bytes = ModelWriter.Bytes(jobs[i].Model, version);
-                string folder = Path.GetDirectoryName(jobs[i].Path)!;
-                attempt.CreateFolder(folder);
-                staged[i] = attempt.Stage(folder, Path.GetFileNameWithoutExtension(jobs[i].Path), bytes);
-                reserved.Add(PathIdentity.Of(staged[i]));
-                AfterTemp?.Invoke(jobs[i].Path);
-            }
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException or InvalidOperationException or NotSupportedException or ArgumentException)
-        {
-            attempt.Undo();
-            return [.. jobs.Select(j => NotWritten(j.Path, $"a staging file could not be written ({ex.Message.TrimEnd('.')}); no file was changed"))];
-        }
-        foreach (var job in jobs) AfterStaging?.Invoke(job.Path);
-
+        var staged = new Staged[n];
         var locks = new SafeFileHandle?[n];
         var journals = new Journal?[n];
+        var notes = new string?[n];
         try
         {
-            // Every target checked again and, if it exists, locked: from here on, the file replaced is the one verified.
+            try
+            {
+                for (int i = 0; i < n; i++)
+                {
+                    byte[] bytes = ModelWriter.Bytes(jobs[i].Model, version);
+                    string folder = Path.GetDirectoryName(jobs[i].Path)!;
+                    attempt.CreateFolder(folder);
+                    staged[i] = attempt.Stage(folder, Path.GetFileNameWithoutExtension(jobs[i].Path), bytes);
+                    reserved.Add(PathIdentity.Of(staged[i].Path));
+                    AfterTemp?.Invoke(jobs[i].Path);
+                }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException or InvalidOperationException or NotSupportedException or ArgumentException)
+            {
+                attempt.Undo();
+                return [.. jobs.Select(j => NotWritten(j.Path, $"a staging file could not be written ({ex.Message.TrimEnd('.')}); no file was changed"))];
+            }
+            foreach (var job in jobs) AfterStaging?.Invoke(job.Path);
+
+            // Every target checked again and, if it exists, locked for the whole write: from here on, the file replaced is
+            // the one verified, and nobody else can open it.
             for (int i = 0; i < n; i++)
             {
                 var job = jobs[i];
@@ -192,6 +198,8 @@ public static class ModelWrite
                 }
                 if (why is null && job.Reviewed is { } reviewed) why = Lock(job.Path, reviewed, out locks[i]);
                 else if (why is null && (File.Exists(job.Path) || Directory.Exists(job.Path))) why = "a file appeared there since this review; review again";
+                // The old file's data streams and access rules go onto the new one, through both handles, or it isn't replaced.
+                if (why is null && locks[i] is { } original) why = KeepFromOriginal(job.Path, original, staged[i].Handle, out notes[i]);
                 if (why is not null) outcomes[i] = NotWritten(job.Path, why);
             }
             if (outcomes.Any(o => o is not null))
@@ -200,42 +208,72 @@ public static class ModelWrite
                 return Stopped(jobs, outcomes);
             }
 
-            string batch = Guid.NewGuid().ToString("N")[..12];
             try
             {
-                for (int i = 0; i < n; i++) journals[i] = Journal.Create(jobs[i].Path, batch, staged[i], [.. jobs.Select(j => j.Path)], attempt);
+                for (int i = 0; i < n; i++)
+                {
+                    string folder = Path.GetDirectoryName(jobs[i].Path)!;
+                    // A folder's journal names only that folder's files, by leaf name.
+                    var here = jobs.Where(j => PathIdentity.Comparer.Equals(Path.GetDirectoryName(j.Path), folder)).Select(j => Path.GetFileName(j.Path)).ToList();
+                    journals[i] = Journal.Create(jobs[i].Path, staged[i].Path, here, attempt);
+                }
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
-                foreach (var j in journals) j?.Close();
+                foreach (var j in journals) j?.TryDelete();
                 attempt.Undo();
                 return [.. jobs.Select(j => NotWritten(j.Path, $"its progress journal could not be written ({ex.Message.TrimEnd('.')}); no file was changed"))];
             }
 
+            // Right before the first replacement, every target the review saw absent must still be absent: a conflict now
+            // still stops the whole write. (Existing targets are locked.)
+            for (int i = 0; i < n; i++)
+                if (jobs[i].Reviewed is null && (File.Exists(jobs[i].Path) || Directory.Exists(jobs[i].Path)))
+                    outcomes[i] = NotWritten(jobs[i].Path, "a file appeared there since this review; review again");
+            if (outcomes.Any(o => o is not null))
+            {
+                foreach (var j in journals) j?.TryDelete();
+                attempt.Undo();
+                return Stopped(jobs, outcomes);
+            }
+
             for (int i = 0; i < n; i++)
             {
-                outcomes[i] = Commit(jobs[i], staged[i], locks[i], backup, reserved, journals[i]!);
-                if (outcomes[i]!.Written) continue;
+                try
+                {
+                    outcomes[i] = Commit(jobs[i], staged[i], locks[i], backup, reserved, journals[i]!);
+                }
+                catch (Exception ex) when (ex is not Interruption)
+                {
+                    // Commit answers for every failure it knows; this is the last word for one it doesn't.
+                    outcomes[i] = NotWritten(jobs[i].Path, $"an unexpected error ({ex.Message.TrimEnd('.')}); {Where(jobs[i].Path, staged[i], locks[i])}");
+                }
+                if (outcomes[i]!.Written)
+                {
+                    if (notes[i] is { } note) outcomes[i] = outcomes[i]! with { Message = $"{outcomes[i]!.Message}; {note}" };
+                    continue;
+                }
                 string stopped = Path.GetFileName(jobs[i].Path);
                 for (int k = i + 1; k < n; k++)
                 {
-                    Delete(staged[k]);
-                    journals[k]!.Delete();
+                    staged[k].Discard();
+                    journals[k]!.TryDelete();
                     outcomes[k] = NotWritten(jobs[k].Path, $"the write stopped at {stopped}, so this file was not written; it is untouched");
                 }
                 break;
             }
             // The write ended: the journals of files written cleanly go; those that left a file behind stay.
-            foreach (var j in journals) if (j is { Completed: true }) j.Delete();
+            foreach (var j in journals) if (j is { Completed: true }) j.TryDelete();
         }
         finally
         {
             foreach (var h in locks) h?.Dispose(); // closes, and deletes an old file marked for deletion
+            foreach (var s in staged) s?.Handle.Dispose(); // a published file is the target now; a discarded one is deleted
             foreach (var j in journals) j?.Close(); // an interrupted write leaves its journals as they were
         }
         // A file written over an earlier interrupted write: that write's journal is answered.
         for (int i = 0; i < n; i++)
-            if (outcomes[i] is { Written: true, Recovery: null }) Journal.Clear(jobs[i].Path, except: journals[i]);
+            if (outcomes[i] is { Written: true, Recovery: null }) Journal.Clear(jobs[i].Path);
         return [.. outcomes.Select((o, i) => o ?? NotWritten(jobs[i].Path, "not written"))];
     }
 
@@ -248,30 +286,92 @@ public static class ModelWrite
             $"{first} can't be written, and a write is all or nothing until its first file is replaced; no file was changed"))];
     }
 
+    /// <summary>Where a file's pieces are, read from the disk, for an outcome no step could describe.</summary>
+    private static string Where(string path, Staged staged, SafeFileHandle? old)
+    {
+        var parts = new List<string> { File.Exists(path) ? "a file is at the target" : "the target is missing" };
+        if (old is not null && NativeFile.FinalPath(old) is { } at && !PathIdentity.Comparer.Equals(at, path)) parts.Add($"the original file is at {at}");
+        if (!staged.Published && File.Exists(staged.Path)) parts.Add($"the new file is at {staged.Path}");
+        return string.Join("; ", parts);
+    }
+
+    /// <summary>
+    /// Copies what the old file carries besides its content onto the staged one, through both handles: its named data
+    /// streams (<c>:Zone.Identifier</c> included: the new file keeps the original's mark, never gains one) and its security
+    /// (owner where permitted, and access rules, which must come out exactly the same). Null when done; otherwise why the
+    /// file can't be replaced. <paramref name="note"/> says what was kept only in part (the owner).
+    /// </summary>
+    private static string? KeepFromOriginal(string path, SafeFileHandle original, SafeFileHandle staged, out string? note)
+    {
+        note = null;
+        if (NativeFile.Streams(original) is not { } streams) return "its alternate data streams can't be listed, so they couldn't be kept";
+        foreach (string stream in streams)
+        {
+            try
+            {
+                NativeFile.WriteStream(staged, stream, NativeFile.ReadStream(original, stream));
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                return $"its data stream {stream} can't be copied to the new file ({ex.Message.TrimEnd('.')})";
+            }
+        }
+        try
+        {
+            BeforeSecurity?.Invoke(path);
+            using var from = new FileStream(new SafeFileHandle(original.DangerousGetHandle(), ownsHandle: false), FileAccess.Read);
+            using var to = new FileStream(new SafeFileHandle(staged.DangerousGetHandle(), ownsHandle: false), FileAccess.ReadWrite);
+            var security = from.GetAccessControl();
+            var sections = AccessControlSections.Owner | AccessControlSections.Group | AccessControlSections.Access;
+            // A FileSecurity persists only sections marked modified: build one from the original's descriptor, so all of it is written.
+            var copy = new FileSecurity();
+            copy.SetSecurityDescriptorSddlForm(security.GetSecurityDescriptorSddlForm(sections), sections);
+            try
+            {
+                to.SetAccessControl(copy);
+            }
+            catch (Exception ex) when (ex is UnauthorizedAccessException or System.Security.AccessControl.PrivilegeNotHeldException or InvalidOperationException)
+            {
+                // The owner (another user's) can't be set without a privilege: keep the access rules, and say so.
+                var rules = new FileSecurity();
+                rules.SetSecurityDescriptorSddlForm(security.GetSecurityDescriptorSddlForm(AccessControlSections.Access), AccessControlSections.Access);
+                to.SetAccessControl(rules);
+                note = "its owner couldn't be kept (the new file is yours); its access rules were";
+            }
+            string want = security.GetSecurityDescriptorSddlForm(AccessControlSections.Access);
+            string got = to.GetAccessControl().GetSecurityDescriptorSddlForm(AccessControlSections.Access);
+            if (want != got) return "its access rules couldn't be kept exactly on the new file, so it isn't replaced (a write must not change who can open it)";
+            return null;
+        }
+        catch (Exception ex) when (ex is UnauthorizedAccessException or IOException or InvalidOperationException or System.Security.AccessControl.PrivilegeNotHeldException)
+        {
+            return $"its access rules can't be copied to the new file ({ex.Message.TrimEnd('.')}), so it isn't replaced (a write must not change who can open it)";
+        }
+    }
+
     /// <summary>
     /// Writes one file, never overwriting one: the old file (locked by <paramref name="old"/>) goes aside under a recovery
-    /// name, the staged file moves in, and the old file becomes the backup or is deleted. Says where every file is.
+    /// name, the staged file is renamed into place through its own handle, and the old file becomes the backup or is deleted.
+    /// Any failure once the old file is aside, the journal's included, puts it back or says exactly where it is.
     /// </summary>
-    private static WriteOutcome Commit(WriteJob job, string temp, SafeFileHandle? old, bool keepBackup, HashSet<FileKey> reserved, Journal journal)
+    private static WriteOutcome Commit(WriteJob job, Staged staged, SafeFileHandle? old, bool keepBackup, HashSet<FileKey> reserved, Journal journal)
     {
         string path = job.Path;
         if (old is null)
         {
-            try
-            {
-                BeforePublish?.Invoke(path);
-                File.Move(temp, path, overwrite: false); // refuses if a file appeared meanwhile
-            }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            int published = Publish(staged, path, out string? fault);
+            if (published != 0)
             {
                 bool appeared = File.Exists(path) || Directory.Exists(path);
-                Delete(temp);
-                journal.Finish(File.Exists(temp) ? $"the new file is left at {temp}" : null);
-                return NotWritten(path, (appeared ? "a file appeared there just before the write; it is untouched" : ex.Message.TrimEnd('.') + "; nothing was written there")
-                    + (File.Exists(temp) ? $"; the new file is left at {temp}" : ""));
+                bool discarded = staged.Discard();
+                string message = (appeared ? "a file appeared there just before the write; it is untouched" : (fault ?? $"Windows error {published}") + "; nothing was written there")
+                    + (discarded ? "" : $"; the new file is left at {staged.Path}");
+                if (discarded) journal.TryDelete();
+                else journal.TryFinish(message);
+                return NotWritten(path, message);
             }
-            journal.Complete();
-            return new WriteOutcome(path, true, "written (new file)", FileVersion.Of(path));
+            journal.TryComplete();
+            return new WriteOutcome(path, true, "written (new file)", staged.Version);
         }
 
         // The old file aside, through the handle that verified it: a name nothing holds (a rename never replaces).
@@ -286,37 +386,54 @@ public static class ModelWrite
         }
         if (recovery is null)
         {
-            Delete(temp);
-            journal.Delete();
+            staged.Discard();
+            journal.TryDelete();
             return NotWritten(path, $"the file couldn't be moved aside to be replaced (Windows error {error}); it is untouched");
         }
         recovery = NativeFile.FinalPath(old) ?? recovery; // where Windows says it is now
         reserved.Add(PathIdentity.Of(recovery));
-        journal.Update("aside", recovery: recovery);
 
+        bool done = false;
         try
         {
-            BeforePublish?.Invoke(path);
-            File.Move(temp, path, overwrite: false); // refuses if a file appeared in the moment the name was free
+            journal.Update("aside", recovery: recovery);
+            int published = Publish(staged, path, out string? fault);
+            if (published != 0) throw new PublishFailed(published, fault);
+            done = true;
+            journal.Update("written");
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        catch (Exception ex) when (ex is not Interruption && !done)
         {
+            // Not replaced: put the original back if its name is free, or say exactly where it is.
             bool appeared = File.Exists(path) || Directory.Exists(path);
-            var state = new List<string>();
             bool back = !appeared && NativeFile.Rename(old, path) == 0;
-            state.Add(back ? "the original file was put back" : appeared
-                ? $"a file appeared there just before the write and is untouched; the original file is kept at {recovery}"
-                : $"the original file is kept at {recovery}");
-            Delete(temp);
-            state.Add(File.Exists(temp) ? $"the new file is left at {temp}" : "the new file was discarded");
-            string message = $"{(appeared ? "a file appeared at the target" : ex.Message.TrimEnd('.'))}; {string.Join("; ", state)}";
-            if (back && !File.Exists(temp)) journal.Delete();
-            else journal.Finish(message);
+            var state = new List<string>
+            {
+                back ? "the original file was put back" : appeared
+                    ? $"a file appeared there just before the write and is untouched; the original file is kept at {recovery}"
+                    : $"the original file is kept at {recovery}",
+            };
+            bool discarded = staged.Discard();
+            state.Add(discarded ? "the new file was discarded" : $"the new file is left at {staged.Path}");
+            string reason = ex switch
+            {
+                PublishFailed p when p.Error == NativeFile.AlreadyExists || appeared => "a file appeared at the target",
+                PublishFailed p => p.Fault ?? $"Windows error {p.Error}",
+                IOException or UnauthorizedAccessException when !journal.Healthy => $"its progress journal couldn't be written ({ex.Message.TrimEnd('.')})",
+                _ => ex.Message.TrimEnd('.'),
+            };
+            string message = $"{reason}; {string.Join("; ", state)}";
+            if (back && discarded) journal.TryDelete();
+            else journal.TryFinish(message);
             return NotWritten(path, message) with { Recovery = back ? null : recovery };
         }
-        journal.Update("written", recovery: recovery);
+        catch (Exception ex) when (ex is not Interruption)
+        {
+            // Written, and only the journal's note failed: carry on, the old file is still at its recovery name.
+            _ = ex;
+        }
 
-        var version = FileVersion.Of(path);
+        var version = staged.Version;
         if (keepBackup)
         {
             string backupPath = UniqueBackup(path, reserved);
@@ -324,228 +441,300 @@ public static class ModelWrite
             try
             {
                 BeforeBackup?.Invoke(path);
-                error = NativeFile.Rename(old, backupPath); // refuses if that name was taken meanwhile
+                error = NativeFile.Rename(old, backupPath); // refuses if that name was taken meanwhile; the old file keeps its own security and streams
             }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            catch (Exception ex) when (ex is not Interruption)
             {
                 error = -1;
             }
             if (error == 0)
             {
-                journal.Complete();
+                journal.TryComplete();
                 return new WriteOutcome(path, true, $"written, the old file kept as {Path.GetFileName(backupPath)}", version) { Backup = NativeFile.FinalPath(old) ?? backupPath };
             }
             string why = error == NativeFile.AlreadyExists || File.Exists(backupPath) ? $"{Path.GetFileName(backupPath)} appeared just before it was moved there" : $"Windows error {error}";
             string kept = $"written; the old file is kept at {recovery} ({why})";
-            journal.Finish(kept);
+            journal.TryFinish(kept);
             return new WriteOutcome(path, true, kept, version) { Recovery = recovery };
         }
         error = NativeFile.DeleteOnClose(old); // deleted when the lock is released
         if (error == 0)
         {
-            journal.Complete();
+            journal.TryComplete();
             return new WriteOutcome(path, true, "written", version);
         }
         string left = $"written; the old file couldn't be deleted (Windows error {error}) and is at {recovery}";
-        journal.Finish(left);
+        journal.TryFinish(left);
         return new WriteOutcome(path, true, left, version) { Recovery = recovery };
+    }
+
+    /// <summary>Renames the staged file into place through its own handle, never replacing a file. 0, or the Win32 error.</summary>
+    private static int Publish(Staged staged, string path, out string? fault)
+    {
+        fault = null;
+        try
+        {
+            BeforePublish?.Invoke(path);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            fault = ex.Message.TrimEnd('.');
+            return -1;
+        }
+        int error = NativeFile.Rename(staged.Handle, path);
+        if (error == 0) staged.Published = true;
+        return error;
+    }
+
+    private sealed class PublishFailed(int error, string? fault) : IOException(fault ?? $"Windows error {error}")
+    {
+        public int Error { get; } = error;
+        public string? Fault { get; } = fault;
     }
 
     /// <summary>
     /// What journals beside <paramref name="target"/> say an interrupted or failed write left behind: one message each,
-    /// for the review to show. Empty when there are none.
+    /// for the review to show. A file named like a journal that isn't one for this target is noted and left alone. Never
+    /// throws.
     /// </summary>
     public static IReadOnlyList<string> Interrupted(string target) => Journal.Read(target);
 
-    private static void Delete(string? path)
+    /// <summary>A staging file, held by its handle from creation until the write ends: published or discarded through it.</summary>
+    private sealed class Staged(string path, SafeFileHandle handle)
     {
-        if (path is null) return;
-        try { File.Delete(path); }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+        public string Path { get; } = path;
+        public SafeFileHandle Handle { get; } = handle;
+        public bool Published { get; set; }
+
+        public FileVersion? Version => NativeFile.Query(Handle)?.Version;
+
+        /// <summary>Marks it to be deleted when its handle closes (never by path). True when it will be gone.</summary>
+        public bool Discard() => Published || Handle.IsClosed ? !Published : NativeFile.DeleteOnClose(Handle) == 0;
     }
 
     /// <summary>Every file and folder one write creates, so a failure before the first replacement removes them all.</summary>
     private sealed class Attempt
     {
-        private readonly List<string> files = [], folders = [];
+        private readonly List<Staged> files = [];
+        private readonly List<string> folders = [];
 
         public void CreateFolder(string folder)
         {
             var missing = new List<string>();
-            for (string? f = folder; f is not null && !Directory.Exists(f); f = Path.GetDirectoryName(f)) missing.Add(f);
+            for (string? f = folder; f is not null && !Directory.Exists(f); f = System.IO.Path.GetDirectoryName(f)) missing.Add(f);
             Directory.CreateDirectory(folder);
             folders.AddRange(missing); // deepest first
         }
 
-        /// <summary>A staging file created exclusively; only a name collision is retried, and a failed write deletes it.</summary>
-        public string Stage(string folder, string name, byte[] bytes)
+        /// <summary>
+        /// A staging file created exclusively and held by its handle; only a name collision is retried, and a failed write
+        /// discards it through that handle.
+        /// </summary>
+        public Staged Stage(string folder, string name, byte[] bytes)
         {
             for (int attempt = 0; ; attempt++)
             {
-                string path = Path.Combine(folder, $"~{name}.dittohopper-{Guid.NewGuid():N}.tmp");
-                FileStream stream;
-                try
+                string path = System.IO.Path.Combine(folder, $"~{name}.dittohopper-{Guid.NewGuid():N}.tmp");
+                var handle = NativeFile.CreateExclusive(path, out int error);
+                if (handle.IsInvalid)
                 {
-                    stream = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+                    handle.Dispose();
+                    if (error is NativeFile.FileExists or NativeFile.AlreadyExists && attempt < 8) continue; // that name is taken: another random one
+                    throw new IOException($"{System.IO.Path.GetFileName(path)} couldn't be created (Windows error {error})");
                 }
-                catch (IOException ex) when (Taken(ex) && attempt < 8)
-                {
-                    continue; // that name is taken: another random one
-                }
-                files.Add(path);
-                using (stream)
-                {
-                    StagingCreated?.Invoke(path);
-                    stream.Write(bytes);
-                    stream.Flush(flushToDisk: true);
-                }
-                return path;
+                var staged = new Staged(path, handle);
+                files.Add(staged);
+                StagingCreated?.Invoke(path);
+                RandomAccess.Write(handle, bytes, 0);
+                if (!NativeFile.Flush(handle)) throw new IOException($"{System.IO.Path.GetFileName(path)} couldn't be flushed to disk");
+                return staged;
             }
         }
 
-        /// <summary>A file this attempt made (a journal), removed by <see cref="Undo"/>.</summary>
-        public void Made(string path) => files.Add(path);
-
         public void Undo()
         {
-            foreach (string f in files) Delete(f);
+            foreach (var s in files)
+            {
+                s.Discard();
+                s.Handle.Dispose();
+            }
             foreach (string folder in folders)
             {
                 try { if (!Directory.EnumerateFileSystemEntries(folder).Any()) Directory.Delete(folder); }
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
             }
         }
-
-        private static bool Taken(IOException ex) => (ex.HResult & 0xFFFF) is NativeFile.FileExists or NativeFile.AlreadyExists;
     }
 
     /// <summary>
     /// One target's progress, kept beside it while a write runs: what was staged, where the old file went, whether the new
-    /// one is in. Deleted when the file's write ends cleanly; kept, with a note, when it leaves a file behind, and left as
-    /// it was when the write is interrupted.
+    /// one is in. Named <c>~name.dittohopper-journal-&lt;guid&gt;.json</c>, it holds a magic field, a schema version and the
+    /// target's leaf name, and names only files in its own folder. Deleted when the file's write ends cleanly; kept, with a
+    /// note, when it leaves a file behind, and left as it was when the write is interrupted. Only a journal verified to be
+    /// DittoHopper's, for this exact target, is ever deleted, through the handle it was verified by.
     /// </summary>
     private sealed class Journal
     {
-        private const string Pattern = ".dittohopper-journal-";
-        private readonly FileStream stream;
-        private readonly string path;
+        private const string Pattern = ".dittohopper-journal-", Magic = "DittoHopper write journal";
+        private const int Schema = 2;
+        private readonly SafeFileHandle handle;
         private readonly Dictionary<string, object?> fields;
 
-        private Journal(FileStream stream, string path, Dictionary<string, object?> fields)
+        private Journal(SafeFileHandle handle, Dictionary<string, object?> fields)
         {
-            this.stream = stream;
-            this.path = path;
+            this.handle = handle;
             this.fields = fields;
         }
 
-        private static string Prefix(string target) => $"~{Path.GetFileNameWithoutExtension(target)}{Pattern}";
-
-        public static Journal Create(string target, string batch, string staged, IReadOnlyList<string> all, Attempt attempt)
-        {
-            string file = Path.Combine(Path.GetDirectoryName(target)!, $"{Prefix(target)}{batch}.json");
-            var stream = new FileStream(file, FileMode.CreateNew, FileAccess.Write, FileShare.Read);
-            attempt.Made(file);
-            var journal = new Journal(stream, file, new()
-            {
-                ["journal"] = 1,
-                ["started"] = DateTime.UtcNow.ToString("o"),
-                ["target"] = target,
-                ["staged"] = staged,
-                ["files"] = all,
-                ["state"] = "staged",
-            });
-            journal.Save();
-            return journal;
-        }
-
-        public void Update(string state, string? recovery = null)
-        {
-            fields["state"] = state;
-            if (recovery is not null) fields["recovery"] = recovery;
-            Save();
-        }
-
-        /// <summary>Ends this file's part, keeping the journal when it left something behind (<paramref name="note"/>).</summary>
-        public void Finish(string? note)
-        {
-            if (note is null)
-            {
-                Delete();
-                return;
-            }
-            fields["state"] = "ended";
-            fields["note"] = note;
-            Save();
-            stream.Dispose();
-        }
-
-        public void Close() => stream.Dispose();
+        /// <summary>The last update reached the disk.</summary>
+        public bool Healthy { get; private set; } = true;
 
         /// <summary>This file's write ended cleanly; its journal goes when the whole write ends (until then it says so).</summary>
         public bool Completed { get; private set; }
 
-        public void Complete()
+        private static string Prefix(string target) => $"~{System.IO.Path.GetFileNameWithoutExtension(target)}{Pattern}";
+
+        public static Journal Create(string target, string staged, IReadOnlyList<string> here, Attempt attempt)
         {
-            fields["state"] = "done";
-            Save();
+            string file = System.IO.Path.Combine(System.IO.Path.GetDirectoryName(target)!, $"{Prefix(target)}{Guid.NewGuid():N}.json");
+            var handle = NativeFile.CreateExclusive(file, out int error);
+            if (handle.IsInvalid)
+            {
+                handle.Dispose();
+                throw new IOException($"{System.IO.Path.GetFileName(file)} couldn't be created (Windows error {error})");
+            }
+            var journal = new Journal(handle, new()
+            {
+                ["magic"] = Magic,
+                ["schema"] = Schema,
+                ["started"] = DateTime.UtcNow.ToString("o"),
+                ["target"] = System.IO.Path.GetFileName(target),
+                ["staged"] = System.IO.Path.GetFileName(staged),
+                ["files"] = here,
+                ["state"] = "staged",
+            });
+            try
+            {
+                journal.Update("staged");
+            }
+            catch
+            {
+                journal.TryDelete();
+                throw;
+            }
+            return journal;
+        }
+
+        /// <summary>Records progress; throws when it can't reach the disk (the write then puts the original back).</summary>
+        public void Update(string state, string? recovery = null)
+        {
+            fields["state"] = state;
+            if (recovery is not null) fields["recovery"] = System.IO.Path.GetFileName(recovery);
+            Healthy = false;
+            JournalWrite?.Invoke(state);
+            byte[] bytes = JsonSerializer.SerializeToUtf8Bytes(fields);
+            RandomAccess.SetLength(handle, 0);
+            RandomAccess.Write(handle, bytes, 0);
+            if (!NativeFile.Flush(handle)) throw new IOException("the journal couldn't be flushed to disk");
+            Healthy = true;
+        }
+
+        public void TryComplete()
+        {
+            try { Update("done"); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
             Completed = true;
         }
 
-        public void Delete()
+        /// <summary>Ends this file's part, keeping the journal with a note (it left something behind).</summary>
+        public void TryFinish(string note)
         {
-            stream.Dispose();
-            try { File.Delete(path); }
+            fields["note"] = note;
+            try { Update("ended"); }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+            Close();
         }
 
-        private void Save()
+        public void Close() => handle.Dispose();
+
+        /// <summary>Deletes this journal through its own handle.</summary>
+        public void TryDelete()
         {
-            if (!stream.CanWrite) return;
-            stream.SetLength(0);
-            JsonSerializer.Serialize(stream, fields);
-            stream.Flush(flushToDisk: true);
+            if (!handle.IsClosed) NativeFile.DeleteOnClose(handle);
+            handle.Dispose();
         }
 
-        /// <summary>Deletes earlier journals beside <paramref name="target"/> (a later write of it succeeded).</summary>
-        public static void Clear(string target, Journal? except)
+        /// <summary>The journals beside <paramref name="target"/> that are verifiably DittoHopper's for it: each deleted through the handle it was read by.</summary>
+        public static void Clear(string target)
         {
             foreach (string file in Find(target))
-                if (except is null || !PathIdentity.Comparer.Equals(file, except.path)) TryDelete(file);
+            {
+                using var h = NativeFile.OpenExclusive(file, out _);
+                if (h.IsInvalid || Parse(h, target) is not JsonElement) continue;
+                NativeFile.DeleteOnClose(h);
+            }
         }
 
         private static IEnumerable<string> Find(string target)
         {
-            string folder = Path.GetDirectoryName(target)!;
-            if (!Directory.Exists(folder)) return [];
-            return Directory.EnumerateFiles(folder, Prefix(target) + "*.json");
+            string folder = System.IO.Path.GetDirectoryName(target)!;
+            try
+            {
+                return Directory.Exists(folder) ? [.. Directory.EnumerateFiles(folder, Prefix(target) + "*.json")] : [];
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                return [];
+            }
         }
 
-        private static void TryDelete(string file)
+        /// <summary>The journal's content when it is a DittoHopper journal (magic, schema) for exactly this target; else null.</summary>
+        private static JsonElement? Parse(SafeFileHandle h, string target)
         {
-            try { File.Delete(file); }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+            try
+            {
+                long length = RandomAccess.GetLength(h);
+                if (length is <= 0 or > 1 << 20) return null;
+                var bytes = new byte[length];
+                if (RandomAccess.Read(h, bytes, 0) != length) return null;
+                using var doc = JsonDocument.Parse(bytes);
+                var root = doc.RootElement;
+                if (root.ValueKind != JsonValueKind.Object) return null;
+                if (!root.TryGetProperty("magic", out var magic) || magic.ValueKind != JsonValueKind.String || magic.GetString() != Magic) return null;
+                if (!root.TryGetProperty("schema", out var schema) || schema.ValueKind != JsonValueKind.Number || !schema.TryGetInt32(out int s) || s != Schema) return null;
+                if (!root.TryGetProperty("target", out var t) || t.ValueKind != JsonValueKind.String
+                    || !string.Equals(t.GetString(), System.IO.Path.GetFileName(target), StringComparison.OrdinalIgnoreCase)) return null;
+                return root.Clone();
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or ArgumentException or InvalidOperationException)
+            {
+                return null;
+            }
         }
 
         public static IReadOnlyList<string> Read(string target)
         {
             var messages = new List<string>();
+            string folder = System.IO.Path.GetDirectoryName(target)!;
             foreach (string file in Find(target))
             {
-                JsonElement root;
+                JsonElement? parsed = null;
                 try
                 {
-                    using var s = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-                    root = JsonDocument.Parse(s).RootElement.Clone();
+                    using var h = File.OpenHandle(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                    parsed = Parse(h, target);
                 }
-                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+                if (parsed is not { } root)
                 {
-                    messages.Add($"an earlier write left {Path.GetFileName(file)} beside it, and it can't be read: check the files, then delete it");
+                    messages.Add($"{System.IO.Path.GetFileName(file)} beside it is named like a DittoHopper write journal but isn't one for this file: it is left alone");
                     continue;
                 }
                 string Text(string name) => root.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() ?? "" : "";
+                string Here(string leaf) => leaf.Length == 0 || leaf.IndexOfAny(['\\', '/', ':']) >= 0 ? "" : System.IO.Path.Combine(folder, leaf);
                 string when = DateTime.TryParse(Text("started"), System.Globalization.CultureInfo.InvariantCulture,
                     System.Globalization.DateTimeStyles.RoundtripKind, out var t) ? t.ToLocalTime().ToString("yyyy-MM-dd HH:mm", System.Globalization.CultureInfo.InvariantCulture) : "earlier";
-                string staged = Text("staged"), recovery = Text("recovery");
+                string staged = Here(Text("staged")), recovery = Here(Text("recovery"));
                 var parts = new List<string>();
                 switch (Text("state"))
                 {
@@ -559,16 +748,22 @@ public static class ModelWrite
                         parts.Add("it replaced this file");
                         break;
                     default:
-                        parts.Add(Text("note"));
+                        if (Text("note") is { Length: > 0 } note) parts.Add(note);
                         break;
                 }
                 if (recovery.Length > 0 && File.Exists(recovery)) parts.Add($"the original file is at {recovery}");
                 if (staged.Length > 0 && File.Exists(staged)) parts.Add($"the new file is at {staged}");
-                int others = root.TryGetProperty("files", out var all) && all.ValueKind == JsonValueKind.Array ? all.GetArrayLength() - 1 : 0;
-                string batch = others > 0 ? $" (it was writing {Describe.Plural(others + 1, "file")})" : "";
-                messages.Add($"an earlier write ({when}){batch} didn't end cleanly: {string.Join("; ", parts)}. Check the files, then delete {Path.GetFileName(file)} to clear this note");
+                int count = root.TryGetProperty("files", out var all) && all.ValueKind == JsonValueKind.Array ? all.GetArrayLength() : 1;
+                string batch = count > 1 ? $" (it was writing {Describe.Plural(count, "file")} in this folder)" : "";
+                messages.Add($"an earlier write ({when}){batch} didn't end cleanly: {string.Join("; ", parts)}. Check the files, then delete {System.IO.Path.GetFileName(file)} to clear this note");
             }
             return messages;
         }
     }
 }
+
+/// <summary>
+/// Test-only: stands for the process stopping (a crash, a power cut) at a hook. The write never catches it, so whatever it
+/// had done stays on disk as it was, journals included.
+/// </summary>
+internal sealed class Interruption(string message) : Exception(message);

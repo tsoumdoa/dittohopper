@@ -52,6 +52,9 @@ public sealed class CarriedTables
         if (file.Settings.RenderSettings is { } rs && !CopyRender(rs, carrier.Settings.RenderSettings))
             lost.Add("some render settings can't be carried (Rhino's render settings are copied property by property)");
         if (file.GetPreviewImage() is { } preview) carrier.SetPreviewImage(preview);
+        // Named views only: RhinoCommon's File3dm.AllViews and AllNamedViews return one shared table (whichever is read first),
+        // and AllViews read first empties both, so the model views can't be read or written. Never touch AllViews.
+        foreach (var v in file.AllNamedViews) carrier.AllNamedViews.Add(v);
         var lights = new HashSet<Guid>();
         foreach (var o in file.Objects)
             if (o.Geometry is Light)
@@ -110,7 +113,14 @@ public sealed class CarriedTables
             lost.Add("some render settings can't be carried (Rhino's render settings are copied property by property)");
         int lights = doc.Lights.Count(l => l is not null && !l.IsDeleted);
         if (lights > 0) lost.Add($"{Describe.Plural(lights, "light")} from the open document can't be written (RhinoCommon writes lights only from a file): they are left out");
-        if (doc.NamedViews.Count > 0) lost.Add($"{Describe.Plural(doc.NamedViews.Count, "named view")} can't be carried: RhinoCommon's file reader doesn't list views");
+        for (int i = 0; i < doc.NamedViews.Count; i++) carrier.AllNamedViews.Add(doc.NamedViews[i]);
+        // Every carried setting the document exposes under the same name (display modes and precision, linetype scale…).
+        foreach (var p in Carried())
+        {
+            if (typeof(RhinoDoc).GetProperty(p.Name, BindingFlags.Public | BindingFlags.Instance) is not { CanRead: true } d || !p.PropertyType.IsAssignableFrom(d.PropertyType)) continue;
+            try { p.SetValue(carrier.Settings, d.GetValue(doc)); }
+            catch (TargetInvocationException) { }
+        }
         int render = doc.RenderMaterials.Count + doc.RenderEnvironments.Count + doc.RenderTextures.Count;
         if (render > 0) lost.Add($"{Describe.Plural(render, "Rhino render content item")} (render materials, environments, textures) can't be carried; the material table and its colours are");
         return new CarriedTables(Bytes(carrier), lost, new HashSet<Guid>());
@@ -150,14 +160,55 @@ public sealed class CarriedTables
         };
     }
 
+    /// <summary>The settings the Model holds itself (units and tolerances) or that are copied on their own (render settings).</summary>
+    private static readonly HashSet<string> NotCarried = new(StringComparer.Ordinal)
+    {
+        "ModelUnitSystem", "ModelAbsoluteTolerance", "ModelAngleToleranceRadians", "ModelAngleToleranceDegrees", "ModelRelativeTolerance", "RenderSettings",
+        "CurrentLayerId", // the Model's own (ModelSettings.CurrentLayer): the carrier has no layers
+    };
+
+    private static IEnumerable<PropertyInfo> Carried() =>
+        typeof(File3dmSettings).GetProperties(BindingFlags.Public | BindingFlags.Instance)
+            .Where(p => p.CanRead && p.CanWrite && p.SetMethod is { IsPublic: true } && p.GetIndexParameters().Length == 0 && !NotCarried.Contains(p.Name));
+
+    /// <summary>
+    /// Copies every public settable setting (the base point, the model URL, page units and tolerances, display modes and
+    /// precision, meshing parameters, grid defaults, current table entries…), except those the Model holds itself.
+    /// </summary>
     private static void CopySettings(File3dmSettings from, File3dmSettings to)
     {
-        to.ModelBasepoint = from.ModelBasepoint;
-        to.ModelUrl = from.ModelUrl;
-        to.PageUnitSystem = from.PageUnitSystem;
-        to.PageAbsoluteTolerance = from.PageAbsoluteTolerance;
-        to.PageAngleToleranceRadians = from.PageAngleToleranceRadians;
-        to.PageRelativeTolerance = from.PageRelativeTolerance;
+        foreach (var p in Carried())
+        {
+            try
+            {
+                object? value = p.GetValue(from);
+                // RhinoCommon's File3dmSettings colour getter and setter disagree about alpha: measured, each get → set flips
+                // it (A=0 ↔ A=255). The copy undoes that, and Uncarried checks the round trip.
+                if (value is System.Drawing.Color c) value = System.Drawing.Color.FromArgb(255 - c.A, c.R, c.G, c.B);
+                p.SetValue(to, value);
+            }
+            catch (TargetInvocationException) { } // reported by Uncarried
+        }
+    }
+
+    /// <summary>
+    /// The settings a written file holds differently from the source's: each a loss, so none is dropped silently.
+    /// </summary>
+    internal IReadOnlyList<string> Uncarried(File3dmSettings written)
+    {
+        if (archive is null) return [];
+        using var carrier = File3dm.FromByteArray(archive);
+        if (carrier is null) return [];
+        var differ = new List<string>();
+        foreach (var p in Carried())
+        {
+            try
+            {
+                if (ModelFingerprint.Value(p.GetValue(carrier.Settings)) != ModelFingerprint.Value(p.GetValue(written))) differ.Add(p.Name);
+            }
+            catch (TargetInvocationException) { differ.Add(p.Name); }
+        }
+        return differ.Count == 0 ? [] : [$"the setting{(differ.Count == 1 ? "" : "s")} {string.Join(", ", differ)} can't be written as the source has {(differ.Count == 1 ? "it" : "them")}"];
     }
 
     /// <summary>
@@ -207,6 +258,7 @@ public sealed class CarriedTables
         CopySettings(carrier.Settings, file.Settings);
         if (carrier.Settings.RenderSettings is { } rs) CopyRender(rs, file.Settings.RenderSettings);
         if (carrier.GetPreviewImage() is { } preview) file.SetPreviewImage(preview);
+        foreach (var v in carrier.AllNamedViews) file.AllNamedViews.Add(v);
         foreach (var o in carrier.Objects)
         {
             if (o.Geometry is not Light) continue;

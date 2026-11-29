@@ -39,7 +39,11 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
     private string gateKey = "";
 
     /// <summary>One target: its Model, path and plan, the review against the file on disk (when there is one), and its notes.</summary>
-    public sealed record FileEntry(int Index, Model Model, string Path, FilePlan Plan, DiffRun? Run, Review? Review, IReadOnlyList<string> Notes, bool ReadUpstream);
+    public sealed record FileEntry(int Index, Model Model, string Path, FilePlan Plan, DiffRun? Run, Review? Review, IReadOnlyList<string> Notes, bool ReadUpstream)
+    {
+        /// <summary>The drive can't confirm file identity for the target or a source, so the upstream guard can't be confirmed.</summary>
+        public bool IdentityUnconfirmed { get; init; }
+    }
 
     public WriteModelComponent()
         : base("Write Model", "Write",
@@ -347,6 +351,8 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
                 AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, $"{name} fails the gate, so nothing is written: {why}");
             foreach (var loss in f.Model.LossesFor(version)) AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, $"{name}: {loss}.");
             if (f.ReadUpstream && Auto.On) AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, $"{name} is read upstream, so it is never written automatically: press Write.");
+            else if (f.IdentityUnconfirmed && Auto.On)
+                AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, $"{name}: its drive can't confirm file identity, so whether it is read upstream can't be confirmed; it is never written automatically: press Write.");
             if (verify.Contains(f.Path) && f.Plan.Status != FileStatus.NoChange && f.Plan.Status != FileStatus.Error && !subdOnly.Contains(f.Path))
                 AddRuntimeMessage(GH_RuntimeMessageLevel.Warning,
                     $"{name} was written, but read back it differs from the Model (a round-trip loss): {f.Plan.Summary}.");
@@ -430,6 +436,8 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
     private FileEntry Plan(int index, Model model, string path, DiffSettings settings, LayerPatterns scope, LayerPatterns gate)
     {
         bool upstream = model.SourceFiles.Any(s => PathIdentity.Same(s, path));
+        // A drive that can't give a stable file identity (FAT, exFAT, some servers): paths are compared as text instead.
+        bool unconfirmed = !PathIdentity.Confirmed(path) || model.SourceFiles.Any(s => !PathIdentity.Confirmed(s));
         var notes = new List<string>();
         string? error = null;
         Model? onDisk = null;
@@ -443,6 +451,9 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
         }
         // Open in Rhino or locked by another Rhino: never written. A file another program holds is caught at write time.
         error ??= ModelWrite.Refusal(path, held: false);
+        // RhinoCommon's file writer can't write custom units: the file would get another scale. Never silently.
+        if (model.Settings.Units == global::Rhino.UnitSystem.CustomUnits)
+            error ??= "the Model uses custom units, whose name and scale RhinoCommon's file writer can't write (the file would be rescaled): not written; use a standard unit";
         // The candidate: the file this write would put on disk, in the chosen version, as read back.
         var candidate = model.FingerprintFor(version);
         var facts = new FileFacts
@@ -497,7 +508,16 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
         {
             // What the file on disk has that this write would remove: listed before Write is pressed.
             foreach (var lost in onDisk.Carried.Lost) notes.Add($"warning: the file on disk: {lost}; this write removes it");
-            notes.Add("not checked: named views and view layouts in the file on disk (RhinoCommon's file reader doesn't list them); this write doesn't keep them");
+            notes.Add("not checked: the file on disk's model views (its viewport layout): RhinoCommon's file reader can't list them; a written file opens with Rhino's default views");
+            // What the file on disk has that the Model doesn't: named views this write removes.
+            if (onDiskPrint is not null)
+                foreach (var (section, kind) in new[] { ("named-view", "named view") })
+                {
+                    var ours = candidate.Section(section);
+                    var gone = onDiskPrint.Section(section).Keys.Where(k => !ours.ContainsKey(k)).ToList();
+                    if (gone.Count > 0)
+                        notes.Add($"warning: the file on disk has {Describe.Plural(gone.Count, kind)}{(section == "named-view" ? $" ({string.Join(", ", gone)})" : "")} this Model doesn't; this write removes {(gone.Count == 1 ? "it" : "them")}");
+                }
             if (onDiskPrint is not null && ModelFingerprint.OnlySubD(onDisk, onDiskPrint, model, candidate))
             {
                 subdOnly.Add(path);
@@ -508,7 +528,8 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
         foreach (var interrupted in ModelWrite.Interrupted(path)) notes.Add("warning: " + interrupted);
         if (model.OutOfDate) notes.Add("the Model's document changed since this review");
         if (upstream && Auto.On) notes.Add("read upstream: written only when you press Write");
-        return new FileEntry(index, model, path, plan, run, review, notes, upstream);
+        if (unconfirmed) notes.Add("this drive can't confirm file identity; aliases may not be detected");
+        return new FileEntry(index, model, path, plan, run, review, notes, upstream) { IdentityUnconfirmed = unconfirmed };
     }
 
     // Per path: the file on disk's own fingerprint, for the version it was taken of.
@@ -606,7 +627,8 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
             return;
         }
         if (!Auto.On || !Summary.CanWrite) return;
-        var decision = Auto.Decide([.. Files.Select(f => new AutoCandidate(f.Path, f.Plan.Facts.ModelFingerprint, f.Plan.Key, f.ReadUpstream, f.Plan.WillWrite))],
+        // Read upstream, or on a drive where that can't be confirmed: never written automatically.
+        var decision = Auto.Decide([.. Files.Select(f => new AutoCandidate(f.Path, f.Plan.Facts.ModelFingerprint, f.Plan.Key, f.ReadUpstream || f.IdentityUnconfirmed, f.Plan.WillWrite))],
             own, SnapshotSource.Clock());
         if (decision.Warning is { } warning)
         {

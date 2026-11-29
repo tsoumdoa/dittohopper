@@ -20,8 +20,23 @@ public static class PathIdentity
 {
     /// <summary>A file's identity: <see cref="Volume"/> and <see cref="Index"/> of the nearest existing file or folder,
     /// and <see cref="Rest"/>, the path below it that doesn't exist yet (upper case; empty for an existing file). Both
-    /// numbers 0: Windows couldn't say, and <see cref="Rest"/> is the whole full path.</summary>
-    public readonly record struct FileKey(uint Volume, ulong Index, string Rest);
+    /// numbers 0: Windows couldn't confirm the file's identity (see <see cref="FileKey.Confirmed"/>), and <see cref="Rest"/>
+    /// is the whole canonical path.</summary>
+    public readonly record struct FileKey(uint Volume, ulong Index, string Rest)
+    {
+        /// <summary>
+        /// Windows gave a stable file identity. False on a volume that can't (FAT, exFAT, some network servers) or when
+        /// the query failed: then files are compared by their canonical path, and an alias (an 8.3 name, a link, a share)
+        /// may not be recognised as the same file.
+        /// </summary>
+        public bool Confirmed => Volume != 0 || Index != 0;
+    }
+
+    /// <summary>The file systems whose file index is stable across renames and reopenings: the ones identity is trusted on.</summary>
+    private static readonly HashSet<string> Stable = new(StringComparer.OrdinalIgnoreCase) { "NTFS", "ReFS", "CSVFS" };
+
+    /// <summary>Test hook: paths for which file identity is treated as unconfirmable, as on a FAT drive.</summary>
+    internal static Func<string, bool>? Unconfirmable;
 
     /// <summary>For display and dictionaries of path text only; compare files with <see cref="Of"/> or <see cref="Same"/>.</summary>
     public static readonly StringComparer Comparer = StringComparer.OrdinalIgnoreCase;
@@ -53,7 +68,13 @@ public static class PathIdentity
             {
                 using var h = NativeFile.OpenForIdentity(existing);
                 if (NativeFile.Query(h) is { } info)
-                    return new FileKey(info.Volume, info.Index, string.Join('\\', rest).ToUpperInvariant());
+                {
+                    // Only a file system with stable file indices confirms identity; on others (FAT's index is a directory
+                    // position) files are compared by canonical path.
+                    if (info.Index != 0 && NativeFile.FileSystem(h) is { } fs && Stable.Contains(fs) && Unconfirmable?.Invoke(full) != true)
+                        return new FileKey(info.Volume, info.Index, string.Join('\\', rest).ToUpperInvariant());
+                    break;
+                }
             }
             if (File.Exists(existing) || Directory.Exists(existing)) break; // there, but Windows won't say what it is
             string? parent = Path.GetDirectoryName(existing);
@@ -61,8 +82,11 @@ public static class PathIdentity
             rest.Push(Path.GetFileName(existing));
             existing = parent;
         }
-        return new FileKey(0, 0, full.ToUpperInvariant());
+        return new FileKey(0, 0, Canonical(full).ToUpperInvariant());
     }
+
+    /// <summary>Whether Windows confirms the identity of the file <paramref name="path"/> names (<see cref="FileKey.Confirmed"/>).</summary>
+    public static bool Confirmed(string path) => Of(path).Confirmed;
 
     /// <summary>Whether two paths name one file.</summary>
     public static bool Same(string a, string b) => Of(a) == Of(b);
