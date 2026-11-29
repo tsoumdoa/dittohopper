@@ -106,6 +106,15 @@ read (in Grasshopper, once per file version). Geometry outputs give a block inst
 insertion point; Diff Preview and Model Diff's preview draw the whole block. The Layers matrix,
 approval and sign-off of a review, and Restore from A come later.
 
+## What's next
+
+v3 adds authoring models as files, with the diff as the check before every write: a Model wire, Open,
+Filter, Merge, Split, Add to and Write Model, and a tally that proves a split or merge lost or doubled
+nothing. Write Model shows what each write will change against the file on disk, and it never
+rewrites an unchanged file. It's planned in three steps: v3a (Open and Write Model), v3b (Split,
+Merge, tally) and v3c (Add to Model). See [Authoring (v3)](docs/design.md#authoring-v3) and the
+[mock](docs/mocks/v3-authoring.html).
+
 ## Privacy
 
 DittoHopper works fully offline. It sends nothing anywhere, has no telemetry, and reads only the
