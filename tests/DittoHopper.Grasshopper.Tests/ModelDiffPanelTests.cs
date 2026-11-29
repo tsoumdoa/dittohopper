@@ -3,6 +3,7 @@ using System.Windows.Forms;
 using DittoHopper.Core;
 using DittoHopper.Rhino;
 using DittoHopper.Rhino.Tests;
+using Model = DittoHopper.Rhino.Tests.Model;
 using GH_IO.Serialization;
 using Grasshopper.GUI;
 using Grasshopper.GUI.Canvas;

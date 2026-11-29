@@ -1,0 +1,269 @@
+using DittoHopper.Core;
+using Rhino.DocObjects;
+using Rhino.Geometry;
+using RhinoDoc = Rhino.RhinoDoc;
+
+namespace DittoHopper.Rhino;
+
+/// <summary>
+/// Where a <see cref="Model"/> came from: a file at a version, or a live document at a change count. Write Model uses
+/// these for the loop rule (a target read upstream) and for staleness (a live document that has changed since).
+/// </summary>
+public sealed record ModelOrigin
+{
+    /// <summary>The file's full path; null for a live document.</summary>
+    public string? Path { get; init; }
+
+    /// <summary>The file's version when it was read.</summary>
+    public FileVersion? Version { get; init; }
+
+    /// <summary>The live document's runtime serial number; null for a file.</summary>
+    public uint? Document { get; init; }
+
+    /// <summary>The live document's <see cref="DocumentChanges.Count"/> when it was copied.</summary>
+    public long? ChangeCount { get; init; }
+
+    public static ModelOrigin File(string path, FileVersion? version) => new() { Path = path, Version = version };
+
+    public static ModelOrigin Live(RhinoDoc doc, long count) => new() { Document = doc.RuntimeSerialNumber, ChangeCount = count, Path = doc.Path is { Length: > 0 } p ? p : null };
+
+    /// <summary>A live document's origin whose document has changed or closed since: what it holds is out of date.</summary>
+    public bool OutOfDate =>
+        Document is uint sn && (DocumentChanges.IsClosed(sn) || RhinoDoc.FromRuntimeSerialNumber(sn) is not { } doc || DocumentChanges.Count(doc) != ChangeCount);
+}
+
+/// <summary>Units and tolerances, and the current layer when known (a document has one; a file read here doesn't).</summary>
+public sealed record ModelSettings(global::Rhino.UnitSystem Units, double AbsoluteTolerance, double AngleTolerance, double RelativeTolerance)
+{
+    public Guid? CurrentLayer { get; init; }
+}
+
+/// <summary>
+/// One object of a <see cref="Model"/>: its id, geometry and attributes, frozen once in a Model: nothing changes them
+/// afterwards, so a Model made with <see cref="Model.Edit"/> shares every entry it doesn't replace. To change one,
+/// duplicate its geometry or attributes into a new entry. Caches what the snapshot and the fingerprint derive from it, so
+/// a Model made by copy-on-write hashes only the entries it changed.
+/// </summary>
+public sealed class ObjectEntry
+{
+    public ObjectEntry(Guid id, GeometryBase geometry, ObjectAttributes attributes)
+    {
+        Id = id;
+        Geometry = geometry;
+        Attributes = attributes;
+    }
+
+    public Guid Id { get; }
+
+    /// <summary>Shared: never change it; duplicate it first.</summary>
+    public GeometryBase Geometry { get; }
+
+    /// <summary>Shared: never change them; duplicate them first. Table references are indices into the Model's tables.</summary>
+    public ObjectAttributes Attributes { get; }
+
+    private readonly object gate = new();
+    private (double Grid, double Tolerance, string Names, GeometryBase Owned, GeometrySignature Signature)? snapshot;
+    private (double Grid, string Names, ulong Hash)? memberHash;
+    private UInt128? print;
+
+    /// <summary>How many times this entry's snapshot record was computed: for tests of the caching.</summary>
+    internal int SnapshotRuns { get; private set; }
+
+    /// <summary>
+    /// The snapshot's geometry (a bare surface as the one-face Brep a document stores it as; otherwise the entry's own
+    /// geometry, which is never changed) and its signature, cached per hash grid and the table names its hash uses
+    /// (<see cref="GeometryHasher.NamesKey"/>: none for most geometry, so a filtered or merged Model reuses the record).
+    /// </summary>
+    internal (GeometryBase Owned, GeometrySignature Signature) Snapshot(double grid, double tolerance, HashNames names)
+    {
+        string namesKey = GeometryHasher.NamesKey(Geometry, names);
+        lock (gate)
+        {
+            if (snapshot is { } s && s.Grid == grid && s.Tolerance == tolerance && s.Names == namesKey) return (s.Owned, s.Signature);
+        }
+        var owned = SnapshotReader.Normalised(Geometry);
+        var signature = GeometryHasher.Signature(owned, GeometryHasher.Hash(owned, grid, names), tolerance);
+        lock (gate)
+        {
+            snapshot = (grid, tolerance, namesKey, owned, signature);
+            SnapshotRuns++;
+        }
+        return (owned, signature);
+    }
+
+    /// <summary>A block member's geometry hash, cached like <see cref="Snapshot"/>.</summary>
+    internal ulong MemberHash(double grid, string namesKey, Func<ulong> compute)
+    {
+        lock (gate)
+        {
+            if (memberHash is { } m && m.Grid == grid && m.Names == namesKey) return m.Hash;
+        }
+        ulong h = compute();
+        lock (gate) memberHash = (grid, namesKey, h);
+        return h;
+    }
+
+    /// <summary>The exact fingerprint of the geometry alone, cached: attributes refer to tables, so they are hashed with them.</summary>
+    internal UInt128 GeometryPrint
+    {
+        get
+        {
+            lock (gate)
+            {
+                if (print is { } p) return p;
+            }
+            var value = ModelFingerprint.Geometry(Geometry);
+            lock (gate) print = value;
+            return value;
+        }
+    }
+}
+
+/// <summary>A block definition and its members. A linked definition (<see cref="SourceArchive"/>) keeps its name, not its content.</summary>
+public sealed record BlockEntry(Guid Id, string Name, string Description, string Url, string UrlDescription, string? SourceArchive,
+    IReadOnlyList<ObjectEntry> Members)
+{
+    public bool Linked => !string.IsNullOrEmpty(SourceArchive);
+}
+
+/// <summary>
+/// A whole .3dm in memory, immutable: objects (geometry and attributes, user text included), layers, block definitions,
+/// materials, linetypes, dimension styles, groups, hatch patterns, document user text, units and tolerances; the tables
+/// DittoHopper never edits carried from its one base source (<see cref="Carried"/>), with what couldn't be carried listed
+/// in <see cref="Losses"/>; and where it came from (<see cref="Sources"/>).
+/// <para>
+/// Table references in attributes and layers are indices, as in a .3dm, into the Model's tables by each entry's own
+/// <c>Index</c> (the base source's numbering; a filtered Model keeps the numbers of the entries it keeps). Write Model
+/// renumbers them in the file it builds. Every entry is frozen: change one through <see cref="Edit"/>, which shares every
+/// entry it doesn't replace. The snapshot the diff needs is derived once, lazily, and shares per-entry records with the
+/// parent Model. A Model never holds a <c>File3dm</c> open.
+/// </para>
+/// </summary>
+public sealed class Model
+{
+    internal Model(ModelBuilder b)
+    {
+        Name = b.Name;
+        Label = b.Label;
+        Sources = [.. b.Sources];
+        Settings = b.Settings;
+        Layers = [.. b.Layers];
+        Materials = [.. b.Materials];
+        Linetypes = [.. b.Linetypes];
+        DimStyles = [.. b.DimStyles];
+        Groups = [.. b.Groups];
+        HatchPatterns = [.. b.HatchPatterns];
+        Blocks = [.. b.Blocks];
+        DocumentText = [.. b.DocumentText];
+        Objects = [.. b.Objects];
+        Carried = b.Carried;
+        Report = [.. b.Report];
+        Skipped = [.. b.Skipped];
+        snapshot = new Lazy<RhinoSnapshot>(() => ModelSnapshots.Of(this));
+        fingerprint = new Lazy<Fingerprint>(() => ModelFingerprint.Of(this));
+    }
+
+    private readonly Lazy<RhinoSnapshot> snapshot;
+    private readonly Lazy<Fingerprint> fingerprint;
+
+    /// <summary>{Name}: the file name without extension for a file, the document's name, or empty.</summary>
+    public string Name { get; }
+
+    /// <summary>What a diff calls it: "tower.3dm", "tower.3dm (last saved)", the document's name.</summary>
+    public string Label { get; }
+
+    public IReadOnlyList<ModelOrigin> Sources { get; }
+    public ModelSettings Settings { get; }
+    public IReadOnlyList<Layer> Layers { get; }
+    public IReadOnlyList<Material> Materials { get; }
+    public IReadOnlyList<Linetype> Linetypes { get; }
+    public IReadOnlyList<DimensionStyle> DimStyles { get; }
+    public IReadOnlyList<Group> Groups { get; }
+    public IReadOnlyList<HatchPattern> HatchPatterns { get; }
+    public IReadOnlyList<BlockEntry> Blocks { get; }
+    public IReadOnlyList<KeyValuePair<string, string>> DocumentText { get; }
+    public IReadOnlyList<ObjectEntry> Objects { get; }
+
+    /// <summary>Opaque copies of the base source's other tables, written back unchanged.</summary>
+    public CarriedTables Carried { get; }
+
+    /// <summary>Notes from the components that made this Model (merge and split notes, from v3b), shown by Write Model.</summary>
+    public IReadOnlyList<string> Report { get; }
+
+    /// <summary>What was left out when it was read (worksession references, objects without geometry).</summary>
+    public IReadOnlyList<string> Skipped { get; }
+
+    /// <summary>What a write of this Model can't carry: warnings Write Model shows on each file it affects.</summary>
+    public IReadOnlyList<string> Losses => losses ??= ModelWriter.Losses(this);
+
+    private IReadOnlyList<string>? losses;
+
+    /// <summary>The snapshot the diff core takes: derived once, lazily, and shared, so never dispose it.</summary>
+    public RhinoSnapshot Snapshot => snapshot.Value;
+
+    /// <summary>The exact content fingerprint (<see cref="ModelFingerprint"/>): equal fingerprints mean nothing to write.</summary>
+    public Fingerprint Fingerprint => fingerprint.Value;
+
+    /// <summary>The live document this Model is a copy of, when it is one.</summary>
+    public ModelOrigin? LiveSource => Sources.FirstOrDefault(s => s.Document is not null);
+
+    /// <summary>The files this Model was read from, through every component: the loop rule's provenance.</summary>
+    public IEnumerable<string> SourceFiles => Sources.Select(s => s.Path).OfType<string>();
+
+    /// <summary>A live document's Model whose document has changed since: Write Model waits for the next solution.</summary>
+    public bool OutOfDate => Sources.Any(s => s.OutOfDate);
+
+    /// <summary>Copy-on-write: a builder sharing every entry with this Model.</summary>
+    public ModelBuilder Edit() => new(this);
+
+    public override string ToString() =>
+        $"{(Label.Length > 0 ? Label : "(unnamed)")} · {Describe.Plural(Objects.Count, "object")} · {Describe.Plural(Layers.Count, "layer")} · {Settings.Units}";
+}
+
+/// <summary>
+/// Builds a <see cref="Model"/>. From <see cref="Model.Edit"/> it starts with every entry of the input, shared; replace
+/// only what changes. The input Model is untouched.
+/// </summary>
+public sealed class ModelBuilder
+{
+    internal ModelBuilder() { }
+
+    internal ModelBuilder(Model m)
+    {
+        Name = m.Name;
+        Label = m.Label;
+        Sources.AddRange(m.Sources);
+        Settings = m.Settings;
+        Layers.AddRange(m.Layers);
+        Materials.AddRange(m.Materials);
+        Linetypes.AddRange(m.Linetypes);
+        DimStyles.AddRange(m.DimStyles);
+        Groups.AddRange(m.Groups);
+        HatchPatterns.AddRange(m.HatchPatterns);
+        Blocks.AddRange(m.Blocks);
+        DocumentText.AddRange(m.DocumentText);
+        Objects.AddRange(m.Objects);
+        Carried = m.Carried;
+        Report.AddRange(m.Report);
+        Skipped.AddRange(m.Skipped);
+    }
+
+    public string Name { get; set; } = "";
+    public string Label { get; set; } = "";
+    public List<ModelOrigin> Sources { get; } = [];
+    public ModelSettings Settings { get; set; } = new(global::Rhino.UnitSystem.Millimeters, 0.01, Math.PI / 180, 0.01);
+    public List<Layer> Layers { get; } = [];
+    public List<Material> Materials { get; } = [];
+    public List<Linetype> Linetypes { get; } = [];
+    public List<DimensionStyle> DimStyles { get; } = [];
+    public List<Group> Groups { get; } = [];
+    public List<HatchPattern> HatchPatterns { get; } = [];
+    public List<BlockEntry> Blocks { get; } = [];
+    public List<KeyValuePair<string, string>> DocumentText { get; } = [];
+    public List<ObjectEntry> Objects { get; } = [];
+    public CarriedTables Carried { get; set; } = CarriedTables.Empty;
+    public List<string> Report { get; } = [];
+    public List<string> Skipped { get; } = [];
+
+    public Model Build() => new(this);
+}

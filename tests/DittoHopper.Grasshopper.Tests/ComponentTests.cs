@@ -2,6 +2,7 @@ using Describe = DittoHopper.Core.Describe;
 using System.Drawing;
 using DittoHopper.Rhino;
 using DittoHopper.Rhino.Tests;
+using Model = DittoHopper.Rhino.Tests.Model;
 using Grasshopper.Kernel;
 using Grasshopper.Kernel.Data;
 using Grasshopper.Kernel.Types;
