@@ -52,5 +52,13 @@
   Events output (the table events). Right-click → Compact gives a small card. The diff is matched again only for new
   snapshots or settings (`ModelDiff.Match`); a new Scope only re-flags (`ModelDiff.Flag`), a new Gate only re-checks
   it, and ticks, focus, chips, tabs and Compact never rerun it. None of 0.1.0-beta.1 or 0.2.0-beta.1 was published.
+- **Breaking: no ticks for now.** Approval and sign-off of a review will be designed later, so the tick boxes, the
+  Tick button, the "n of m ticked" progress, Core's `ReviewChecklist` (tick fingerprints, per-member
+  acknowledgements) and the Ok output are removed. Pass is the one verdict: true when the gate passes and the diff is
+  current, false when the gate fails or the diff is stale (as of the solution start), no data without a Gate; Model
+  Diff's outputs are Result, Changes, Focus and Pass. Changes is the rows the chips show. The verdict line and the
+  footer show "7 changes · 2 need a look"; Compact shows the verdict and the counts. Core's `PanelState` keeps the
+  chips, tab and focus; the saved state is format 3, and an older format's ticks are ignored on read. The tick
+  design is kept in design.md's "Later: approval / sign-off review" note (commit 165a13d).
 - Privacy: a plain test checks that the shipped assemblies reference no networking, never read the user's or
   machine's name and start no process. The README says DittoHopper works offline with no telemetry.

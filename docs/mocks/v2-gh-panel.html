@@ -70,11 +70,9 @@
   .scroll { position: absolute; right: 2px; top: 4px; width: 5px; height: 46%; border-radius: 3px; background: #c4c8ce; }
   .grp { padding: 6px 10px 2px; font-size: 10.5px; text-transform: uppercase; letter-spacing: .5px; color: var(--muted); display: flex; gap: 6px; }
   .grp.look { color: var(--look); }
-  .row { display: grid; grid-template-columns: 16px 4px 1fr auto; gap: 7px; align-items: start; padding: 5px 12px 5px 10px; cursor: pointer; border-left: 0; }
+  .row { display: grid; grid-template-columns: 4px 1fr auto; gap: 8px; align-items: start; padding: 5px 12px 5px 10px; cursor: pointer; border-left: 0; }
   .row:hover { background: #f1f3f5; }
   .row.sel { background: #fff4df; }
-  .tick { width: 13px; height: 13px; border: 1.3px solid #9aa0a8; border-radius: 3px; margin-top: 2px; display: grid; place-items: center; font-size: 10px; color: #fff; }
-  .tick.on { background: #374151; border-color: #374151; }
   .stripe { width: 4px; border-radius: 2px; align-self: stretch; }
   .row .nm { font-weight: 600; font-size: 12px; }
   .row .ds { font-size: 11.5px; color: #4b5563; }
@@ -91,8 +89,6 @@
   .card .acts span { font-size: 10.5px; border: 1px solid #d8c59e; border-radius: 3px; padding: 0 6px; background: #fff; }
   .card .meta { color: var(--muted); font-size: 10.5px; margin-top: 3px; }
   .ft { border-top: 1px solid var(--line); padding: 5px 10px; font-size: 11px; color: var(--muted); display: flex; gap: 10px; align-items: center; }
-  .ft .bar { flex: 1; height: 5px; background: #e5e7eb; border-radius: 3px; overflow: hidden; }
-  .ft .bar i { display: block; height: 100%; width: 28%; background: #374151; }
   .ft .nav span { border: 1px solid var(--line); border-radius: 3px; padding: 0 5px; background: #fff; color: var(--ink); margin-left: 3px; }
 
   /* side column */
@@ -113,7 +109,7 @@
 <div class="page-wrap">
 <header class="page">
   <h1>Model Diff, the review panel on the Grasshopper canvas: mock</h1>
-  <p>No Rhino plug-in, no viewport overlay. The diff is the panel: <b>Model Diff</b> runs the diff and is the panel. The minimal setup is a Panel holding a .3dm path, wired into A, with B empty for the open document (live). It is a Grasshopper component that is the panel: no grey capsule around it, grips on the card's edges, parameter names outside it. Its border shows the state the capsule would (selected green, warning orange, error red; faded when disabled). You drag it larger or smaller like a Panel. Its list is live: click a row and the object lights up in the Rhino viewport. Tick a row when you've checked it; ticks are saved in the .gh file. The outputs pass on whichever rows you picked. <i>Click the chips, tabs, rows and tick boxes; the mock is interactive.</i></p>
+  <p>No Rhino plug-in, no viewport overlay. The diff is the panel: <b>Model Diff</b> runs the diff and is the panel. The minimal setup is a Panel holding a .3dm path, wired into A, with B empty for the open document (live). It is a Grasshopper component that is the panel: no grey capsule around it, grips on the card's edges, parameter names outside it. Its border shows the state the capsule would (selected green, warning orange, error red; faded when disabled). You drag it larger or smaller like a Panel. Its list is live: click a row and the object lights up in the Rhino viewport. Changes passes on the rows the chips show; Pass is the gate's verdict, false when the model changed since the diff. <i>Click the chips, tabs and rows; the mock is interactive.</i></p>
 </header>
 
 <div class="stage">
@@ -158,14 +154,14 @@
         </div>
         <div class="list" id="list"><div class="scroll"></div></div>
         <div class="ft">
-          <span id="prog">2 of 7 ticked</span><div class="bar"><i id="bar"></i></div>
-          <span class="nav">Prev <span>▲</span><span>▼</span> Next</span>
+          <span id="prog">7 changes · 2 need a look</span>
+          <span class="nav" style="margin-left:auto">Prev <span>▲</span><span>▼</span> Next</span>
         </div>
         <div class="grip" title="drag to resize"></div>
       </div>
-      <div class="io r"><span>Result</span><span>Changes</span><span>Focus</span><span>Ok</span><span>Pass</span></div>
+      <div class="io r"><span>Result</span><span>Changes</span><span>Focus</span><span>Pass</span></div>
     </div>
-    <div class="ghpanel" style="left:984px;top:248px;width:66px;font-size:10px;">Pass: the gate alone</div>
+    <div class="ghpanel" style="left:984px;top:206px;width:72px;font-size:10px;">Pass: the gate; false when stale</div>
   </div>
 
   <div class="side">
@@ -190,7 +186,7 @@
     </div>
     <div class="box">
       <h3>Zoomed out on the canvas</h3>
-      <div class="zoomed"><div class="mini"><div class="in"><div class="big">FAIL <span style="color:#6b7280;font-weight:400;font-size:11px">Structure::*</span></div>7 changes · 2 need a look<br><span style="color:#6b7280">2 of 7 ticked</span></div></div></div>
+      <div class="zoomed"><div class="mini"><div class="in"><div class="big">FAIL <span style="color:#6b7280;font-weight:400;font-size:11px">Structure::*</span></div>7 changes · 2 need a look</div></div></div>
       <p style="margin:6px 0 0;color:#6b7280">Below about 60% canvas zoom the panel draws just the verdict and counts (the same frameless card; the parameter names are left out), so a big definition stays readable.</p>
     </div>
     <div class="box">
@@ -198,10 +194,10 @@
       <ul>
         <li><b>A</b> a .3dm path or a Snapshot · <b>B</b> the same, or empty for this document (live) · <b>Settings</b> · <b>Scope</b> · <b>Gate</b> (layer globs, optional).</li>
         <li><b>Result</b> the whole diff, for Diff Filter (objects by kind, and table events) and Diff Preview.</li>
-        <li><b>Changes</b> the rows you picked: ticked rows, or every visible row if none are ticked (Diff Filter takes them).</li>
+        <li><b>Changes</b> the rows the chips show (Diff Filter takes them).</li>
         <li><b>Focus</b> geometry of the focused row, for your own preview or Bake.</li>
-        <li><b>Ok</b> true when the gate passes <i>and</i> every row that needs a look is ticked. Use it to gate a Bake or Data Dam.</li>
-        <li><b>Pass</b> the gate alone (no data without a Gate). Right-click → <b>Compact</b> for a small card.</li>
+        <li><b>Pass</b> true when the gate passes and the diff is current; false when it fails or the model changed since (stale); no data without a Gate. Use it to gate a Bake or Data Dam.</li>
+        <li>Right-click → <b>Compact</b> for a small card: the verdict and "7 changes · 2 need a look". No ticks for now: approval and sign-off come later.</li>
       </ul>
     </div>
   </div>
@@ -219,16 +215,16 @@ const rows = [
   { g: 'In scope · Facade::*', id: 'n06ab', name: 'FP-N06a, FP-N06b', kind: 'added', desc: '2 added on Facade::Panels', flags: ['A split of FP-N06?'], layer: 'Facade::Panels', card: [['Objects', '—', '2 surfaces, same footprint as FP-N06']], match: '—' },
 ];
 const unchanged = [['Structure::Columns', '11 of 12 identical'], ['Structure::Slabs', '6 identical'], ['Facade::Mullions', '14 identical'], ['Site', '5 identical'], ['Default', '1 identical']];
-const st = { sel: 0, tab: 'changes', ticks: new Set(['s04', 'color']), off: new Set() };
+const st = { sel: 0, tab: 'changes', off: new Set() };
 const chipDefs = [['look', 'Needs a look', 'var(--look)'], ['modified', 'Modified', C.modified], ['added', 'Added', C.added], ['removed', 'Removed', C.removed], ['event', 'Events', C.event]];
 const count = k => k === 'look' ? rows.filter(r => r.g === 'Needs a look').length : rows.filter(r => r.kind === k).length;
 const visible = () => rows.filter(r => !st.off.has(r.kind) && !(st.off.has('look') && r.g === 'Needs a look'));
 
 function render() {
-  const lookLeft = rows.filter(r => r.g === 'Needs a look' && !st.ticks.has(r.id)).length;
+  const look = count('look');
   document.getElementById('verdict').innerHTML =
     `<span class="badge fail">FAIL</span><span>Gate <code>Structure::*</code>: C-08 moved</span>` +
-    `<span style="margin-left:auto;color:var(--muted)">Ok = ${lookLeft ? 'false · ' + lookLeft + ' to check' : 'false · gate'}</span>`;
+    `<span style="margin-left:auto;color:var(--look)">${look ? look + ' need a look' : ''}</span>`;
   document.getElementById('chips').innerHTML = chipDefs.map(([k, t, c]) =>
     `<span class="chip ${st.off.has(k) ? 'off' : ''}" data-k="${k}"><i style="background:${c}"></i>${t} <b>${count(k)}</b></span>`).join('') +
     `<span class="chip" style="cursor:default"><i style="background:var(--unch)"></i>Unchanged <b>37</b></span>`;
@@ -239,31 +235,26 @@ function render() {
     let g = null;
     visible().forEach(r => {
       if (r.g !== g) { g = r.g; h += `<div class="grp ${g === 'Needs a look' ? 'look' : ''}">${g === 'Needs a look' ? '⚠ ' : ''}${g}</div>`; }
-      const sel = rows[st.sel] === r, on = st.ticks.has(r.id);
+      const sel = rows[st.sel] === r;
       h += `<div class="row ${sel ? 'sel' : ''}" data-i="${rows.indexOf(r)}">
-        <span class="tick ${on ? 'on' : ''}" data-t="${r.id}">${on ? '✓' : ''}</span>
         <span class="stripe" style="background:${C[r.kind]}"></span>
         <div><div class="nm">${r.name}</div><div class="ds">${r.desc}</div>${r.flags.length ? `<div class="fl">${r.flags.map(f => `<span>${f}</span>`).join('')}</div>` : ''}</div>
         <span class="ly">${r.layer}</span></div>`;
       if (sel) h += `<div class="card"><table>${r.card.map(([p, a, b]) => `<tr><td class="p">${p}</td><td><span class="from">${a}</span> → <span class="to">${b}</span></td></tr>`).join('')}</table>
         <div class="meta">Matched by ${r.match}</div>
-        <div class="acts"><span>Zoom to</span><span>Select in Rhino</span><span>${on ? 'Untick' : 'Tick'}</span></div></div>`;
+        <div class="acts"><span>Zoom to</span><span>Select in Rhino</span></div></div>`;
     });
   } else {
     h += '<div class="grp">Unchanged by layer</div>' + unchanged.map(([l, n]) =>
       `<div class="row" style="grid-template-columns:4px 1fr auto"><span class="stripe" style="background:var(--unch)"></span><div class="nm" style="font-weight:500">${l}</div><span class="ly">${n}</span></div>`).join('');
   }
   L.innerHTML = h;
-  document.getElementById('prog').textContent = `${st.ticks.size} of ${rows.length} ticked`;
-  document.getElementById('bar').style.width = (100 * st.ticks.size / rows.length) + '%';
+  document.getElementById('prog').textContent = `${rows.length} changes · ${count('look')} need a look`;
 }
 document.getElementById('review').addEventListener('click', e => {
-  const chip = e.target.closest('.chip[data-k]'), tab = e.target.closest('#tabs button'), tick = e.target.closest('.tick'), row = e.target.closest('.row[data-i]');
-  const act = e.target.closest('.acts span');
+  const chip = e.target.closest('.chip[data-k]'), tab = e.target.closest('#tabs button'), row = e.target.closest('.row[data-i]');
   if (chip) { const k = chip.dataset.k; st.off.has(k) ? st.off.delete(k) : st.off.add(k); }
   else if (tab) st.tab = tab.dataset.t;
-  else if (tick) { const id = tick.dataset.t; st.ticks.has(id) ? st.ticks.delete(id) : st.ticks.add(id); }
-  else if (act && /Tick|Untick/.test(act.textContent)) { const id = rows[st.sel].id; st.ticks.has(id) ? st.ticks.delete(id) : st.ticks.add(id); }
   else if (row) st.sel = +row.dataset.i;
   else if (e.target.closest('.nav span')) { const v = visible(); let i = v.indexOf(rows[st.sel]); i = e.target.textContent === '▲' ? Math.max(0, i - 1) : Math.min(v.length - 1, i + 1); st.sel = rows.indexOf(v[i]); }
   else return;
