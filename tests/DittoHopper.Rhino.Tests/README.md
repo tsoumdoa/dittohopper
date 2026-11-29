@@ -56,8 +56,11 @@ re-flags, a Gate only re-checks, panel work never diffs: counted); a path in A w
 live; Compact; and Sol's round 4 repros: an edit during the solution before a live B is read, a document switch
 before the refresh, and a held B disposed mid-solution, each judged against the solution start; a connected input
 with no model being an error, not the open document; the live watches ending with A and never running while
-unloaded; an overwritten file (also one with the same length and timestamps) never reused; the refresh waiting for a
-pause after the last edit; and the Compact verdict's tooltip. Headless documents raise no `RhinoDoc` events, so those tests count a change themselves
+unloaded; an overwritten file never reused; the refresh waiting for a
+pause after the last edit; and the Compact verdict's tooltip; and round 5's: an edit in the first live solution counted from a cold
+start, a file read through a Snapshot checked like a path, a file changed between the solution start and its read
+being stale, folder watchers shared and released (and retired by an error), and the card turning STALE when another
+document becomes the open one. Headless documents raise no `RhinoDoc` events, so those tests count a change themselves
 (`DocumentChanges.Note`); the screenshot run checks the real events.
 
 `PanelPerformanceTests` always runs: it paints a 5,000-row review without Rhino and bounds the cost of a warm repaint

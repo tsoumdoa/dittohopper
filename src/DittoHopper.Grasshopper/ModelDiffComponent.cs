@@ -138,11 +138,15 @@ public sealed class ModelDiffComponent : DittoComponent
     private static float Clamp(float v, float min, float fallback) => float.IsFinite(v) ? Math.Clamp(v, min, MaximumSide) : fallback;
 
     /// <summary>
-    /// B is the open document and it changed since the diff, or it has closed; or the diff was of a model newer than the
-    /// one its solution started with: the diff doesn't describe the model as the verdict needs, so the panel says so and
-    /// Pass is False until a solve with a new diff. Read live, so the panel shows it at once.
+    /// B is the open document and it changed since the diff, or it has closed, or another document is the open one now;
+    /// or the diff was of a model newer than the one its solution started with: the diff doesn't describe the model as
+    /// the verdict needs, so the panel says so and Pass is False until a solve with a new diff. Read live, so the panel
+    /// shows it at once.
     /// </summary>
-    public bool Stale => Run is { } run && (staleAtSolve || run.BOutOfDate || run.BDocumentClosed);
+    public bool Stale => Run is { } run && (staleAtSolve || run.BOutOfDate || run.BDocumentClosed || SwitchedAway(run));
+
+    /// <summary>B is the open document itself, and the open document now is another one.</summary>
+    private bool SwitchedAway(DiffRun run) => liveB && run.B.DocumentSerialNumber != SnapshotSource.OpenDocument(this)?.RuntimeSerialNumber;
 
     /// <summary>
     /// The staleness Pass is judged by: the model as of the start of the current (or last) solution, so the verdict
@@ -216,6 +220,7 @@ public sealed class ModelDiffComponent : DittoComponent
         {
             // Even with the solver off: nothing will solve, so nothing listens any more.
             Forget();
+            State.Detach();
             Watch(null);
             sources.Release();
         }
@@ -253,6 +258,7 @@ public sealed class ModelDiffComponent : DittoComponent
         if (solved is null)
         {
             Forget();
+            State.Detach();
             Watch(null);
         }
         base.AfterSolveInstance();
@@ -338,11 +344,11 @@ public sealed class ModelDiffComponent : DittoComponent
             BuildFocus(run, focus, doc);
         }
         // Pass as of the start of this solution: a model edited since, or during it before B was read, is never a pass.
-        staleAtSolve = StaleAtStart(run);
+        staleAtSolve = StaleAtStart(run) || sources.StaleRead;
         lastPass = State.Verdict(staleAtSolve).Pass is true;
-        // A live B read after an edit made during this solution: the next solution, with a start that includes the
-        // edit, diffs it properly.
-        if (staleAtSolve && liveB && OnPingDocument() is { } owner) FollowUp(owner);
+        // A live B read after an edit made during this solution, or a file read after it changed during it: the next
+        // solution, with a start that includes the change, reads it again.
+        if (staleAtSolve && (liveB || sources.StaleRead) && OnPingDocument() is { } owner) FollowUp(owner);
         if (review.Gate is not null) da.SetData(3, lastPass);
         Message = review.Gate is null ? null : lastPass ? "Pass" : "Fail";
     }
@@ -555,12 +561,21 @@ public sealed class ModelDiffComponent : DittoComponent
         {
             DocumentChanges.Changed -= OnDocumentChanged;
             DocumentChanges.Closed -= OnDocumentChanged;
+            RhinoDoc.ActiveDocumentChanged -= OnActiveDocumentChanged;
         }
         watched = sn;
         if (sn is null) return;
         DocumentChanges.Start();
         DocumentChanges.Changed += OnDocumentChanged;
         DocumentChanges.Closed += OnDocumentChanged;
+        RhinoDoc.ActiveDocumentChanged += OnActiveDocumentChanged;
+    }
+
+    /// <summary>Another document is the open one: a live B's card turns STALE at once (it reads it live), and a True Pass expires.</summary>
+    private void OnActiveDocumentChanged(object? sender, DocumentEventArgs e)
+    {
+        global::Grasshopper.Instances.InvalidateCanvas();
+        ExpireIfStale();
     }
 
     /// <summary>
@@ -646,8 +661,9 @@ public sealed class ModelDiffComponent : DittoComponent
         if (sender is not GH_Document doc || Solving(doc) || !ReferenceEquals(OnPingDocument(), doc)) return;
         start = DocumentChanges.Capture();
         startOpen = SnapshotSource.OpenDocument(this)?.RuntimeSerialNumber;
+        bool filesChanged = sources.Preflight();
         if (Locked || Run is not { } run) return;
-        if ((lastPass && StaleAtStart(run)) || sources.FilesChanged()) ExpireSolution(false);
+        if ((lastPass && StaleAtStart(run)) || filesChanged) ExpireSolution(false);
     }
 
     public override void RemovedFromDocument(GH_Document document)

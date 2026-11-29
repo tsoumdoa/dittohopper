@@ -8,8 +8,9 @@ namespace DittoHopper.Grasshopper;
 
 /// <summary>
 /// The snapshots a component takes itself, shared by Snapshot and Model Diff (its A as a path, its B as a path or the
-/// open document). File reads are cached per file version (<see cref="FileVersions"/>: the content's hash), so
-/// re-solving never re-reads an unchanged file. A live snapshot is cached per document version
+/// open document). File reads are cached per file version (<see cref="FileVersion"/>: length and last write time), so
+/// re-solving never re-reads an unchanged file; a change on disk expires the owner (<see cref="FileWatch"/>, and the
+/// owner's solution-start <see cref="Preflight"/>). A live snapshot is cached per document version
 /// (<see cref="DocumentChanges"/>), so it is taken again after any change it would see; the owner is expired once edits
 /// have paused for <see cref="RefreshDelay"/>. A last-saved snapshot follows the document's saves.
 /// <para>
@@ -18,7 +19,7 @@ namespace DittoHopper.Grasshopper;
 /// downstream data may still use them after the cache moves on: dropping an entry lets the GC finalize the geometry.
 /// </para>
 /// </summary>
-public sealed class SnapshotSource(GH_Component owner)
+public sealed class SnapshotSource(GH_Component owner) : FileWatch.IConsumer
 {
     /// <summary>
     /// How long a live snapshot waits after an edit before it is taken again, in milliseconds: edits in a row become
@@ -33,10 +34,12 @@ public sealed class SnapshotSource(GH_Component owner)
     private readonly HashSet<(RhinoSnapshot, string)> usedViews = [];
     /// <summary>Serial numbers of the documents this solution captured live, and read the last save of.</summary>
     private uint? liveDoc, savedDoc;
-    private bool watching, refreshScheduled;
+    private bool watching, tracking, refreshScheduled;
     private long lastEdit;
-    /// <summary>The files this solve read, at the version it read: what <see cref="FilesChanged"/> checks.</summary>
-    private readonly Dictionary<string, ulong> files = new(StringComparer.OrdinalIgnoreCase);
+    /// <summary>The files the last solve read, at the version it read.</summary>
+    private readonly Dictionary<string, FileVersion> files = new(StringComparer.OrdinalIgnoreCase);
+    /// <summary>The same files' versions as of the current solution's start (<see cref="Preflight"/>).</summary>
+    private Dictionary<string, FileVersion?> atStart = new(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>The clock the debounce measures quiet periods with, in milliseconds: replaced by tests.</summary>
     internal static Func<long> Clock = () => Environment.TickCount64;
@@ -56,8 +59,24 @@ public sealed class SnapshotSource(GH_Component owner)
     /// </summary>
     public static RhinoDoc? OpenDocument(GH_Component owner) => RhinoDoc.ActiveDoc ?? owner.OnPingDocument()?.RhinoDocument;
 
-    /// <summary>True when a file this owner read in its last solve now has another version, or is gone.</summary>
-    public bool FilesChanged() => files.Any(f => FileVersions.Changed(f.Key, f.Value));
+    /// <summary>
+    /// At the owner's top-level solution start: records the versions of the files the last solve read, as of this start,
+    /// and returns true when any of them has changed (or gone) since that solve read it. A stat per file, no reading.
+    /// </summary>
+    public bool Preflight()
+    {
+        atStart = files.Keys.ToDictionary(p => p, p => FileVersion.Of(p), StringComparer.OrdinalIgnoreCase);
+        return files.Any(f => atStart[f.Key] != f.Value);
+    }
+
+    /// <summary>
+    /// This solve read a file whose version differs from the one it had at the solution's start (it changed during the
+    /// solution): what it read isn't the model as of the start, so the owner treats its result as stale.
+    /// </summary>
+    public bool StaleRead { get; private set; }
+
+    /// <summary>True while it watches the files the last solve read.</summary>
+    public bool WatchingFiles => tracking;
 
     /// <summary>How many snapshots were actually taken (files read, documents captured): for tests of the caching.</summary>
     public int Taken { get; private set; }
@@ -67,6 +86,7 @@ public sealed class SnapshotSource(GH_Component owner)
         used.Clear();
         usedViews.Clear();
         files.Clear();
+        StaleRead = false;
         liveDoc = savedDoc = null;
     }
 
@@ -80,15 +100,28 @@ public sealed class SnapshotSource(GH_Component owner)
             Forget(key);
         foreach (var key in filtered.Keys.Where(k => !usedViews.Contains(k)).ToList())
             filtered.Remove(key);
-        Watch((liveDoc is not null || savedDoc is not null) && InContext());
+        bool inContext = InContext();
+        Watch((liveDoc is not null || savedDoc is not null) && inContext);
+        TrackFiles(inContext);
     }
 
     /// <summary>The owner's result went away (its input cleared, even with the solver off): stop listening.</summary>
     public void Release()
     {
         liveDoc = savedDoc = null;
+        files.Clear();
         Watch(false);
+        TrackFiles(false);
     }
+
+    private void TrackFiles(bool on)
+    {
+        tracking = on && files.Count > 0;
+        FileWatch.Track(this, tracking ? files.Keys : []);
+    }
+
+    /// <summary>A file the last solve read changed on disk: called on a worker thread, so it only asks for a refresh.</summary>
+    void FileWatch.IConsumer.FileChanged(string fullPath) => Refresh();
 
     /// <summary>The owner is in a definition that is loaded: not unloaded, not closing, not removed.</summary>
     private bool InContext() => owner.OnPingDocument() is { } doc && doc.Context is not (GH_DocumentContext.Unloaded or GH_DocumentContext.Close);
@@ -127,10 +160,10 @@ public sealed class SnapshotSource(GH_Component owner)
     private RhinoSnapshot FromFile(string path, string? label)
     {
         var file = new FileInfo(path);
-        if (!file.Exists) throw new IOException($"File not found: {path}");
-        ulong version = FileVersions.Of(file.FullName);
+        if (FileVersion.Of(file.FullName) is not { } version) throw new IOException($"File not found: {path}");
+        if (atStart.TryGetValue(file.FullName, out var start) && start != version) StaleRead = true;
         files[file.FullName] = version;
-        string key = $"file:{file.FullName.ToUpperInvariant()}:{version:x16}:{label}";
+        string key = $"file:{file.FullName.ToUpperInvariant()}:{version.Length}:{version.WrittenTicks}:{label}";
         return Cached(key, () =>
         {
             using var model = File3dm.Read(file.FullName) ?? throw new IOException($"Could not read '{path}' as a Rhino file.");
@@ -272,11 +305,12 @@ public sealed class SnapshotSource(GH_Component owner)
         owner.ExpireSolution(false);
     });
 
-    private bool CanRefresh() => watching && !owner.Locked && InContext();
+    private bool CanRefresh() => (watching || tracking) && !owner.Locked && InContext();
 
     public void Removed()
     {
         Watch(false);
+        TrackFiles(false);
         ForgetAll();
     }
 
@@ -286,14 +320,17 @@ public sealed class SnapshotSource(GH_Component owner)
         {
             case GH_DocumentContext.Close:
                 Watch(false);
+                TrackFiles(false);
                 ForgetAll();
                 break;
             case GH_DocumentContext.Unloaded:
                 Watch(false);
+                TrackFiles(false);
                 break;
-            case GH_DocumentContext.Loaded when liveDoc is not null || savedDoc is not null:
+            case GH_DocumentContext.Loaded when liveDoc is not null || savedDoc is not null || files.Count > 0:
                 // Edits made while the definition was in the background weren't seen.
-                Watch(true);
+                Watch(liveDoc is not null || savedDoc is not null);
+                TrackFiles(true);
                 Refresh();
                 break;
         }

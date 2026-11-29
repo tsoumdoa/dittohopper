@@ -29,30 +29,95 @@ public static class DocumentChanges
     /// <summary>Raised when a document closes, after it is recorded as closed (<see cref="IsClosed"/>).</summary>
     public static event Action<RhinoDoc>? Closed;
 
-    /// <summary>Subscribes once; later calls do nothing.</summary>
+    /// <summary>
+    /// Subscribes once; later calls do nothing. Started before the first solution that could capture a document
+    /// (Grasshopper loading DittoHopper, or the first DittoHopper component added to a definition), so an edit in that
+    /// first solution is counted too.
+    /// </summary>
     public static void Start()
     {
         if (started) return;
         started = true;
-        RhinoDoc.AddRhinoObject += (_, e) => Note(e.TheObject?.Document);
-        RhinoDoc.DeleteRhinoObject += (_, e) => Note(e.TheObject?.Document);
-        RhinoDoc.UndeleteRhinoObject += (_, e) => Note(e.TheObject?.Document);
-        RhinoDoc.ReplaceRhinoObject += (_, e) => Note(e.Document);
-        RhinoDoc.ModifyObjectAttributes += (_, e) => Note(e.Document);
-        RhinoDoc.LightTableEvent += (_, e) => Note(e.Document);
-        RhinoDoc.LayerTableEvent += (_, e) => Note(e.Document);
-        RhinoDoc.MaterialTableEvent += (_, e) => Note(e.Document);
-        RhinoDoc.LinetypeTableEvent += (_, e) => Note(e.Document);
-        RhinoDoc.GroupTableEvent += (_, e) => Note(e.Document);
-        RhinoDoc.HatchPatternTableEvent += (_, e) => Note(e.Document);
-        RhinoDoc.DimensionStyleTableEvent += (_, e) => Note(e.Document);
-        RhinoDoc.InstanceDefinitionTableEvent += (_, e) => Note(e.Document);
-        RhinoDoc.CloseDocument += (_, e) => NoteClosed(e.Document);
-        RhinoDoc.DocumentPropertiesChanged += (_, e) =>
+        Subscribe(true);
+    }
+
+    /// <summary>Unsubscribes, as if never started: for tests of a cold start.</summary>
+    internal static void Stop()
+    {
+        if (!started) return;
+        started = false;
+        Subscribe(false);
+    }
+
+    /// <summary>True once <see cref="Start"/> subscribed.</summary>
+    public static bool Started => started;
+
+    private static void Subscribe(bool on)
+    {
+        if (on)
         {
-            // Only the settings a snapshot reads count: other document properties don't change a diff.
-            if (e.Document is { } doc && !Equals(Read(doc), settings.GetValueOrDefault(doc.RuntimeSerialNumber))) Note(doc);
-        };
+            RhinoDoc.AddRhinoObject += OnObject;
+            RhinoDoc.DeleteRhinoObject += OnObject;
+            RhinoDoc.UndeleteRhinoObject += OnObject;
+            RhinoDoc.ReplaceRhinoObject += OnReplace;
+            RhinoDoc.ModifyObjectAttributes += OnAttributes;
+            RhinoDoc.LightTableEvent += OnLight;
+            RhinoDoc.LayerTableEvent += OnLayer;
+            RhinoDoc.MaterialTableEvent += OnMaterial;
+            RhinoDoc.LinetypeTableEvent += OnLinetype;
+            RhinoDoc.GroupTableEvent += OnGroup;
+            RhinoDoc.HatchPatternTableEvent += OnHatch;
+            RhinoDoc.DimensionStyleTableEvent += OnDimStyle;
+            RhinoDoc.InstanceDefinitionTableEvent += OnBlock;
+            RhinoDoc.CloseDocument += OnClose;
+            RhinoDoc.DocumentPropertiesChanged += OnProperties;
+        }
+        else
+        {
+            RhinoDoc.AddRhinoObject -= OnObject;
+            RhinoDoc.DeleteRhinoObject -= OnObject;
+            RhinoDoc.UndeleteRhinoObject -= OnObject;
+            RhinoDoc.ReplaceRhinoObject -= OnReplace;
+            RhinoDoc.ModifyObjectAttributes -= OnAttributes;
+            RhinoDoc.LightTableEvent -= OnLight;
+            RhinoDoc.LayerTableEvent -= OnLayer;
+            RhinoDoc.MaterialTableEvent -= OnMaterial;
+            RhinoDoc.LinetypeTableEvent -= OnLinetype;
+            RhinoDoc.GroupTableEvent -= OnGroup;
+            RhinoDoc.HatchPatternTableEvent -= OnHatch;
+            RhinoDoc.DimensionStyleTableEvent -= OnDimStyle;
+            RhinoDoc.InstanceDefinitionTableEvent -= OnBlock;
+            RhinoDoc.CloseDocument -= OnClose;
+            RhinoDoc.DocumentPropertiesChanged -= OnProperties;
+        }
+    }
+
+    private static void OnObject(object? _, RhinoObjectEventArgs e) => Heard(e.TheObject?.Document);
+    private static void OnReplace(object? _, RhinoReplaceObjectEventArgs e) => Heard(e.Document);
+    private static void OnAttributes(object? _, RhinoModifyObjectAttributesEventArgs e) => Heard(e.Document);
+    private static void OnLight(object? _, LightTableEventArgs e) => Heard(e.Document);
+    private static void OnLayer(object? _, LayerTableEventArgs e) => Heard(e.Document);
+    private static void OnMaterial(object? _, MaterialTableEventArgs e) => Heard(e.Document);
+    private static void OnLinetype(object? _, LinetypeTableEventArgs e) => Heard(e.Document);
+    private static void OnGroup(object? _, GroupTableEventArgs e) => Heard(e.Document);
+    private static void OnHatch(object? _, HatchPatternTableEventArgs e) => Heard(e.Document);
+    private static void OnDimStyle(object? _, DimStyleTableEventArgs e) => Heard(e.Document);
+    private static void OnBlock(object? _, InstanceDefinitionTableEventArgs e) => Heard(e.Document);
+    private static void OnClose(object? _, global::Rhino.DocumentEventArgs e) => NoteClosed(e.Document);
+
+    private static void OnProperties(object? _, global::Rhino.DocumentEventArgs e)
+    {
+        // Only the settings a snapshot reads count: other document properties don't change a diff.
+        if (e.Document is { } doc && !Equals(Read(doc), settings.GetValueOrDefault(doc.RuntimeSerialNumber))) Heard(doc);
+    }
+
+    /// <summary>
+    /// An edit as a subscribed event reports it: counted only once tracking has started, as in Rhino. Headless documents
+    /// raise no events, so tests that need this behaviour call it themselves.
+    /// </summary>
+    public static void Heard(RhinoDoc? doc)
+    {
+        if (started) Note(doc);
     }
 
     /// <summary>The number of changes counted for <paramref name="doc"/> so far.</summary>

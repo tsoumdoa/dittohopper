@@ -28,6 +28,8 @@ public sealed class DittoHopperPriority : GH_AssemblyPriority
     {
         global::Grasshopper.Instances.ComponentServer.AddCategoryIcon(DittoComponent.Tab, Icons.Logo(16));
         global::Grasshopper.Instances.ComponentServer.AddCategorySymbolName(DittoComponent.Tab, 'D');
+        // Count document changes from the start, before any definition's first solution captures a document.
+        DittoHopper.Rhino.DocumentChanges.Start();
         return GH_LoadingInstruction.Proceed;
     }
 }

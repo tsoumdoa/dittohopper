@@ -93,11 +93,42 @@ public sealed class SnapshotComponent : DittoComponent
     protected override void AfterSolveInstance()
     {
         source.End();
+        // The file changed during this solution before it was read: the next solution, whose start includes the change,
+        // reads it again (and expires what is downstream).
+        if (source.StaleRead && OnPingDocument() is { } doc && !followUp)
+        {
+            followUp = true;
+            doc.ScheduleSolution(SnapshotSource.RefreshDelay, scheduled =>
+            {
+                followUp = false;
+                if (ReferenceEquals(OnPingDocument(), scheduled) && !Locked) ExpireSolution(false);
+            });
+        }
         base.AfterSolveInstance();
+    }
+
+    private bool followUp;
+
+    public override void AddedToDocument(GH_Document document)
+    {
+        document.SolutionStart += OnSolutionStart;
+        base.AddedToDocument(document);
+    }
+
+    /// <summary>
+    /// The top-level solution start: if the file this component read has changed on disk since (its length or last write
+    /// time), expire it and its downstream now, so this solution reads the new version before anything uses the old one.
+    /// The folder watcher does the same between solutions; this catches a missed or late event.
+    /// </summary>
+    private void OnSolutionStart(object sender, GH_SolutionEventArgs e)
+    {
+        if (sender is not GH_Document doc || doc.SolutionState == GH_ProcessStep.Process || !ReferenceEquals(OnPingDocument(), doc)) return;
+        if (source.Preflight() && !Locked) ExpireSolution(false);
     }
 
     public override void RemovedFromDocument(GH_Document document)
     {
+        document.SolutionStart -= OnSolutionStart;
         source.Removed();
         base.RemovedFromDocument(document);
     }

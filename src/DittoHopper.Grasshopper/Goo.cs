@@ -21,6 +21,17 @@ public abstract class DittoComponent(string name, string nickname, string descri
 
     protected override Bitmap Icon => icon ??= Icons.Create(IconKind);
 
+    /// <summary>
+    /// Starts counting document changes before this definition's first solution can capture a document, so an edit made
+    /// in that solution is counted too (<see cref="DocumentChanges.Start"/>; Grasshopper loading DittoHopper starts it as
+    /// well).
+    /// </summary>
+    public override void AddedToDocument(GH_Document document)
+    {
+        DocumentChanges.Start();
+        base.AddedToDocument(document);
+    }
+
     /// <summary>The value inside a goo, a wrapper or a script variable.</summary>
     protected static T? Unwrap<T>(IGH_Goo? goo) where T : class => goo switch
     {

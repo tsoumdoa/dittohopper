@@ -417,7 +417,7 @@ public sealed class ReviewPanel
                 bool isFocused = ReferenceEquals(row, focused);
                 float h = RowHeight(g, review, row, width);
                 float rowTop = y;
-                var item = new Item { Top = rowTop, Height = h, Draw = (gg, x, yy, hover) => PaintRow(gg, c, review, row, x, yy, width, h, isFocused, ReferenceEquals(row, hover)) };
+                var item = new Item { Top = rowTop, Height = h, Draw = (gg, x, yy, hover) => PaintRow(gg, review, row, x, yy, width, h, isFocused, ReferenceEquals(row, hover)) };
                 item.Hits.Add(new Hit(Part.Row, new RectangleF(0, rowTop, width, h), i, row));
                 items.Add(item);
                 y += h;
@@ -451,7 +451,7 @@ public sealed class ReviewPanel
         return h;
     }
 
-    private void PaintRow(Graphics g, View c, Review review, ReviewRow row, float x, float y, float width, float h, bool focused, bool hover)
+    private static void PaintRow(Graphics g, Review review, ReviewRow row, float x, float y, float width, float h, bool focused, bool hover)
     {
         if (focused) Fill(g, Focused, new RectangleF(x, y, width, h), 0);
         else if (hover) Fill(g, Hover, new RectangleF(x, y, width, h), 0);

@@ -875,6 +875,8 @@ public sealed class ModelDiffPanelTests(RhinoHost host, ITestOutputHelper output
         /// <summary>Dispose <see cref="Rhino"/> (headless: no close event), making <see cref="Other"/> the active document.</summary>
         public bool DisposeIt;
         public RhinoDoc? Other;
+        /// <summary>Count the edit as a subscribed event would: only once tracking has started.</summary>
+        public bool AsEvent;
         public GateEditor() : base("Gate editor", "GateEdit", "Test only.", "Test", "Test") { }
         public override Guid ComponentGuid => new("6f7b2a10-27d4-4a0e-8c45-0e2b0d6a3c21");
         protected override void RegisterInputParams(GH_InputParamManager p) { }
@@ -882,7 +884,7 @@ public sealed class ModelDiffPanelTests(RhinoHost host, ITestOutputHelper output
 
         protected override void SolveInstance(IGH_DataAccess da)
         {
-            if (Rhino is not null) for (int i = 0; i < Edits; i++) Move(Rhino, Truth, Dx);
+            if (Rhino is not null) for (int i = 0; i < Edits; i++) Move(Rhino, Truth, Dx, asEvent: AsEvent);
             if (DisposeIt && Rhino is not null)
             {
                 RhinoDoc.ActiveDoc = Other;
@@ -1437,18 +1439,16 @@ public sealed class ModelDiffPanelTests(RhinoHost host, ITestOutputHelper output
     });
 
     /// <summary>
-    /// Sol's repro (4): A is a .3dm path, and the file is overwritten while the result is held. An unrelated solution
-    /// must not reuse the result: first an ordinary overwrite, then one with the same length and the same timestamps,
-    /// which only the content shows.
+    /// Sol's repro (round 4): A is a .3dm path, and the file is overwritten while the result is held. An unrelated
+    /// solution must not reuse the result. (A replacement that keeps the length and both timestamps is out of scope:
+    /// files follow Grasshopper's file semantics.)
     /// </summary>
     [RhinoFact]
     public void AnOverwrittenFileIsNeverReusedByAnUnrelatedSolution() => host.Run(() =>
     {
         Gh.Load();
         var pair = FixturePair.Create("r4-file", BuildModel, _ => { });
-        // Two revisions written the same way, the column moved 5 or 7 mm: the same length, other bytes.
         var five = FixturePair.Create("r4-file-5", BuildModel, b => Model.Transform(b, "column", Transform.Translation(0, 0, 5)));
-        var seven = FixturePair.Create("r4-file-7", BuildModel, b => Model.Transform(b, "column", Transform.Translation(0, 0, 7)));
         string folder = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), "dittohopper-tests", Guid.NewGuid().ToString("N"))).FullName;
         try
         {
@@ -1467,25 +1467,244 @@ public sealed class ModelDiffPanelTests(RhinoHost host, ITestOutputHelper output
             Unrelated(doc);
             Assert.Equal(false, PassOf(diff));
 
-            // 2. Back to B's copy, then a same-length replacement with the timestamps put back.
+            // 2. Back to B's copy: the diff follows again.
             File.Copy(five.B, a, overwrite: true);
             Unrelated(doc);
             Assert.Equal(true, PassOf(diff));
-            Assert.Equal(new FileInfo(seven.B).Length, new FileInfo(a).Length);
-            var written = File.GetLastWriteTimeUtc(a);
-            var created = File.GetCreationTimeUtc(a);
-            File.Copy(seven.B, a, overwrite: true);
-            File.SetCreationTimeUtc(a, created);
-            File.SetLastWriteTimeUtc(a, written);
-            Assert.Equal(written, File.GetLastWriteTimeUtc(a));
-            for (int i = 0; i < 100 && !FileVersions.IsDue(a); i++) Thread.Sleep(50); // the folder watcher's event
-            Unrelated(doc);
-            Assert.Equal(false, PassOf(diff)); // A's column is 2 mm off B's now
-            Assert.Contains(diff.Review!.Rows, r => r.Name == "C-01");
         }
         finally
         {
             Directory.Delete(folder, true);
+        }
+    });
+
+    // ---- Sol round 5 ----
+
+    /// <summary>
+    /// Sol's cold-start repro (1): document tracking hasn't started when the definition is built. In the very first
+    /// solution, a component upstream of Model Diff moves the wall back so B agrees with A, reported as Rhino's event
+    /// would report it. Tracking must already be on (it starts when the first DittoHopper component is added), so the
+    /// edit counts and the verdict is STALE, not a PASS of a model the solution didn't start with.
+    /// </summary>
+    [RhinoFact]
+    public void AnEditInTheFirstLiveSolutionIsCountedFromAColdStart() => host.Run(() =>
+    {
+        Gh.Load();
+        var pair = FixturePair.Create("r5-cold", BuildModel, _ => { });
+        var rhino = RhinoDoc.OpenHeadless(pair.A);
+        var previous = RhinoDoc.ActiveDoc;
+        RhinoDoc.ActiveDoc = rhino;
+        try
+        {
+            Move(rhino, "wall", 500);
+            DocumentChanges.Stop(); // as in a fresh Rhino session: nothing subscribed yet
+            var (doc, diff, _) = Minimal(pair.A);
+            using var _doc = doc;
+            var editor = Editor(doc, diff, rhino);
+            editor.Truth = "wall";
+            editor.Dx = -500;
+            editor.Gate = "Walls";
+            editor.Edits = 1;
+            editor.AsEvent = true;
+            Gh.Solve(doc); // the first solution
+            Assert.Equal(false, PassOf(diff));
+            Assert.True(diff.Stale);
+        }
+        finally
+        {
+            DocumentChanges.Start();
+            RhinoDoc.ActiveDoc = previous;
+            rhino.Dispose();
+        }
+    });
+
+    /// <summary>
+    /// Sol's repro (4 in round 5): a file read by a Snapshot wired into Model Diff gets the same solution-start check as
+    /// a path in A: overwritten on disk, an unrelated solution re-reads it, and the change reaches Model Diff through the
+    /// wire.
+    /// </summary>
+    [RhinoFact]
+    public void AFileReadThroughASnapshotIsCheckedLikeAPathInA() => host.Run(() =>
+    {
+        Gh.Load();
+        var pair = FixturePair.Create("r5-snap-file", BuildModel, _ => { });
+        var five = FixturePair.Create("r5-snap-file-5", BuildModel, b => Model.Transform(b, "column", Transform.Translation(0, 0, 5)));
+        string folder = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), "dittohopper-tests", Guid.NewGuid().ToString("N"))).FullName;
+        try
+        {
+            string a = Path.Combine(folder, "A.3dm");
+            File.Copy(five.B, a);
+            using var doc = new GH_Document { Enabled = true };
+            var snap = Gh.Add<SnapshotComponent>(doc);
+            Gh.Set(snap.Params.Input[0], new GH_String(a));
+            var diff = Gh.Add<ModelDiffComponent>(doc);
+            Gh.Wire(snap.Params.Output[0], diff.Params.Input[0]);
+            Gh.Set<IGH_Goo>(diff.Params.Input[1], new GH_String(five.B));
+            Gh.Set(diff.Params.Input[4], new GH_String("Structure::*"));
+            Gh.Solve(doc);
+            Assert.Equal(true, PassOf(diff));
+
+            File.Copy(pair.B, a, overwrite: true); // the column where it was: another length and time
+            Unrelated(doc);
+            Assert.Equal(false, PassOf(diff));
+        }
+        finally
+        {
+            Directory.Delete(folder, true);
+        }
+    });
+
+    /// <summary>Overwrites a file while it solves, before Model Diff reads it, and passes the path on: a component writing a model.</summary>
+    private sealed class FileWriter : GH_Component
+    {
+        public string? Target, Source;
+        public FileWriter() : base("File writer", "Write", "Test only.", "Test", "Test") { }
+        public override Guid ComponentGuid => new("2a6c1f0e-8a4d-4c1b-9b7e-5d3f0a1c2e44");
+        protected override void RegisterInputParams(GH_InputParamManager p) { }
+        protected override void RegisterOutputParams(GH_OutputParamManager p) => p.AddTextParameter("Path", "Path", "Test only.", GH_ParamAccess.item);
+
+        protected override void SolveInstance(IGH_DataAccess da)
+        {
+            if (Source is not null && Target is not null)
+            {
+                File.Copy(Source, Target, overwrite: true);
+                Source = null;
+            }
+            da.SetData(0, Target);
+        }
+    }
+
+    /// <summary>
+    /// Sol's repro (2, as scoped): a file that changes during the solution, after its start and before Model Diff reads
+    /// it (here written by a component upstream). Its length and time differ from the start's, so what was read isn't
+    /// the model as of the start: STALE, Pass False, and the follow-up solution reads it as the model it now is.
+    /// </summary>
+    [RhinoFact]
+    public void AFileChangedBetweenTheSolutionStartAndItsReadIsStale() => host.Run(() =>
+    {
+        Gh.Load();
+        var pair = FixturePair.Create("r5-file-mid", BuildModel, _ => { });
+        var five = FixturePair.Create("r5-file-mid-5", BuildModel, b => Model.Transform(b, "column", Transform.Translation(0, 0, 5)));
+        string folder = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), "dittohopper-tests", Guid.NewGuid().ToString("N"))).FullName;
+        try
+        {
+            string a = Path.Combine(folder, "A.3dm");
+            File.Copy(pair.B, a); // the column where it was: B has it moved 5 mm
+            using var doc = new GH_Document { Enabled = true };
+            var writer = new FileWriter { Target = a };
+            writer.CreateAttributes();
+            doc.AddObject(writer, false);
+            var diff = Gh.Add<ModelDiffComponent>(doc);
+            Gh.Wire(writer.Params.Output[0], diff.Params.Input[0]);
+            Gh.Set<IGH_Goo>(diff.Params.Input[1], new GH_String(five.B));
+            Gh.Set(diff.Params.Input[4], new GH_String("Structure::*"));
+            Gh.Solve(doc);
+            Assert.Equal(false, PassOf(diff));
+            Assert.False(diff.Stale);
+
+            writer.Source = five.B; // A becomes B's copy, during the next solution
+            writer.ExpireSolution(false);
+            Unrelated(doc);
+            Assert.True(diff.Stale);
+            Assert.Equal(false, PassOf(diff)); // not the PASS of a file the solution didn't start with
+
+            Unrelated(doc); // the follow-up
+            Assert.False(diff.Stale);
+            Assert.Equal(true, PassOf(diff));
+        }
+        finally
+        {
+            Directory.Delete(folder, true);
+        }
+    });
+
+    /// <summary>
+    /// Sol's should-fix (4): folder watchers are shared and counted. A folder's watcher lives while a loaded component
+    /// reads a file there: it ends when the definition unloads and comes back when it loads; it stays while another
+    /// reader remains and ends with the last one. An error retires it (the solution-start check still catches a change),
+    /// and the next solve re-arms it.
+    /// </summary>
+    [RhinoFact]
+    public void FolderWatchersEndWithTheirLastReaderAndAnErrorRetiresOne() => host.Run(() =>
+    {
+        Gh.Load();
+        var pair = FixturePair.Create("r5-watchers", BuildModel, _ => { });
+        var five = FixturePair.Create("r5-watchers-5", BuildModel, b => Model.Transform(b, "column", Transform.Translation(0, 0, 5)));
+        string folder = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), "dittohopper-tests", Guid.NewGuid().ToString("N"))).FullName;
+        try
+        {
+            string a = Path.Combine(folder, "A.3dm"), other = Path.Combine(folder, "Other.3dm");
+            File.Copy(five.B, a);
+            File.Copy(five.B, other);
+            using var doc = new GH_Document { Enabled = true };
+            var diff = Gh.Add<ModelDiffComponent>(doc);
+            Gh.Set<IGH_Goo>(diff.Params.Input[0], new GH_String(a));
+            Gh.Set<IGH_Goo>(diff.Params.Input[1], new GH_String(five.B));
+            Gh.Set(diff.Params.Input[4], new GH_String("Structure::*"));
+            var snap = Gh.Add<SnapshotComponent>(doc);
+            Gh.Set(snap.Params.Input[0], new GH_String(other));
+            Gh.Solve(doc);
+            Assert.True(diff.Sources.WatchingFiles);
+            Assert.NotNull(FileWatch.WatcherOf(folder));
+
+            doc.Context = GH_DocumentContext.Unloaded;
+            Assert.Null(FileWatch.WatcherOf(folder));
+            Assert.False(diff.Sources.WatchingFiles);
+            doc.Context = GH_DocumentContext.Loaded;
+            Assert.NotNull(FileWatch.WatcherOf(folder));
+
+            // An error retires the watcher; the solution-start check still catches a change; the next solve re-arms it.
+            var watcher = FileWatch.WatcherOf(folder)!;
+            typeof(FileSystemWatcher).GetMethod("OnError", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!
+                .Invoke(watcher, [new ErrorEventArgs(new InternalBufferOverflowException())]);
+            Assert.Null(FileWatch.WatcherOf(folder));
+            File.Copy(pair.B, a, overwrite: true);
+            Unrelated(doc);
+            Assert.Equal(false, PassOf(diff));
+            Assert.NotNull(FileWatch.WatcherOf(folder));
+
+            // Shared: removing one reader keeps the folder watched for the other; removing the last ends it.
+            doc.RemoveObject(diff, false);
+            Assert.NotNull(FileWatch.WatcherOf(folder));
+            doc.RemoveObject(snap, false);
+            Assert.Null(FileWatch.WatcherOf(folder));
+        }
+        finally
+        {
+            Directory.Delete(folder, true);
+        }
+    });
+
+    /// <summary>
+    /// Sol's should-fix (5): B is the open document itself and the card shows PASS; another document becomes the open
+    /// one. The card must turn STALE at once (Pass would not hold), not keep showing PASS until the next solve.
+    /// </summary>
+    [RhinoFact]
+    public void TheCardTurnsStaleWhenAnotherDocumentBecomesTheOpenOne() => host.Run(() =>
+    {
+        Gh.Load();
+        var pair = FixturePair.Create("r5-card-switch", BuildModel, _ => { });
+        var rhino = RhinoDoc.OpenHeadless(pair.A);
+        var other = RhinoDoc.CreateHeadless(null);
+        var previous = RhinoDoc.ActiveDoc;
+        RhinoDoc.ActiveDoc = rhino;
+        try
+        {
+            var (doc, diff, _) = Minimal(pair.A, gate: "Structure::*");
+            using var _doc = doc;
+            Gh.Solve(doc);
+            Assert.Equal(VerdictTone.Pass, diff.Verdict.Tone);
+
+            RhinoDoc.ActiveDoc = other;
+            Assert.True(diff.Stale);
+            Assert.Equal(VerdictTone.Stale, diff.Verdict.Tone);
+            Assert.Equal(false, diff.Verdict.Pass);
+        }
+        finally
+        {
+            RhinoDoc.ActiveDoc = previous;
+            other.Dispose();
+            rhino.Dispose();
         }
     });
 
@@ -1559,14 +1778,16 @@ public sealed class ModelDiffPanelTests(RhinoHost host, ITestOutputHelper output
         Assert.Contains(d.Diff.Review!.Gate!.Why[0], tip.Text);
     });
 
-    private static void Move(RhinoDoc doc, string truth, double dx)
+    private static void Move(RhinoDoc doc, string truth, double dx, bool asEvent = false)
     {
         foreach (var o in doc.Objects)
             if (o.Attributes.GetUserString(Model.TruthKey) == truth)
             {
                 doc.Objects.Transform(o, Transform.Translation(dx, 0, 0), true);
-                // A headless document raises no events: count the change as DocumentChanges' handlers do.
-                DocumentChanges.Note(doc);
+                // A headless document raises no events: count the change as DocumentChanges' handlers do, or (asEvent)
+                // exactly as a subscribed handler would, which counts nothing before tracking starts.
+                if (asEvent) DocumentChanges.Heard(doc);
+                else DocumentChanges.Note(doc);
                 return;
             }
         throw new InvalidOperationException($"No {truth}.");
