@@ -27,6 +27,8 @@ public sealed class ComponentTests(RhinoHost host, ITestOutputHelper output)
         ["Diff Preview"] = (new("5b0f7e21-3c4a-4f6e-9a51-2d8c1b7e0a05"), "Review"),
         ["Assert Unchanged"] = (new("5b0f7e21-3c4a-4f6e-9a51-2d8c1b7e0a06"), "Review"),
         ["Stamp IDs"] = (new("5b0f7e21-3c4a-4f6e-9a51-2d8c1b7e0a07"), "Write"),
+        // 0a08 was Open Review (v1a, never released): not reused.
+        ["Review"] = (new("5b0f7e21-3c4a-4f6e-9a51-2d8c1b7e0a09"), "Review"),
     };
 
     [RhinoFact]

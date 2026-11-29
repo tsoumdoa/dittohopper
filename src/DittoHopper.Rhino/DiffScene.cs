@@ -74,6 +74,57 @@ public static class DiffScene
         return list;
     }
 
+    /// <summary>
+    /// The objects of one review row, for the Review component's focus: B's objects in <paramref name="status"/>, A's
+    /// objects only in A as <see cref="Status.Removed"/> and, with <paramref name="ghost"/>, A's version of a matched
+    /// object as <see cref="Status.Previous"/>. In the document's units, as <see cref="Build"/>.
+    /// </summary>
+    public static List<Item> Of(DiffRun run, IEnumerable<Core.ObjectPair> pairs, Status status, bool ghost, RhinoDoc? doc)
+    {
+        var units = run.OutputUnits(doc);
+        var toDocA = Transform.Scale(Point3d.Origin, units.A);
+        var toDocB = Transform.Scale(Point3d.Origin, units.B);
+        var list = new List<Item>();
+        foreach (var pair in pairs.Distinct())
+        {
+            if (pair.B is Guid b) Add(list, run.B, run.B.GeometryOf(b), status, toDocB, b, 0);
+            if (pair.A is Guid a && (pair.B is null || ghost))
+                Add(list, run.A, run.A.GeometryOf(a), pair.B is null ? Status.Removed : Status.Previous, toDocA, a, 0);
+        }
+        return list;
+    }
+
+    /// <summary>
+    /// An item's outline as polylines in world space, for a dashed ghost: a curve, a Brep's edges, a mesh's naked
+    /// edges. Empty for geometry without one (a point, a closed mesh, a SubD), which <see cref="DrawWires"/> draws thin instead.
+    /// </summary>
+    public static List<Polyline> Outline(Item item)
+    {
+        var lines = new List<Polyline>();
+        void Curve(Curve c)
+        {
+            if (c.TryGetPolyline(out var pl)) lines.Add(pl);
+            else if (c.DivideByCount(48, true) is { } ts) lines.Add(new Polyline(ts.Select(c.PointAt)));
+        }
+        switch (item.Geometry)
+        {
+            case Curve c: Curve(c); break;
+            case Brep brep: foreach (var edge in brep.Edges) Curve(edge); break;
+            case Mesh mesh: if (mesh.GetNakedEdges() is { } naked) lines.AddRange(naked); break;
+        }
+        if (!item.Xform.IsIdentity)
+            foreach (var pl in lines) pl.Transform(item.Xform);
+        return lines;
+    }
+
+    /// <summary>Draws an item's wires at <paramref name="width"/> pixels, a Brep's edges included (Rhino draws Brep wires one pixel wide).</summary>
+    public static void DrawBold(DisplayPipeline p, Item item, Color color, int width) => Placed(p, item.Xform, d =>
+    {
+        if (item.Geometry is Brep brep)
+            foreach (var edge in brep.Edges) d.DrawCurve(edge, color, width);
+        else Wires(d, item.Geometry, color, width);
+    });
+
     /// <summary>A block instance draws as its definition's members, nested ones included, placed by its transform.</summary>
     private static void Add(List<Item> list, RhinoSnapshot side, GeometryBase? g, Status status, Transform xform, Guid id, int depth)
     {

@@ -10,14 +10,15 @@ public sealed class LayerPatterns
     /// <summary>The one help text for every Layers input.</summary>
     public const string Help =
         "Layer paths such as Structure::* (every layer under Structure, not Structure itself), Structure or *Wall*. * matches " +
-        "any text, :: included; ? one character; case is ignored. Several: any of them. Empty: every layer.";
+        "any text, :: included; ? one character; case is ignored. Several (one per item, or separated by commas): any of them. " +
+        "Empty: every layer.";
 
     private readonly Dictionary<string, bool> memo = new(StringComparer.Ordinal);
 
     public LayerPatterns(IEnumerable<string?> patterns) =>
-        Text = [.. patterns.Select(p => p?.Trim()).Where(p => !string.IsNullOrEmpty(p)).Select(p => p!)];
+        Text = [.. patterns.SelectMany(p => p is null ? [] : LayerGlob.Patterns(p))];
 
-    /// <summary>The patterns as given, blanks removed.</summary>
+    /// <summary>The patterns as given, blanks removed; an entry with commas or semicolons is several patterns.</summary>
     public IReadOnlyList<string> Text { get; }
 
     public bool MatchesAll => Text.Count == 0;

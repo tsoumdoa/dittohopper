@@ -12,7 +12,7 @@ public class ReviewModelTests
     /// The mock's revision in miniature. Facade::Panels is the intended work: its colour changed, one panel renamed, one
     /// removed and one added. Outside it, Grid-C was dropped on Default and a column plate nudged 0.05 mm. Slabs untouched.
     /// </summary>
-    private static (SnapshotBuilder A, SnapshotBuilder B) Revision()
+    internal static (SnapshotBuilder A, SnapshotBuilder B) Revision(double nudge = 0.05, bool removePanel = true)
     {
         var a = new SnapshotBuilder();
         var structure = a.Layer("Structure");
@@ -34,10 +34,10 @@ public class ReviewModelTests
         var b = a.Clone();
         b.EditLayer(panels, l => l with { Color = Fixtures.Red });
         b.Edit(s04, o => o with { Name = "FP-S04b" });
-        b.RemoveObject(n06);
+        if (removePanel) b.RemoveObject(n06);
         b.Object(panels, o => o with { Name = "FP-N06a" });
         b.Move([gridC], dflt);
-        b.Edit(plate, o => o with { InstanceXform = Xform.Translation(0.05, 0, 0) });
+        b.Edit(plate, o => o with { InstanceXform = Xform.Translation(nudge, 0, 0) });
         return (a, b);
     }
 

@@ -5,7 +5,7 @@ using System.Drawing.Drawing2D;
 namespace DittoHopper.Grasshopper;
 
 /// <summary>Component artwork, one glyph per component.</summary>
-public enum ComponentIcon { Snapshot, DiffSettings, ModelDiff, DiffFilter, DiffPreview, AssertUnchanged, StampIds }
+public enum ComponentIcon { Snapshot, DiffSettings, ModelDiff, DiffFilter, DiffPreview, AssertUnchanged, StampIds, Review }
 
 /// <summary>
 /// Draws every icon in code on a 24-unit grid (the logo on a 64-unit grid), so they stay crisp at any size and no
@@ -100,6 +100,15 @@ public static class Icons
                 }
                 Fill(g, Ink, 5, 12, 14, 4.5f, 1.2f);
                 Line(g, Modified, W * 1.2f, 5, 19.5f, 19, 19.5f);
+                break;
+            case ComponentIcon.Review: // A panel of rows with tick boxes, the second one ticked, an amber row focused.
+                Outline(g, Ink, W, 3.5f, 3.5f, 17, 17, 2.5f);
+                foreach (var (y, ink) in new[] { (8f, Unchanged), (12f, Modified), (16f, Unchanged) })
+                {
+                    Outline(g, ink == Modified ? Modified : Ink, W * 0.7f, 6, y - 1.5f, 3, 3, 0.6f);
+                    Line(g, ink, W * (ink == Modified ? 1.1f : 0.8f), 11.5f, y, 17.5f, y);
+                }
+                Lines(g, Added, W * 0.9f, 6.3f, 7.9f, 7.3f, 9, 9.4f, 6.4f);
                 break;
             default:
                 throw new ArgumentOutOfRangeException(nameof(icon), icon, null);
