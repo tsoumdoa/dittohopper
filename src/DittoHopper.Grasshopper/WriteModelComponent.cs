@@ -221,6 +221,7 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
 
     private bool fromOwnRefresh, solveFromOwnRefresh, refreshPending, runRequested, runErrored, followUp, followUpExpired, fromFollowUp;
     private string? pendingClick;
+    private bool? lastRun;
     private string? autoWarning;
 
     protected override void BeforeSolveInstance()
@@ -286,8 +287,11 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
         gateKey = string.Join("\n", gate.Text.Select(t => $"{t.Length}:{t}"));
         bool run = false;
         da.GetData(5, ref run);
-        // Run commits this solution's plan once it ends, unless this solve ends in an error (then it says so).
-        runRequested = run;
+        // Run is edge-triggered: each False → True press is consumed once, after the solution ends (and only if this solve has
+        // no error). The first solve takes Run as it finds it (a toggle saved True doesn't write on open), and a solution this
+        // component's own write started never runs it, so holding Run True can't loop.
+        runRequested = run && lastRun == false && !solveFromOwnRefresh;
+        lastRun = run;
         da.GetData(6, ref backup);
         int v = 8;
         da.GetData(7, ref v);
@@ -343,7 +347,7 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
                 AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, $"{name} fails the gate, so nothing is written: {why}");
             foreach (var loss in f.Model.Losses) AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, $"{name}: {loss}.");
             if (f.ReadUpstream && Auto.On) AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, $"{name} is read upstream, so it is never written automatically: press Write.");
-            if (verify.Contains(f.Path) && f.Plan.Status != FileStatus.NoChange && f.Plan.Status != FileStatus.Error)
+            if (verify.Contains(f.Path) && f.Plan.Status != FileStatus.NoChange && f.Plan.Status != FileStatus.Error && !subdOnly.Contains(f.Path))
                 AddRuntimeMessage(GH_RuntimeMessageLevel.Warning,
                     $"{name} was written, but read back it differs from the Model (a round-trip loss): {f.Plan.Summary}.");
         }
@@ -420,9 +424,12 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
 
     private readonly Dictionary<string, (FileVersion Version, int Archive)> archives = new(StringComparer.OrdinalIgnoreCase);
 
+    /// <summary>Targets whose only difference from the Model is in SubD objects (rewritten every time; not a round-trip loss).</summary>
+    private readonly HashSet<string> subdOnly = new(StringComparer.OrdinalIgnoreCase);
+
     private FileEntry Plan(int index, Model model, string path, DiffSettings settings, LayerPatterns scope, LayerPatterns gate)
     {
-        bool upstream = model.SourceFiles.Any(s => string.Equals(System.IO.Path.GetFullPath(s), path, StringComparison.OrdinalIgnoreCase));
+        bool upstream = model.SourceFiles.Any(s => PathIdentity.Same(s, path));
         var notes = new List<string>();
         string? error = null;
         Model? onDisk = null;
@@ -470,6 +477,18 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
         }
         var plan = FilePlan.Decide(facts, version);
         notes.AddRange(plan.Notes);
+        subdOnly.Remove(path);
+        if (onDisk is not null && plan.WillWrite)
+        {
+            // What the file on disk has that this write would remove: listed before Write is pressed.
+            foreach (var lost in onDisk.Carried.Lost) notes.Add($"warning: the file on disk: {lost}; this write removes it");
+            notes.Add("not checked: named views and view layouts in the file on disk (RhinoCommon's file reader doesn't list them); this write doesn't keep them");
+            if (ModelFingerprint.OnlySubD(onDisk, model))
+            {
+                subdOnly.Add(path);
+                notes.Add("its SubD objects can't be confirmed unchanged (their data holds a counter that changes with every write and read), so it is rewritten");
+            }
+        }
         foreach (var loss in model.Losses) notes.Add("warning: " + loss);
         if (model.OutOfDate) notes.Add("the Model's document changed since this review");
         if (upstream && Auto.On) notes.Add("read upstream: written only when you press Write");
@@ -504,11 +523,12 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
         return (c.Run, c.Review);
     }
 
-    // ---- Writing: on the UI thread, after the solution ends. ----
+    // ---- Writing: on the UI thread, once every solution has unwound. ----
 
     /// <summary>
-    /// The Write button. During a solution the click waits for it to end, and is dropped if that solution changed the plan
-    /// ("the review changed; check it and press Write again"). Otherwise it writes now: no solution is running.
+    /// The Write button. Never writes on the spot: the write is posted to the UI thread (<see cref="UiQueue"/>) and runs once
+    /// no solution is running, nested ones included, against the plan as it was when the button was pressed; if a solution
+    /// changed the plan meanwhile, it is dropped ("the review changed; check it and press Write again").
     /// </summary>
     public void ClickWrite()
     {
@@ -518,34 +538,40 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
             pendingClick = PlanKey;
             return;
         }
-        Commit(Files, auto: false);
+        Post(PlanKey, null, Cause.Click);
     }
 
     /// <summary>A click waiting for the solution in progress to end.</summary>
     public bool ClickPending => pendingClick is not null;
 
+    private enum Cause { Click, Run, Auto }
+
+    /// <summary>
+    /// The end of a solution of this component's definition. Nothing is written here (an outer definition may still be
+    /// solving): a click, a Run press or an auto-write is posted with the plan it saw, and checked again when it runs.
+    /// </summary>
     protected override void SolutionEnded(GH_Document document)
     {
         bool own = solveFromOwnRefresh;
         solveFromOwnRefresh = false;
+        bool run = runRequested;
+        runRequested = false;
         if (Locked || document.Context is GH_DocumentContext.Unloaded or GH_DocumentContext.Close)
         {
             pendingClick = null;
-            runRequested = false;
             return;
         }
         if (pendingClick is { } click)
         {
             pendingClick = null;
             if (click != PlanKey) Say("The review changed: check it and press Write again.");
-            else Commit(Files, auto: false);
+            else Post(click, null, Cause.Click);
             return;
         }
-        if (runRequested)
+        if (run)
         {
-            runRequested = false;
             if (runErrored) Say("Run was True, but Write Model had an error in that solution: nothing was written.");
-            else Commit(Files, auto: false);
+            else Post(PlanKey, null, Cause.Run);
             return;
         }
         if (!Auto.On || !Summary.CanWrite) return;
@@ -558,9 +584,18 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
             ExpireSolution(false);
             return;
         }
-        if (decision.Write.Count > 0)
-            Commit([.. Files.Where(f => decision.Write.Contains(f.Path, StringComparer.OrdinalIgnoreCase))], auto: true);
+        if (decision.Write.Count > 0) Post(PlanKey, [.. decision.Write], Cause.Auto);
     }
+
+    /// <summary>Posts a write of the plan <paramref name="key"/> (only <paramref name="only"/>'s paths, when given) to the UI queue.</summary>
+    private void Post(string key, IReadOnlyList<string>? only, Cause cause)
+    {
+        PostedWrites++;
+        UiQueue.Post(() => Commit(key, only, cause));
+    }
+
+    /// <summary>How many writes were posted (run or not): for tests.</summary>
+    internal int PostedWrites { get; private set; }
 
     private bool statusGood;
 
@@ -573,22 +608,35 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
     }
 
     /// <summary>
-    /// Writes the files of the plan shown, if Write can act: each target is checked again just before (a file changed on
-    /// disk since the review is not written), every temp file is written before any swap, and the result is per file.
-    /// Then this component expires and asks for one solution after the file debounce; that solution's plan should say no
-    /// change for every file written.
+    /// Writes the plan shown, if it is still the one <paramref name="key"/> names and Write can act: each target is checked
+    /// again before and after staging and just before its swap, and the result is per file. Then this component expires
+    /// and asks for one solution after the file debounce; that solution's plan should say no change for every file
+    /// written. Run and auto-writes count towards the five-a-minute limit per file.
     /// </summary>
-    private void Commit(IReadOnlyList<FileEntry> entries, bool auto)
+    private void Commit(string key, IReadOnlyList<string>? only, Cause cause)
     {
-        if (OnPingDocument() is not { } doc || doc.SolutionState == GH_ProcessStep.Process) return; // never during a solution
+        if (OnPingDocument() is not { } doc || Locked || doc.SolutionState == GH_ProcessStep.Process) return; // never during a solution
+        if (key != PlanKey)
+        {
+            Say("The review changed: check it and press Write again.");
+            return;
+        }
         if (!Summary.CanWrite)
         {
             Say(Summary.Blocked ?? "Nothing to write.");
             return;
         }
-        // A live document's Model that changed since this review is stale now, even if it wasn't when the plan was made.
-        if (entries.Any(e => e.Model.OutOfDate))
+        var entries = only is null ? Files : [.. Files.Where(f => only.Contains(f.Path, StringComparer.OrdinalIgnoreCase))];
+        // A live document's Model that changed since this review (its objects and tables, or a setting the writer writes)
+        // is stale now, even if it wasn't when the plan was made.
+        var changed = entries.Where(e => e.Model.OutOfDate || ModelReader.LiveSettingsChanged(e.Model)).ToList();
+        if (changed.Count > 0)
         {
+            // A setting changed without an event to count it: count it now, so the live copy is taken again and the next
+            // solution reviews the document as it is.
+            foreach (var e in changed)
+                if (e.Model.LiveSource is { Document: uint sn } && RhinoDoc.FromRuntimeSerialNumber(sn) is { } live && !e.Model.OutOfDate)
+                    DocumentChanges.Note(live);
             Say("Model changed since this review: Write waits for the next solution.");
             return;
         }
@@ -598,9 +646,19 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
             Say("Every file is up to date: nothing to write.");
             return;
         }
-        var results = ModelWrite.WriteAll([.. targets.Select(t => new WriteJob(t.Model, t.Path, t.Plan.Facts.Disk))], backup, version, allOrNothing: hasGate);
-        WriteRuns++;
         long now = SnapshotSource.Clock();
+        if (cause is Cause.Run or Cause.Auto && targets.FirstOrDefault(t => !Auto.Allows(t.Path, now)) is { } busy)
+        {
+            Auto.On = false;
+            autoWarning = $"{System.IO.Path.GetFileName(busy.Path)} was written {AutoWritePolicy.Limit} times within a minute by Run or auto-write, " +
+                "so nothing more is written that way for now: look for a loop, then press Write.";
+            Say(autoWarning);
+            ExpireSolution(false);
+            return;
+        }
+        var results = ModelWrite.WriteAll([.. targets.Select(t => new WriteJob(t.Model, t.Path, t.Plan.Facts.Disk))], backup, version, allOrNothing: hasGate,
+            planned: Files.Select(f => f.Path));
+        WriteRuns++;
         string at = DateTime.Now.ToString("HH:mm:ss", System.Globalization.CultureInfo.InvariantCulture);
         written.Clear();
         for (int i = 0; i < results.Count; i++)
@@ -608,10 +666,10 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
             var r = results[i];
             if (r.Written)
             {
-                outcomes[r.Path] = $"written at {at}" + (backup && targets[i].Plan.Facts.Disk is not null ? $", the old file kept as {System.IO.Path.GetFileName(ModelWrite.BackupPath(r.Path))}" : "");
+                outcomes[r.Path] = $"{r.Message} at {at}";
                 written.Add(r.Path);
                 failureKeys.Remove(r.Path);
-                Auto.Wrote(r.Path, targets[i].Plan.Facts.ModelFingerprint, now, auto);
+                Auto.Wrote(r.Path, targets[i].Plan.Facts.ModelFingerprint, now, auto: cause is not Cause.Click);
                 verify.Add(r.Path);
                 FilesWritten++;
             }
@@ -631,7 +689,7 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
             {
                 refreshPending = false;
                 if (!ReferenceEquals(OnPingDocument(), scheduled) || Locked) return;
-                // The solution this starts never auto-writes: follow-ups never chain.
+                // The solution this starts never auto-writes, nor runs Run: follow-ups never chain.
                 fromOwnRefresh = true;
                 ExpireSolution(false);
             });
@@ -695,7 +753,7 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
             return false;
         var status = row.Status switch { ReviewStatus.Added => SceneStatus.Added, ReviewStatus.Removed => SceneStatus.Removed, ReviewStatus.Event => SceneStatus.Event, _ => SceneStatus.Modified };
         var box = BoundingBox.Empty;
-        foreach (var item in DiffScene.Of(run, row.Objects, status, ghost: false, doc)) box.Union(item.Geometry.GetBoundingBox(item.Xform));
+        foreach (var item in DiffScene.Of(run, row.Objects, status, ghost: false, doc)) box.Union(item.Box);
         if (!box.IsValid)
         {
             cardStatus = "Nothing to zoom to: the focused row has no geometry to draw.";
@@ -752,6 +810,7 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
     {
         pendingClick = null;
         runRequested = refreshPending = fromOwnRefresh = followUp = followUpExpired = fromFollowUp = false;
+        lastRun = null;
         disk.Moved();
     }
 

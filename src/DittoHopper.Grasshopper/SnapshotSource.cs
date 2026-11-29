@@ -231,13 +231,15 @@ public sealed class SnapshotSource(GH_Component owner) : FileWatch.IConsumer
         try
         {
             string path = WritePaths.Clean(source);
+            if (Path.IsPathRooted(path) && !Path.IsPathFullyQualified(path))
+                throw new InvalidOperationException($"'{path}' is only partly qualified (a drive without a folder, or a folder without a drive): give a full path, or one relative to this Grasshopper file.");
             if (!Path.IsPathRooted(path))
             {
                 if (GhFolder(owner) is not { } folder)
                     throw new InvalidOperationException($"'{path}' is relative, and this Grasshopper file isn't saved yet: save it, or give a full path.");
                 path = Path.Combine(folder, path);
             }
-            return Path.GetFullPath(path);
+            return PathIdentity.Canonical(path);
         }
         catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
         {

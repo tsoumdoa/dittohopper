@@ -210,7 +210,8 @@ public sealed class SnapshotComponent : ModelReaderComponent
         var glob = new LayerPatterns(Texts(da, 1));
         if (!glob.MatchesAll)
         {
-            model = FilterModelComponent.Cached(ref filtered, model, glob, out _);
+            // v2's projection exactly: objects and layers narrowed, every other table kept, so v2 definitions review as before.
+            model = FilterModelComponent.Cached(ref filtered, model, glob, out _, ModelFilterV2.Layers);
             if (model.Objects.Count == 0)
                 AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, $"No objects on layers matching {glob}.");
         }
@@ -264,13 +265,14 @@ public sealed class FilterModelComponent : DittoComponent
     }
 
     /// <summary>The filter, cached on the input Model and the patterns (item by item: ["A", "B"] and ["A\nB"] differ).</summary>
-    internal static Model Cached(ref (Model Input, string Key, Model Output)? cache, Model model, LayerPatterns glob, out bool computed)
+    internal static Model Cached(ref (Model Input, string Key, Model Output)? cache, Model model, LayerPatterns glob, out bool computed,
+        Func<Model, LayerPatterns, Model>? filter = null)
     {
         computed = false;
         string key = string.Join("\n", glob.Text.Select(t => $"{t.Length}:{t}"));
         if (cache is { } c && ReferenceEquals(c.Input, model) && c.Key == key) return c.Output;
         computed = true;
-        var output = ModelFilter.Layers(model, glob);
+        var output = (filter ?? ModelFilter.Layers)(model, glob);
         cache = (model, key, output);
         return output;
     }

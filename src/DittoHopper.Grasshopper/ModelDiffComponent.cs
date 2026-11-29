@@ -478,7 +478,7 @@ public sealed class ModelDiffComponent : DittoComponent, IReviewHost
         focusItems = DiffScene.Of(run, row.Objects, status, ghost: row.Event is null, doc);
         foreach (var item in focusItems)
         {
-            focusBox.Union(item.Geometry.GetBoundingBox(item.Xform));
+            focusBox.Union(item.Box);
             if (item.Status != SceneStatus.Previous) continue;
             var outline = DiffScene.Outline(item);
             if (outline.Count == 0) ghostThin.Add(item);

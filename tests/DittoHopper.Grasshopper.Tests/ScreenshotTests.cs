@@ -206,13 +206,13 @@ public sealed class ScreenshotTests(RhinoHost host, ITestOutputHelper output)
 
         // Refused: the target changes on disk after the review, then Write is pressed.
         File.SetLastWriteTimeUtc(target, DateTime.UtcNow.AddMinutes(1));
-        write.ClickWrite();
+        write.ClickWrite(); Gh.Idle();
         Assert.Contains("changed on disk", write.View.Files!.Rows[0].Outcome);
         Save(shots, "write-refused", doc, write, 1.5f);
 
         // Reviewed again and written; then unchanged: the next review skips it.
         Gh.Solve(doc);
-        write.ClickWrite();
+        write.ClickWrite(); Gh.Idle();
         Gh.Solve(doc);
         Assert.Equal(FileStatus.NoChange, write.Files[0].Plan.Status);
         Save(shots, "write-unchanged", doc, write, 1.5f);

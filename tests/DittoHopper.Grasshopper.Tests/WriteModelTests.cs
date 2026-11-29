@@ -29,11 +29,11 @@ public sealed class WriteModelTests(RhinoHost host, ITestOutputHelper output)
     private static string Folder(string name) =>
         Directory.CreateDirectory(Path.Combine(FixturePair.RunDirectory, "write-" + name + "-" + Guid.NewGuid().ToString("N")[..6])).FullName;
 
-    private static string Rich(string folder, string name = "rich.3dm")
+    private static string Rich(string folder, string name = "rich.3dm", bool subd = false)
     {
         string path = Path.Combine(folder, name);
         using var f = new File3dm();
-        RichModel.Build(f);
+        RichModel.Build(f, subd);
         Assert.True(f.WriteWithLog(path, new File3dmWriteOptions(), out var log), log);
         return path;
     }
@@ -76,7 +76,11 @@ public sealed class WriteModelTests(RhinoHost host, ITestOutputHelper output)
         return new Def(doc, open, write);
     }
 
-    private static void Unrelated(GH_Document doc) => doc.NewSolution(false, GH_SolutionMode.Silent);
+    private static void Unrelated(GH_Document doc)
+    {
+        doc.NewSolution(false, GH_SolutionMode.Silent);
+        Gh.Idle();
+    }
 
     /// <summary>Runs what is scheduled: the write's own refresh and any follow-up, past their debounce.</summary>
     private static void Settle(GH_Document doc, ref long now)
@@ -118,7 +122,7 @@ public sealed class WriteModelTests(RhinoHost host, ITestOutputHelper output)
         Assert.True(d.Write.Summary.CanWrite);
         Assert.False(File.Exists(target)); // nothing is written by solving
 
-        d.Write.ClickWrite();
+        d.Write.ClickWrite(); Gh.Idle();
         Assert.True(File.Exists(target));
         Assert.Equal(1, d.Write.FilesWritten);
         Assert.StartsWith("Wrote 1 file", d.Write.Status);
@@ -151,7 +155,7 @@ public sealed class WriteModelTests(RhinoHost host, ITestOutputHelper output)
         string source = Small(folder, "a.3dm");
         string target = Path.Combine(folder, "copy.3dm");
         using var d = Build(folder, source, target);
-        d.Write.ClickWrite();
+        d.Write.ClickWrite(); Gh.Idle();
         Gh.Solve(d.Doc);
         Assert.Equal(FileStatus.NoChange, Status(d.Write));
         Assert.Equal("no change · skipped", d.Write.Files[0].Plan.Summary);
@@ -159,7 +163,7 @@ public sealed class WriteModelTests(RhinoHost host, ITestOutputHelper output)
         var before = Disk(target);
         int runs = d.Write.WriteRuns;
 
-        d.Write.ClickWrite();
+        d.Write.ClickWrite(); Gh.Idle();
         Gh.Set(d.Write.Params.Input[5], new GH_Boolean(true)); // Run True as well
         Gh.Solve(d.Doc);
         Gh.Set(d.Write.Params.Input[5], new GH_Boolean(false));
@@ -186,7 +190,7 @@ public sealed class WriteModelTests(RhinoHost host, ITestOutputHelper output)
         // Someone saves the target after the review, before Write is pressed.
         File.WriteAllBytes(target, File.ReadAllBytes(source)[..200]);
         var raced = Disk(target);
-        d.Write.ClickWrite();
+        d.Write.ClickWrite(); Gh.Idle();
         Assert.Equal(raced.Bytes, File.ReadAllBytes(target));
         Assert.Equal(0, d.Write.FilesWritten);
         Assert.Contains("changed on disk since this review", d.Write.View.Files!.Rows[0].Outcome);
@@ -217,7 +221,7 @@ public sealed class WriteModelTests(RhinoHost host, ITestOutputHelper output)
         Assert.Equal("Write 2 files", write.Summary.Button);
         var before = new[] { Disk(ta), Disk(tb) };
         ModelWrite.AfterTemp = p => { if (p.EndsWith("tb.3dm", StringComparison.OrdinalIgnoreCase)) throw new IOException("disk full (injected)"); };
-        try { write.ClickWrite(); }
+        try { write.ClickWrite(); Gh.Idle(); }
         finally { ModelWrite.AfterTemp = null; }
         foreach (var (path, was) in new[] { ta, tb }.Zip(before))
         {
@@ -258,7 +262,7 @@ public sealed class WriteModelTests(RhinoHost host, ITestOutputHelper output)
         Assert.Equal(0, write.FilesWritten);
         Assert.Contains(write.RuntimeMessages(GH_RuntimeMessageLevel.Remark), m => m.Contains("a.3dm is read upstream") && m.Contains("press Write"));
 
-        write.ClickWrite();
+        write.ClickWrite(); Gh.Idle();
         Assert.Equal(1, write.FilesWritten);
         for (int i = 0; i < 6; i++) { tick(); Unrelated(doc); }
         Gh.Solve(doc);
@@ -355,7 +359,7 @@ public sealed class WriteModelTests(RhinoHost host, ITestOutputHelper output)
             if (OutPath is not null) da.SetData(0, OutPath);
             if (Writer is null || Clicked) return;
             Clicked = true;
-            Writer.ClickWrite();
+            Writer.ClickWrite(); Gh.Idle();
             ExistedAtClick = File.Exists(Target);
         }
     }
@@ -470,7 +474,7 @@ public sealed class WriteModelTests(RhinoHost host, ITestOutputHelper output)
         Gh.Solve(d.Doc);
         Assert.DoesNotContain(d.Write.Files[0].Plan.Notes, n => n.Contains("version 7"));
         var before = File.ReadAllBytes(target);
-        d.Write.ClickWrite();
+        d.Write.ClickWrite(); Gh.Idle();
         Assert.Equal(70, File3dm.ReadArchiveVersion(target));
         Assert.Equal(before, File.ReadAllBytes(ModelWrite.BackupPath(target)));
         Gh.Solve(d.Doc);
@@ -483,7 +487,7 @@ public sealed class WriteModelTests(RhinoHost host, ITestOutputHelper output)
         Assert.Equal("FAIL", d.Write.Verdict.Badge);
         Assert.False(d.Write.Summary.CanWrite);
         int written = d.Write.FilesWritten;
-        d.Write.ClickWrite();
+        d.Write.ClickWrite(); Gh.Idle();
         Assert.Equal(written, d.Write.FilesWritten);
         Assert.Contains("fails the gate", d.Write.Status);
 
@@ -521,12 +525,13 @@ public sealed class WriteModelTests(RhinoHost host, ITestOutputHelper output)
             DocumentChanges.Note(rhino);
             Assert.True(d.Write.Files[0].Model.OutOfDate);
             // The review was of the model before the edit: Write waits for the next solution, and writes nothing now.
-            d.Write.ClickWrite();
+            d.Write.ClickWrite(); Gh.Idle();
             Assert.False(File.Exists(Path.Combine(folder, "b.3dm")));
             Assert.Contains("Write waits for the next solution", d.Write.Status);
             Gh.Solve(d.Doc);
             Assert.False(d.Write.Summary.Stale);
-            d.Write.ClickWrite();
+            d.Write.ClickWrite(); Gh.Idle();
+            Assert.True(File.Exists(Path.Combine(folder, "b.3dm")), d.Write.Status);
             Assert.Equal(3, ModelReader.FromFile(Path.Combine(folder, "b.3dm")).Objects.Count);
         }
         finally

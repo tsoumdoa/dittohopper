@@ -1,0 +1,306 @@
+using DittoHopper.Core;
+using DittoHopper.Rhino;
+using DittoHopper.Rhino.Tests;
+using Grasshopper.Kernel;
+using Grasshopper.Kernel.Types;
+using Rhino;
+using Rhino.DocObjects;
+using Rhino.FileIO;
+using Rhino.Geometry;
+using Xunit;
+using Xunit.Abstractions;
+using Model = DittoHopper.Rhino.Tests.Model;
+
+namespace DittoHopper.Grasshopper.Tests;
+
+/// <summary>Sol's review of PR #12, the Grasshopper probes: one test each.</summary>
+[Collection("Rhino")]
+[Trait("Category", "RhinoIntegration")]
+public sealed class WriteSafetyGhTests(RhinoHost host, ITestOutputHelper output)
+{
+    private static string Folder(string name) =>
+        Directory.CreateDirectory(Path.Combine(FixturePair.RunDirectory, "gh-safety-" + name + "-" + Guid.NewGuid().ToString("N")[..6])).FullName;
+
+    /// <summary>A small model; with <paramref name="subd"/>, one that is rewritten on every Write (a SubD can't be confirmed unchanged).</summary>
+    private static string Small(string folder, string name, bool subd = false, double z = 0)
+    {
+        string path = Path.Combine(folder, name);
+        using var f = new File3dm();
+        Model.Setup(f);
+        int walls = Model.Layer(f, "Walls");
+        var a = Model.Attr(walls, "wall");
+        a.ObjectId = Model.NameGuid("wall");
+        f.Objects.AddCurve(new LineCurve(new Point3d(0, 0, z), new Point3d(4000, 0, z)), a);
+        if (subd)
+        {
+            var s = Model.Attr(walls, "subd");
+            s.ObjectId = Model.NameGuid("subd");
+            f.Objects.AddSubD(SubD.CreateFromMesh(Mesh.CreateFromBox(new BoundingBox(new Point3d(0, 0, 0), new Point3d(500, 500, 500)), 1, 1, 1)), s);
+        }
+        Assert.True(f.Write(path, 8));
+        return path;
+    }
+
+    private sealed record Def(GH_Document Doc, OpenModelComponent Open, WriteModelComponent Write) : IDisposable
+    {
+        public void Dispose() => Doc.Dispose();
+    }
+
+    private static Def Build(string folder, string source, string target, bool solve = true)
+    {
+        var doc = new GH_Document { Enabled = true, FilePath = Path.Combine(folder, "definition.gh") };
+        var open = Gh.Add<OpenModelComponent>(doc);
+        Gh.Set(open.Params.Input[0], new GH_String(source));
+        var write = Gh.Add<WriteModelComponent>(doc);
+        Gh.Wire(open.Params.Output[0], write.Params.Input[0]);
+        Gh.Set(write.Params.Input[1], new GH_String(target));
+        if (solve) Gh.Solve(doc);
+        return new Def(doc, open, write);
+    }
+
+    private static void Unrelated(GH_Document doc)
+    {
+        doc.NewSolution(false, GH_SolutionMode.Silent);
+        Gh.Idle();
+    }
+
+    /// <summary>A component that solves another definition from its own SolveInstance, as a parent of a nested definition does.</summary>
+    private sealed class Outer : GH_Component
+    {
+        public GH_Document? Inner;
+        public string? Target;
+        public bool WrittenDuringOuterSolution;
+        public Outer() : base("Outer", "Outer", "Test only.", "Test", "Test") { }
+        public override Guid ComponentGuid => new("7a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d");
+        protected override void RegisterInputParams(GH_InputParamManager p) { }
+        protected override void RegisterOutputParams(GH_OutputParamManager p) { }
+
+        protected override void SolveInstance(IGH_DataAccess da)
+        {
+            Inner!.NewSolution(false, GH_SolutionMode.Silent);
+            WrittenDuringOuterSolution |= File.Exists(Target);
+        }
+    }
+
+    /// <summary>
+    /// Sol's probe 4: a nested definition's solution ends while the outer one still runs. Its write (Run pressed in it)
+    /// waits until every solution has unwound, and is checked against the plan it was pressed on.
+    /// </summary>
+    [RhinoFact]
+    public void AWriteNeverHappensInsideAnOuterSolution() => host.Run(() =>
+    {
+        Gh.Load();
+        string folder = Folder("nested");
+        string target = Path.Combine(folder, "b.3dm");
+        using var inner = Build(folder, Small(folder, "a.3dm"), target);
+        Gh.Set(inner.Write.Params.Input[5], new GH_Boolean(true)); // Run pressed (False → True)
+        using var outerDoc = new GH_Document { Enabled = true };
+        var outer = new Outer { Inner = inner.Doc, Target = target };
+        outer.CreateAttributes();
+        outerDoc.AddObject(outer, false);
+        outerDoc.NewSolution(true, GH_SolutionMode.Silent);
+        Assert.False(outer.WrittenDuringOuterSolution);
+        Assert.False(File.Exists(target));
+        Assert.True(UiQueue.Pending > 0);
+        Gh.Idle(); // every solution has unwound
+        Assert.True(File.Exists(target));
+        Assert.Equal(1, inner.Write.FilesWritten);
+
+        // A posted write whose plan changes before it runs is dropped.
+        Gh.Set(inner.Write.Params.Input[5], new GH_Boolean(false));
+        Gh.Solve(inner.Doc);
+        string other = Path.Combine(folder, "c.3dm");
+        Gh.Set(inner.Write.Params.Input[5], new GH_Boolean(true));
+        outerDoc.NewSolution(true, GH_SolutionMode.Silent); // Run pressed again in the nested solution
+        Gh.Set(inner.Write.Params.Input[1], new GH_String(other));
+        inner.Doc.NewSolution(false, GH_SolutionMode.Silent); // the plan changes before the queue runs
+        Gh.Idle();
+        Assert.False(File.Exists(other));
+        Assert.Contains("The review changed", inner.Write.Status);
+    });
+
+    /// <summary>
+    /// Sol's probe 5: Run held True writes once per press. A model that is rewritten on every Write (it holds a SubD) used to
+    /// loop: each write's refresh found Run still True and wrote again.
+    /// </summary>
+    [RhinoFact]
+    public void HoldingRunTrueWritesOncePerPress() => host.Run(() =>
+    {
+        Gh.Load();
+        string folder = Folder("run-held");
+        long now = 0;
+        SnapshotSource.Clock = () => now;
+        try
+        {
+            using var d = Build(folder, Small(folder, "a.3dm", subd: true), "b.3dm");
+            Gh.Set(d.Write.Params.Input[5], new GH_Boolean(true));
+            Gh.Solve(d.Doc);
+            Assert.Equal(1, d.Write.FilesWritten);
+            for (int i = 0; i < 6; i++)
+            {
+                now += 10_000; // past every debounce: the write's own refresh and the file watch run
+                Unrelated(d.Doc);
+                Gh.Solve(d.Doc);
+            }
+            Assert.Equal(FileStatus.Quiet, d.Write.Files[0].Plan.Status); // it would write again: the SubD can't be confirmed unchanged
+            Assert.Equal(1, d.Write.FilesWritten);
+            Assert.Contains(d.Write.Files[0].Notes, n => n.Contains("SubD objects can't be confirmed unchanged"));
+            Assert.DoesNotContain("round-trip loss", Gh.Errors(d.Write));
+
+            // Each new press writes once more, up to five within a minute; then Run is refused until the minute is over.
+            for (int press = 2; press <= 7; press++)
+            {
+                Gh.Set(d.Write.Params.Input[5], new GH_Boolean(false));
+                Gh.Solve(d.Doc);
+                Gh.Set(d.Write.Params.Input[5], new GH_Boolean(true));
+                Gh.Solve(d.Doc);
+                now += 1_000;
+            }
+            // The first press was more than a minute ago: five more within this minute, and the sixth refused.
+            Assert.Equal(1 + AutoWritePolicy.Limit, d.Write.FilesWritten);
+            Assert.Contains("5 times within a minute", d.Write.Status);
+        }
+        finally { SnapshotSource.Clock = () => System.Environment.TickCount64; }
+    });
+
+    /// <summary>
+    /// Sol's probe 9: a live document's setting that the writer writes (relative tolerance, notes) changes without an event
+    /// a headless document raises: the write re-reads the document and doesn't write the out-of-date Model.
+    /// </summary>
+    [RhinoFact]
+    public void ALiveModelWhoseCarriedSettingsChangedIsNotWritten() => host.Run(() =>
+    {
+        Gh.Load();
+        string folder = Folder("live-settings");
+        var rhino = RhinoDoc.OpenHeadless(Small(folder, "a.3dm"));
+        var previous = RhinoDoc.ActiveDoc;
+        RhinoDoc.ActiveDoc = rhino;
+        try
+        {
+            using var d = Build(folder, "", "b.3dm");
+            Assert.True(d.Write.Summary.CanWrite, d.Write.Summary.Blocked);
+            foreach (Action change in new Action[] { () => rhino.ModelRelativeTolerance = 0.5, () => rhino.Notes = "changed after the review" })
+            {
+                change();
+                Assert.False(d.Write.Files[0].Model.OutOfDate); // no event counted it
+                d.Write.ClickWrite();
+                Gh.Idle();
+                Assert.False(File.Exists(Path.Combine(folder, "b.3dm")));
+                Assert.Contains("Model changed since this review", d.Write.Status);
+                Gh.Solve(d.Doc); // a new review of the document as it is
+            }
+            d.Write.ClickWrite();
+            Gh.Idle();
+            Assert.True(File.Exists(Path.Combine(folder, "b.3dm")), d.Write.Status);
+            using var back = File3dm.Read(Path.Combine(folder, "b.3dm"));
+            Assert.Equal(0.5, back.Settings.ModelRelativeTolerance);
+            Assert.Equal("changed after the review", back.Notes.Notes);
+        }
+        finally
+        {
+            RhinoDoc.ActiveDoc = previous;
+            rhino.Dispose();
+        }
+    });
+
+    /// <summary>
+    /// Sol's item 10: the obsolete Snapshot keeps v2's projection: with a Layers filter, every block definition is kept, so
+    /// an unused block's rename is still a table event, as it was in v2 (Filter Model drops unused blocks).
+    /// </summary>
+    [RhinoFact]
+    public void TheObsoleteSnapshotKeepsV2sProjection() => host.Run(() =>
+    {
+        Gh.Load();
+        string folder = Folder("v2-projection");
+        string a = Path.Combine(folder, "a.3dm"), b = Path.Combine(folder, "b.3dm");
+        foreach (var (path, block) in new[] { (a, "Unused"), (b, "Unused (renamed)") })
+        {
+            using var f = new File3dm();
+            Model.Setup(f);
+            int walls = Model.Layer(f, "Walls");
+            Model.Add(f, new LineCurve(new Point3d(0, 0, 0), new Point3d(1000, 0, 0)), walls, "wall");
+            int i = Model.Block(f, block, [new LineCurve(new Point3d(0, 0, 0), new Point3d(1, 0, 0))], [new ObjectAttributes { LayerIndex = walls }]);
+            Assert.True(i >= 0);
+            Assert.True(f.Write(path, 8));
+        }
+        // Give both definitions one id, as a rename in place keeps it.
+        using (var fa = File3dm.Read(a))
+        using (var fb = File3dm.Read(b))
+        {
+            fb.AllInstanceDefinitions.FindName("Unused (renamed)")!.Id = fa.AllInstanceDefinitions.FindName("Unused")!.Id;
+            Assert.True(fb.Write(b, 8));
+        }
+        using var doc = new GH_Document { Enabled = true };
+        var sa = Gh.Add<SnapshotComponent>(doc);
+        var sb = Gh.Add<SnapshotComponent>(doc);
+        Gh.Set(sa.Params.Input[0], new GH_String(a));
+        Gh.Set(sb.Params.Input[0], new GH_String(b));
+        foreach (var s in new[] { sa, sb }) Gh.Set(s.Params.Input[1], new GH_String("Walls"));
+        var diff = Gh.Add<ModelDiffComponent>(doc);
+        Gh.Wire(sa.Params.Output[0], diff.Params.Input[0]);
+        Gh.Wire(sb.Params.Output[0], diff.Params.Input[1]);
+        Gh.Solve(doc);
+        var events = diff.Run!.Result.TableEvents;
+        output.WriteLine(string.Join(" | ", events.Select(e => $"{e.Table} {e.Kind}")));
+        Assert.Contains(events, e => e.Table == TableKind.Block && e.Kind == TableEventKind.Renamed);
+        // Filter Model, by its own rules, keeps only the blocks the kept objects use.
+        var fa2 = Gh.Add<FilterModelComponent>(doc);
+        var open = Gh.Add<OpenModelComponent>(doc);
+        Gh.Set(open.Params.Input[0], new GH_String(a));
+        Gh.Wire(open.Params.Output[0], fa2.Params.Input[0]);
+        Gh.Set(fa2.Params.Input[1], new GH_String("Walls"));
+        Gh.Solve(doc);
+        Assert.Empty(((ModelGoo)Assert.Single(Gh.Out(fa2, 0))).Value.BlockNames);
+        Assert.Equal(["Unused"], ((ModelGoo)Assert.Single(Gh.Out(sa, 0))).Value.BlockNames);
+    });
+
+    /// <summary>
+    /// Sol's item 11: what the file on disk has that the incoming Model lacks and the write would remove (an embedded
+    /// file here) is listed on its row before Write, and the views and layouts that can't be checked are said to be so.
+    /// </summary>
+    [RhinoFact]
+    public void WhatAWriteWouldRemoveFromTheFileOnDiskIsListed() => host.Run(() =>
+    {
+        Gh.Load();
+        string folder = Folder("disk-losses");
+        string source = Small(folder, "a.3dm", z: 100);
+        string target = Path.Combine(folder, "b.3dm");
+        string texture = Path.Combine(folder, "texture.png");
+        using (var bmp = new System.Drawing.Bitmap(4, 4)) bmp.Save(texture, System.Drawing.Imaging.ImageFormat.Png);
+        using (var f = File3dm.Read(Small(folder, "b.3dm")))
+        {
+            f.EmbeddedFiles.Add(texture);
+            Assert.True(f.Write(target, 8));
+        }
+        using var d = Build(folder, source, target);
+        Assert.Equal(FileStatus.Changed, d.Write.Files[0].Plan.Status);
+        var notes = d.Write.Files[0].Notes;
+        output.WriteLine(string.Join(" | ", notes));
+        Assert.Contains(notes, n => n.Contains("the file on disk") && n.Contains("embedded file") && n.Contains("this write removes it"));
+        Assert.Contains(notes, n => n.Contains("named views and view layouts") && n.Contains("not checked"));
+    });
+
+    /// <summary>Sol's probe 3: two spellings of one file (here a \\?\ prefix) are one file for provenance and for Rhino's open documents.</summary>
+    [RhinoFact]
+    public void AnAliasOfAFileIsTheSameFile() => host.Run(() =>
+    {
+        Gh.Load();
+        string folder = Folder("alias");
+        string a = Small(folder, "a.3dm");
+        using var d = Build(folder, a, @"\\?\" + a);
+        Assert.True(d.Write.Files[0].ReadUpstream);
+        d.Write.SetAuto(true);
+        Gh.Solve(d.Doc);
+        Assert.Contains(d.Write.RuntimeMessages(GH_RuntimeMessageLevel.Remark), m => m.Contains("read upstream"));
+        var rhino = RhinoDoc.OpenHeadless(a);
+        try
+        {
+            d.Write.SetAuto(false);
+            Gh.Set(d.Write.Params.Input[1], new GH_String(@"\\?\" + Path.Combine(folder, ".", "a.3dm")));
+            Gh.Solve(d.Doc);
+            Assert.Equal(FileStatus.Error, d.Write.Files[0].Plan.Status);
+            Assert.Contains("open in Rhino", d.Write.Files[0].Plan.Summary);
+        }
+        finally { rhino.Dispose(); }
+    });
+}
