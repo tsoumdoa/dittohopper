@@ -91,6 +91,49 @@ try { dotnet test tests/DittoHopper.Grasshopper.Tests -c Debug --filter Category
 finally { Remove-Item Env:DITTOHOPPER_RHINO_TESTS, Env:DITTOHOPPER_SCREENSHOTS -ErrorAction SilentlyContinue }
 ```
 
+## v3a: Models and writes
+
+`ModelTests` (Rhino) builds `RichModel` into a temp folder. It has something in every table a Model carries: nested
+layers, a material, a linetype, a group, nested blocks and their instances, every sample geometry type, a dimension,
+user text, document user text, a named construction plane, notes and an earth anchor. The tests check:
+
+- every table read;
+- round trips in versions 8 and 7: written, read back, the same fingerprint and 0 changes, and the same again on a
+  second write;
+- a filtered Model written with its table references renumbered;
+- a live document's Model written and read back the same;
+- copy-on-write hashing only what changed (counted per entry);
+- `ModelWrite`: a fault injected after a temp file (every target untouched, no temp left) and before a swap
+  (reported per file, Backup kept);
+- held, changed-on-disk, lock-file and open-in-Rhino targets;
+- the shared file cache.
+
+`WriteModelTests` (Grasshopper) solves real definitions for v3a's acceptance criteria:
+
+- Open → Write → Open: 0 changes and equal fingerprints;
+- an unchanged Model skipped with its bytes and modified time untouched;
+- a file changed on disk after the review not overwritten;
+- a failed temp file leaving every target alone;
+- auto-write on a file read upstream writing at most once;
+- a v2 definition with a Snapshot (and its Layers) opening and solving;
+- no write during a solution: a click queued and dropped when the plan changed, and Run.
+
+It also checks:
+
+- auto-write without a loop, with a reader of the written file expiring once, and its five-a-minute safety net;
+- paths and tokens, and the unsaved-definition error;
+- Version, Backup, the Gate and a target open in Rhino;
+- a stale live Model;
+- Filter Model's cache and the shared file cache;
+- the body's hit regions and saved state.
+
+`AuthoringTests` (Core, always run) covers the token parser, path sanitising and collisions, the plan, the
+fingerprint's ordering, `NameUuid` and the auto-write loop rules as a state machine.
+
+`ScreenshotTests.CaptureWriteModelOnTheCanvas` draws Write Model's body: a new file, a file with changes and its
+expanded review, a refused overwrite (changed on disk), an unchanged file (skipped), three files from one template,
+and zoomed out. It captures no viewport, so it can run in the same process as the Model Diff capture.
+
 ## Fixture pairs
 
 No `.3dm` file is committed. `FixturePair` writes each A/B pair into a temp folder for the run,

@@ -4,14 +4,14 @@ Nov 27, 2026. DittoHopper is the plugin that implements this design (working tit
 
 ## Handover summary
 
-DittoHopper compares two Rhino models and shows what changed, and just as clearly what did not. Status: the design is agreed in outline and no code exists yet.
+DittoHopper compares two Rhino models and shows what changed, and just as clearly what did not. Status: the design is agreed in outline and v0–v2 and v3a are built (see Roadmap).
 
 - **Start here:** build the UI-free diff core first (Architecture through Geometry below), tested against fixture file pairs. Then build the Grasshopper components on top.
 - **Settled:** items under Decisions were agreed with the owner. Don't reopen them without asking.
 - **Unsettled:** the v3 questions under Open questions. Items marked proposed are suggestions and can still change.
 - **Mocks:** the interactive HTML mocks are listed under Sources. They show the intended look; this doc is the spec. The current UI is [v2-gh-panel.html](mocks/v2-gh-panel.html); v3 is [v3-authoring.html](mocks/v3-authoring.html).
 - **Direction (2026-11-29):** Grasshopper first. The v1a Rhino plug-in and viewport HUD were tried and dropped. The diff is the panel: Model Diff runs the diff and its body is the review panel on the GH canvas (see Decisions).
-- **Next (v3, 2026-11-29):** DittoHopper also authors models as files: a Model wire, Open / Filter / Merge / Split / Add to / Write Model, with the diff as the check before every write. See Authoring (v3).
+- **v3 (2026-11-29):** DittoHopper also authors models as files: a Model wire, Open / Filter / Merge / Split / Add to / Write Model, with the diff as the check before every write. See Authoring (v3). **v3a is built** (0.3.0-beta.1: the Model type, Open, Filter and Write Model); what differs from this spec is under "v3a as built". Next: v3b (Split, Merge, tally).
 - **Terms:** A is the baseline model, B the later one. A *pair* is one A object matched to one B object. *Added* exists only in B, *removed* only in A.
 
 ## Purpose and goals
@@ -426,8 +426,8 @@ Select a file's row (or click **Open panel…**) to expand it into the full Mode
 - **Unchanged files are never rewritten (decided).** The review diff uses tolerances and ignores some properties (data-only geometry, display order, a move inside one hash grid cell), so it can't decide whether to skip a file. Write Model also compares an *exact fingerprint* of the Model with one of the file on disk read as a Model. The fingerprint covers every carried property, with coordinates unsnapped, in a fixed order. If they are equal, the row says *no change* and the file is skipped. If they differ but the review finds no change, the row says "no reviewable change; 3 objects differ below tolerance or in ignored properties", and the file is written. A round-trip test proves that a written file, read back, has the Model's fingerprint. Any property that doesn't survive a round trip is left out of the fingerprint and documented.
 - **Atomic per file (decided).** Each file is written to a temp file in the target's folder (so on the same volume), then swapped in with `File.Replace`, or `File.Move` for a new file. With Backup, the replaced file is kept as `name.bak.3dm`: one generation, overwritten by the next write. The name doesn't collide with Rhino's own `.3dmbak`, and the file opens directly. A multi-file write writes every temp file first: if any fails, none is swapped in. If a swap fails after others succeeded (say a file was locked in between), the result is reported per file: a set of files can't be swapped atomically.
 - **What you saw is what is written.** Pressing Write binds to the plan the body shows: each file's Model, the `FileVersion` of the disk file that was diffed, and the settings. Just before writing, each target's `FileVersion` is checked again. A file that changed on disk since the diff is not written ("changed on disk since this review; review again"). The other files are still written, unless there is a Gate: then the whole write stops, as an issue set is all or nothing. A Model whose live-document source has changed since is stale: the body says "Model changed since this review", and Write waits for the next solution.
-- **Target open or locked (proposed).** A target that is open as a document in this Rhino is refused ("open in Rhino: close it or write elsewhere"). Otherwise Rhino's next save would overwrite the write, and the open document wouldn't show it. A target that another program holds (a sharing violation on the swap) is not written, and neither is one with a Rhino lock file beside it (another Rhino session; check how Rhino 8 uses lock files). The row says why. A target that the open document references in a worksession is just a file: writing it is allowed, and Rhino's worksession refresh picks it up.
-- **Version (proposed).** *Version* is 8 (the default) or 7. An older version is an error in v3, since SubD and other data need version 7 or later. If the file on disk is older than the version being written, the row warns: "file on disk is version 7; writing 8; set Version 7 to keep it". Render and analysis meshes are not written (Rhino rebuilds them on open), and the body says so once.
+- **Target open or locked (built in v3a).** A target that is open as a document in this Rhino is refused ("open in Rhino: close it or write elsewhere"). Otherwise Rhino's next save would overwrite the write, and the open document wouldn't show it. A target that another program holds (a sharing violation on the swap) is not written, and neither is one with a Rhino lock file beside it (another Rhino session; check how Rhino 8 uses lock files). The row says why. A target that the open document references in a worksession is just a file: writing it is allowed, and Rhino's worksession refresh picks it up.
+- **Version (built in v3a).** *Version* is 8 (the default) or 7. An older version is an error in v3, since SubD and other data need version 7 or later. If the file on disk is older than the version being written, the row warns: "file on disk is version 7; writing 8; set Version 7 to keep it". Render and analysis meshes are not written (Rhino rebuilds them on open), and the body says so once.
 - **Gate.** With a Gate, a file whose diff fails the gate blocks the whole write, since an issue set is all or nothing. The failing file's row says why.
 - **Write on every change (opt-in).** A right-click option, saved in the `.gh` file and shown as a badge in the body. It writes after every solution that changes a file's plan. It is never on by default, and the loop rules below switch it off for any file it would loop on.
 
@@ -471,6 +471,72 @@ These rules extend v2's evaluation order and file semantics. They don't change h
 - A split never drops an object: leftovers are an error, and nothing is written.
 - Rhino's open document is never written, and a file open in Rhino is never overwritten.
 - No network, as always: the authoring components read and write only the paths you give them.
+
+### v3a as built (2026-11-29)
+
+v3a (0.3.0-beta.1) implements the sections above. The RhinoCommon 8.20 APIs were spiked first. This section records what was found and every place the build differs from the text above, which it overrides.
+
+**Where things live.**
+
+- Core (Rhino-free, unit tested):
+  - `FileVersion` (moved from the `.gha`);
+  - `ExactHash` and `Fingerprint`;
+  - `NameUuid` (RFC version 5, namespace `8c9d3f2e-5b7a-4e61-9f0d-3a2b1c4d5e6f`);
+  - `PathTemplate` and `WritePaths`;
+  - `FilePlan` and `WriteSummary`;
+  - `AutoWritePolicy` (the loop rules).
+- Rhino:
+  - `Model`, `ModelBuilder` and `ObjectEntry`;
+  - `ModelOrigin` (the provenance record, so that the snapshot reader's internal `ModelSource` keeps its name);
+  - `CarriedTables`, `ModelReader`, `ModelFingerprint`, `ModelWriter`;
+  - `ModelWrite` (temp-and-swap);
+  - `ModelFiles` (the one file cache);
+  - `ModelFilter`.
+- Grasshopper: Open Model and Filter Model (on a new "Model" panel), Write Model (on "Write"), and the obsolete Snapshot. Model Diff and Write Model share `ReviewPanel` and `ReviewAttributes` through `IReviewHost`.
+
+**The Model.**
+
+- *Table references.* References in attributes and layers stay indices, as in a `.3dm`. Each table entry keeps its base source's `Index`, so a filtered Model keeps the numbers of the entries it keeps. The writer renumbers tables in the file it builds and remaps every reference: layer, material, linetype, groups and hatch pattern.
+- *Copying entries out.* Table entries are copied out of a file with `EnsurePrivateCopy`, and geometry and attributes with `Duplicate`. The file is then closed.
+- *Snapshot caching.* Each `ObjectEntry` caches its snapshot record under a key that names only the table names its hash uses (`GeometryHasher.NamesKey`): a block instance's definition, an annotation's style, a hatch's pattern. Most entries use none, so a filtered Model reuses every record (tested by counting).
+- *Snapshot geometry.* A Model's snapshot owns no geometry. Disposing it does nothing, and it shares the entries' frozen geometry; only a bare surface gets its own Brep copy.
+
+**The fingerprint.** These rules were found by round-trip tests (versions 8 and 7; files, filtered Models and live documents):
+
+- Geometry is fingerprinted as opennurbs serializes it (`ToJSON` with user data, without render or analysis meshes), with three exceptions:
+  - A SubD's serialization doesn't survive a write, so its control net is used: the points exactly, the tags and the topology.
+  - Text is written as plain text, so its plain text, plane, height, font and justification are used.
+  - A hatch is serialized with its pattern index cleared; the pattern is added by content.
+- Lazily cached values that a write computes are settled before serializing: bounding boxes, and whether a Brep is solid. Without that, a Model fingerprinted before a write differs from itself after one.
+- Attributes are fingerprinted by their fields, with tables by id: name, layer, colour, material, linetype, print colour and width and their sources, display order, visibility, mode, space, viewport, decoration, wire density, shadows, groups, user text and URL.
+- Tables are fingerprinted by id and their properties. A block definition's members are taken by content, not by member id: those change on every write.
+- Views are left out (see below).
+
+**Fidelity: what RhinoCommon 8's `File3dm` can't carry.** Each loss is listed in the Model's `Losses` and shown on each file it affects.
+
+- **Text** is written as plain text: `File3dmObjectTable` has no way to add a `TextEntity`, and `AddText` takes plain text. Formatting is lost.
+- **Named views and view layouts** aren't carried. `File3dm.Read` lists none, although a `RhinoDoc` opening the same file shows them, and its `AllViews` and `AllNamedViews` look like one list. A live document's named views are reported as lost. A file's can't be detected, so the README states the limit.
+- **Rhino 8 render content, embedded files and plug-ins' document data** can't be copied into a new `File3dm`. Plug-in data that every written file regains (found by writing an empty file once) isn't reported.
+- **Dimension styles.**
+  - Adding plain text can add a style named after the font. The writer deletes any style the Model doesn't have, so that text falls back to the default style.
+  - A file with no dimension style gains Rhino's default on write. Filter Model therefore keeps every style: a deviation from the carry rules, which list referenced styles only.
+- **Block definition ids:** `AllInstanceDefinitions.Add` gives a new id. The writer sets the Model's id on the added definition (verified to persist), and writes nested definitions first.
+- **The user name.** opennurbs stamps the Windows user name into `CreatedBy` and `LastEditedBy` on every write, as it does for every `.3dm` Rhino saves. RhinoCommon exposes no setter. DittoHopper never reads it; the README's Privacy section says so.
+
+**Write Model.**
+
+- *What the body shows.* The body is `ReviewPanel` with a file list (`FileList`), a Write bar and a back arrow. The verdict badge is one of WRITE n, NO CHANGE, BLOCKED, FAIL, STALE or NO MODEL.
+- *Notes that age.* The bar's note, and a file's failed outcome, go once the plan they describe is gone. A file's last successful write stays on its row.
+- *Outputs.* *Result* is null for a new file and for an unchanged one: neither is diffed, since the fingerprint decides first. *Written* is the set the last write wrote.
+- *Path templates.* One template for several Models must hold a token. Otherwise they would all go to one file, which is an error. A missing extension gets `.3dm`.
+- *Target checks.* "Open in Rhino" covers every open document, headless ones included (`RhinoDoc.OpenDocuments(true)`). The lock file is checked as both `name.rhl` and `name.3dm.rhl`. Which one Rhino 8 writes is **unverified**: it needs an interactive Rhino, which the tests never start. A file another program holds is found when it is opened exclusively just before the swaps, or at the swap itself.
+- *Temp files* are named `~name.dittohopper-<process>-<n>.tmp` in the target's folder. A failed write deletes them.
+- *Clicks.* A click and Run are handled at `SolutionEnd`, with the solution over. A click during a solution is compared with the plan by `PlanKey`: every file's plan key, the version, Backup and the gate.
+- *Auto-write* acts only when every file can be written. A blocked plan is not marked as seen, so the write happens once it is unblocked. Its warning (the safety net) stays on the component until auto-write is turned on again.
+
+**Relative paths.** A relative path while the `.gh` file is unsaved is now an error on every path input: Open Model, the obsolete Snapshot, Model Diff's A and B, and Write Model. In v2 such a path was taken relative to the working folder.
+
+**The obsolete Snapshot** keeps v2's rule that a connected but empty Source is the open document. Open Model makes that an error, as designed.
 
 ## Prior art (v3)
 
@@ -598,7 +664,7 @@ The v3 Model (proposed) lives in `DittoHopper.Rhino`, since it holds RhinoCommon
 public sealed class Model                  // immutable; entries are frozen once added
 {
     public string Name { get; }            // {Name}: file name, part name, or empty
-    public IReadOnlyList<ModelSource> Sources { get; }  // path + FileVersion, or document + change count
+    public IReadOnlyList<ModelOrigin> Sources { get; }  // path + FileVersion, or document + change count (as built: ModelOrigin)
     public ModelSettings Settings { get; } // units, tolerances, current layer
     public ModelTable<Layer> Layers { get; }            // also Blocks, Materials, Linetypes,
     public IReadOnlyList<ObjectEntry> Objects { get; }  // DimStyles, Groups, NamedViews, DocumentText
@@ -669,8 +735,8 @@ The building blocks are in RhinoCommon. Rigid-transform fitting, sequence diffs 
 | Add to Model: Rhino 8 Model Objects (2026-11-29) | Accepted: Geometry also takes Rhino 8 Grasshopper's Model Objects, keeping their layer, name, colour and user text; explicit inputs override. Spike the API before v3c | Decided |
 | Merge clashes | Same-named layers, blocks, materials, linetypes and dimension styles are merged if identical, otherwise renamed and flagged. Never silently overwritten | Decided |
 | Write safety | Nothing is written until Write is pressed (auto-write is opt-in). Unchanged files are never rewritten. Writes go through a temp file and a swap, with an optional `.bak.3dm` | Decided |
-| Snapshot becomes Open Model | Open Model and Filter Model replace Snapshot. Snapshot stays hidden and obsolete, outputting a Model, so v2 `.gh` files still work. The Model Snapshot wire type goes. Breaking, but v2 was never published | Proposed |
-| Model implementation | DittoHopper's own immutable Model with copy-on-write entries, and `File3dm` only for reading and writing; deterministic IDs for everything DittoHopper creates | Proposed |
+| Snapshot becomes Open Model | Open Model and Filter Model replace Snapshot. Snapshot stays hidden and obsolete, outputting a Model, so v2 `.gh` files still work. The Model Snapshot wire type goes. Breaking, but v2 was never published. Built in v3a (2026-11-29) | Decided |
+| Model implementation | DittoHopper's own immutable Model with copy-on-write entries, and `File3dm` only for reading and writing; deterministic IDs for everything DittoHopper creates. Built in v3a (2026-11-29); see "v3a as built" for what RhinoCommon 8 can't carry | Decided |
 | Tally | A list of two or more Models on Model Diff's B is a tally of A (the whole) against the parts; one verdict per component. Matched with passes 1–3 only. Pass: every object in exactly one part, none extra, none changed | Proposed |
 | Object matching | Five-pass cascade, each pair with `matchedBy` and confidence | Proposed |
 | Geometry classification | Six-level ladder, steps 2–5 only on hash-differing pairs | Proposed |
@@ -685,7 +751,7 @@ The owner answered the seven earlier questions on 2026-11-27 and the v3 question
 2. **v0, Grasshopper.** The components in the UX table, matching passes 4–5, ladder steps 4–5, detectors. Gate: the owner uses it on a real revision and trusts the result.
 3. ~~**v1a, Rhino plug-in.**~~ Built (PR #9), tried by the owner and dropped on 2026-11-29. Its presentation model (Core's `Review`), the gate, `DiffScene` and `DocumentChanges` carried over.
 4. **v2, the diff is the panel (0.2.0-beta.2).** Model Diff as the review panel on the GH canvas, as specified under UX: grouped rows, chips, card, the panel's state saved in the .gh file, Result / Changes / Focus / Pass, Compact, the focused row in the viewport, stale detection.
-5. **v3a, the Model type, Open Model and Write Model with diff before write.** The immutable Model with copy-on-write and per-entry snapshot caching; Open Model (which replaces Snapshot, kept hidden as obsolete) and Filter Model; Model Diff taking Models; Write Model with its review body, the exact fingerprint, the temp-and-swap write, Backup, Version, the target-open and locked checks, and the evaluation order for writes, auto-write and its loop rules included.
+5. **v3a, the Model type, Open Model and Write Model with diff before write.** **Built (0.3.0-beta.1, 2026-11-29);** see "v3a as built" under Authoring (v3). The immutable Model with copy-on-write and per-entry snapshot caching; Open Model (which replaces Snapshot, kept hidden as obsolete) and Filter Model; Model Diff taking Models; Write Model with its review body, the exact fingerprint, the temp-and-swap write, Backup, Version, the target-open and locked checks, and the evaluation order for writes, auto-write and its loop rules included.
    - *Acceptance:* Open → Write to a new path, then Open that file again: Model Diff between the two reports 0 changes, and the fingerprints are equal. Writing an unchanged Model skips the file and leaves its bytes and modified time alone. A file changed on disk after the review is not overwritten. A failure while writing a temp file leaves every target untouched. A Write Model writing a file that an Open Model upstream of it reads, with auto-write on, writes at most once and then stops with its remark. A v2 `.gh` with a Snapshot still opens and solves. Everything follows v2's evaluation order: no write during a solution, and no follow-up chains.
    - *Tests:* Rhino-free unit tests for the token parser, path sanitising and collisions, the plan (new, no change, changed, blocked), the fingerprint's ordering, and the loop rules as a state machine. Rhino integration tests (opt-in, as today) generate fixture models at run time with `FixturePair`-style builders into a temp folder and never commit a `.3dm`: round trips for every carried table, units and the version 7 and 8 writes; the temp-and-swap under a file held open by the test (a sharing violation) and under a fault injected between temp and swap; Grasshopper tests that solve real definitions (Open → Write, Button on Run, the queued click during a solution, auto-write with and without a loop, and a reader of the written file expiring once).
 6. **v3b, Split, Merge and the tally.** Split Model with rules A–D and the leftovers error; Merge Models with Prefix and its tokens, the clash policy, units and ID collisions; Model Diff's tally with its panel, Pass, Diff Filter kinds and Diff Preview colours.

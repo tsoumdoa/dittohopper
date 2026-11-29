@@ -4,7 +4,9 @@
 
 DittoHopper is an MIT open-source Grasshopper plug-in for Rhino 8 that compares two Rhino models
 and shows what changed, and just as clearly what did not. **Model Diff** runs the diff, and its body
-is the review panel, right on the canvas; Diff Filter and Diff Preview take its result further.
+is the review panel, right on the canvas; Diff Filter and Diff Preview take its result further. From
+0.3, DittoHopper also writes models as files: **Open Model** reads one, **Write Model** writes it, and
+its body is the review of each write against the file on disk.
 
 - **Incoming file:** "What did the consultant actually change between rev B and rev C?"
 - **Self-check:** "I meant to change only `Facade::*`. Did I touch anything else?"
@@ -33,9 +35,9 @@ components are on Grasshopper's **DittoHopper** tab.
 3. Optionally give Model Diff a **Scope** (what you meant to change, e.g. `Facade::*`) and a **Gate**
    (layers that must not change, e.g. `Structure::*`). Click a row to see what changed and zoom to it.
 
-A and B also take Snapshots: use the Snapshot component to filter layers, to diff the open document
-against its last save, or to hold a snapshot back. Add **Diff Preview** on Result to see every change
-in colour.
+A and B also take Models: use **Open Model** to diff the open document against its last save (Saved =
+True), **Filter Model** to keep some layers, or a Data Dam to hold a model back. Add **Diff Preview** on
+Result to see every change in colour.
 
 ## The Model Diff panel
 
@@ -81,7 +83,7 @@ When B is the open document and you edit it, the diff is **stale** until it runs
 "Model changed since this diff" and Pass is false. Pass always describes the model as it was when the
 solution that computed it started; a diff that could only see a later model (a component edited the
 model during the solution) is stale too, and the next solution diffs again. B is the open document only
-when nothing is connected to it: a connected B that brings no model (a Snapshot of a missing file) is an
+when nothing is connected to it: a connected B that brings no model (an Open Model of a missing file) is an
 error. Files work as in Grasshopper's own file components: a `.3dm` file is read again when its size or
 modified time changes, noticed on disk or at the next solution; the full guarantee above is for the live
 document.
@@ -90,12 +92,17 @@ document.
 
 | Component | Inputs | Outputs | What it does |
 | --- | --- | --- | --- |
-| Snapshot | Source, Layers, Saved | Snapshot | Captures a `.3dm` file (cached until the file changes), or the open document when Source is empty: live, or as last saved with Saved = True. For a Layers filter, the last save, or a snapshot held back |
+| Open Model | Source, Saved | Model | Reads a `.3dm` file (cached until the file changes, and shared with every other reader of it), or the open document when Source is empty: live, or as last saved with Saved = True. The Model's name is the file name |
+| Filter Model | Model, Layers | Model | Keeps the objects on matching layers, with the layers, blocks, materials, linetypes and groups they need |
 | Diff Settings | Key, Tolerance, Ignore | Settings | Optional: the user-text key that identifies objects, the shape tolerance (empty = auto), and properties to ignore |
-| Model Diff | A, B, Settings, Scope, Gate | Result, Changes, Focus, Pass | Diffs A (before) against B (after) and is the review panel (above). A and B: Snapshots or `.3dm` paths; B empty is the open document, live |
+| Model Diff | A, B, Settings, Scope, Gate | Result, Changes, Focus, Pass | Diffs A (before) against B (after) and is the review panel (above). A and B: Models or `.3dm` paths; B empty is the open document, live |
 | Diff Filter | Result, Kind, Layers | Objects, Info, Events | Changed objects by kind (`added`, `removed`, `modified`, `placement`/`moved`, `layer`, `color`, `needs look`, `review`, a detector such as `tiny-nudge`…) and layer, in the Rhino document's units; Info says what changed, what didn't and how each was matched; Events lists the table events |
 | Diff Preview | Result, Ghost A | | Draws the diff: added green, removed red, modified amber, unchanged grey, blue where only a layer, block, material or linetype the object uses changed |
+| Write Model | Model, Path, Settings, Scope, Gate, Run, Backup, Version | Result, Paths, Written | Writes each Model to a `.3dm` file; its body is the review of each write (below) |
 | Stamp IDs | Objects, Key, Run | Objects | Writes a `diff:uid` into objects that lack one, once per press of a Button on Run. The only component that changes the model |
+
+Snapshot (v2) is obsolete: it is off the tab, but v2 definitions that use it still open and solve, and it now outputs
+a Model. Replace it with Open Model, and Filter Model for its Layers.
 
 Layer patterns: `Structure::*` is every layer under `Structure` (not `Structure` itself); `*` matches any
 text, `::` included; `?` one character; case is ignored. Several patterns, one per item, match when any of them
@@ -106,20 +113,65 @@ read (in Grasshopper, once per file version). Geometry outputs give a block inst
 insertion point; Diff Preview and Model Diff's preview draw the whole block. The Layers matrix,
 approval and sign-off of a review, and Restore from A come later.
 
+## Writing models: Write Model
+
+A **Model** wire carries a whole `.3dm` in memory. Open Model reads one; Write Model writes it, and
+nothing reaches disk until you ask:
+
+1. Wire a Model (Open Model, Filter Model) into **Write Model**'s Model, and give **Path** a `.3dm` path,
+   or one template for many Models, such as `out/{Name}.3dm` (`{File}` is the Model's source file name,
+   `{Name}` its name, `{Index}` its index from 0). A relative path is relative to the `.gh` file, which
+   must be saved.
+2. Read the body. It's the review of the write, one row per file, against the file on disk now:
+   - *new file*, with its object count;
+   - *no change*: the file already holds exactly this Model, so it's skipped and never rewritten;
+   - the counts against the file on disk, such as `+4 −0 ~38 · 1 table event · 2,901 identical`.
+
+   Click a file's row (or **Open panel…**) to see its full review, as in Model Diff, with A the file on
+   disk and B the Model; **‹ Files** goes back.
+3. Press **Write** in the body (or put a Button on **Run**). The write happens once the solution ends,
+   never during one.
+
+Each file goes to a temp file beside it first, and only when every temp file is written are they
+swapped in. **Backup** keeps the replaced file as `name.bak.3dm`. **Version** is 8 or 7. Some files
+aren't written:
+
+- a file that changed on disk since the review: review it again;
+- a file open in Rhino;
+- a file with a Rhino lock file beside it;
+- a file another program holds.
+
+With a **Gate**, a file that fails it stops the whole write. Right-click → **Write on every change**
+writes after every solution that changes a file's plan. It skips:
+
+- files the Model was itself read from (press Write for those);
+- the solution its own write starts;
+- content it has already written.
+
+Five writes of one file within a minute turn it off.
+
+Some data can't be carried, and the body says so on each file it affects:
+
+- text is written as plain text, without formatting;
+- named views and view layouts aren't carried (RhinoCommon's file reader doesn't list them);
+- Rhino 8 render content, embedded files and other plug-ins' document data are dropped;
+- render meshes aren't written (Rhino rebuilds them).
+
+A write isn't on any undo stack.
+
 ## What's next
 
-v3 adds authoring models as files, with the diff as the check before every write: a Model wire, Open,
-Filter, Merge, Split, Add to and Write Model, and a tally that proves a split or merge lost or doubled
-nothing. Write Model shows what each write will change against the file on disk, and it never
-rewrites an unchanged file. It's planned in three steps: v3a (Open and Write Model), v3b (Split,
-Merge, tally) and v3c (Add to Model). See [Authoring (v3)](docs/design.md#authoring-v3) and the
-[mock](docs/mocks/v3-authoring.html).
+v3b adds Split Model, Merge Models and a tally on Model Diff that proves a split or merge lost or doubled
+nothing; v3c adds Add to Model, for writing Grasshopper geometry to a file instead of baking. See
+[Authoring (v3)](docs/design.md#authoring-v3) and the [mock](docs/mocks/v3-authoring.html).
 
 ## Privacy
 
 DittoHopper works fully offline. It sends nothing anywhere, has no telemetry, and reads only the
-models you give it (the `.3dm` files you name, or the open document). It never reads who you are.
-The panel's state is saved only inside your `.gh` file. A test checks the shipped assemblies for
+models you give it (the `.3dm` files you name, or the open document), and writes only the paths you
+give Write Model. It never reads who you are. Like every `.3dm` Rhino saves, a file Write Model writes
+holds the Windows user name in its revision history. Rhino's file library (opennurbs) puts it there;
+DittoHopper never reads it. The panel's state is saved only inside your `.gh` file. A test checks the shipped assemblies for
 network access on every commit that touches code.
 
 ## Build
@@ -139,9 +191,9 @@ tests every commit that touches code.
 
 | Path | What it is |
 | --- | --- |
-| `src/DittoHopper.Core` | The diff engine: matching, comparing, change sets, detectors; and the review's words (rows, cards, gate) and the panel's state (chips, focus, verdict). No Rhino types |
-| `src/DittoHopper.Rhino` | Snapshots `.3dm` files and documents; geometry deviation and topology; the viewport drawing; the document change counter |
-| `src/DittoHopper.Grasshopper` | The Grasshopper components (`.gha`), Model Diff's panel included |
+| `src/DittoHopper.Core` | The diff engine: matching, comparing, change sets, detectors; the review's words (rows, cards, gate) and the panel's state (chips, focus, verdict); the write plan, path templates, the exact fingerprint and the auto-write loop rules. No Rhino types |
+| `src/DittoHopper.Rhino` | The Model type (read, fingerprint, write with temp-and-swap, the shared file cache); snapshots `.3dm` files and documents; geometry deviation and topology; the viewport drawing; the document change counter |
+| `src/DittoHopper.Grasshopper` | The Grasshopper components (`.gha`), Model Diff's and Write Model's panel included |
 | `tests/` | Unit tests, plus fixture tests that generate `.3dm` pairs at run time |
 | `docs/design.md` | The design spec |
 

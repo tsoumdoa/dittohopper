@@ -94,3 +94,35 @@
   solution-start check.
 - Privacy: a plain test checks that the shipped assemblies reference no networking, never read the user's or
   machine's name and start no process. The README says DittoHopper works offline with no telemetry.
+- v3a, version 0.3.0-beta.1: **authoring models as files, with the diff as the check.**
+  - **The Model type** (`DittoHopper.Rhino.Model`): an immutable whole `.3dm` in memory (objects, layers,
+    block definitions, materials, linetypes, dimension styles, groups, hatch patterns, document user text, units and
+    tolerances). It has copy-on-write entries (`Edit()` shares every entry it doesn't replace), and `File3dm` is used
+    only to read and write. It carries the base source's other tables (named construction planes, notes, the earth
+    anchor, page settings) and lists what it can't carry as warnings. It records provenance (each file's path and
+    `FileVersion`, or a live document and its change count). Its snapshot is derived lazily, once, and each entry
+    caches its own hash, so a filtered or edited Model hashes only what changed. Name-based UUIDs (`NameUuid`,
+    version 5) are used for anything DittoHopper creates.
+  - **One file cache** (`ModelFiles`), keyed by path and `FileVersion`, shared by Open Model, Model Diff's paths and
+    Write Model's file on disk: each file version is read once.
+  - **Open Model** (Source, Saved → Model) and **Filter Model** (Model, Layers → Model), on a new Model panel.
+  - **Model Diff** takes Models on A and B; B empty keeps v2's live path.
+  - **Write Model** (Model, Path, Settings, Scope, Gate, Run, Backup, Version → Result, Paths, Written):
+    - Its frameless body is the review against the file on disk: one row per file (new file, no change and
+      skipped, or the counts), and a file expands into the full review panel. The Write button is in the body.
+    - Skipping is decided by an exact content fingerprint, never by the tolerant diff.
+    - Writes go to temp files, all written before any swap. Backup keeps `name.bak.3dm`; Version is 8 or 7.
+    - A file that changed on disk since the review, is open in Rhino, has a lock file beside it, or is held by another
+      program is not written.
+    - Writes happen after the solution ends, never during one. Write on every change is opt-in, with the loop rules:
+      provenance, no chained follow-ups, never rewriting its own content, and five writes a minute at most.
+    - Path templates take `{File}`, `{Name}` and `{Index}`.
+  - **Breaking:** Snapshot is replaced by Open Model (and Filter Model for its Layers). Snapshot stays registered with
+    its GUID and inputs, hidden and obsolete, and now outputs a Model, so v2 definitions open and solve. The "Model
+    Snapshot" wire type is gone. A relative path with an unsaved `.gh` file is now an error on every path input.
+  - Limits found in RhinoCommon 8 (see design.md, "v3a as built"):
+    - `File3dm.Read` lists no views or named views, so they aren't carried.
+    - Text is written as plain text, since `File3dm` has no way to add a `TextEntity`.
+    - Render content, embedded files and other plug-ins' document data can't be carried.
+    - Like every `.3dm` Rhino saves, a written file holds the Windows user name in its revision history, put there by
+      opennurbs.
