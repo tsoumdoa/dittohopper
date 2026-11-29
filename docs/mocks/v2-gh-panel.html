@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<title>DittoHopper — Review panel on the Grasshopper canvas (mock)</title>
+<title>DittoHopper — Model Diff, the review panel on the Grasshopper canvas (mock)</title>
 <style>
   :root {
     --canvas: #d4d4d4; --grid: #c9c9c9; --comp: #c6c6c6; --comp-edge: #3a3a3a; --wire: #4a4a4a;
@@ -112,54 +112,40 @@
 <body>
 <div class="page-wrap">
 <header class="page">
-  <h1>Review panel on the Grasshopper canvas: mock</h1>
-  <p>No Rhino plug-in, no viewport overlay. <b>Review</b> is a Grasshopper component that is the panel: no grey capsule around it, grips on the card's edges, parameter names outside it. Its border shows the state the capsule would (selected green, warning orange, error red; faded when disabled). You drag it larger or smaller like a Panel. Its list is live: click a row and the object lights up in the Rhino viewport. Tick a row when you've checked it; ticks are saved in the .gh file. The outputs pass on whichever rows you picked. <i>Click the chips, tabs, rows and tick boxes; the mock is interactive.</i></p>
+  <h1>Model Diff, the review panel on the Grasshopper canvas: mock</h1>
+  <p>No Rhino plug-in, no viewport overlay. The diff is the panel: <b>Model Diff</b> runs the diff and is the panel. The minimal setup is a Panel holding a .3dm path, wired into A, with B empty for the open document (live). It is a Grasshopper component that is the panel: no grey capsule around it, grips on the card's edges, parameter names outside it. Its border shows the state the capsule would (selected green, warning orange, error red; faded when disabled). You drag it larger or smaller like a Panel. Its list is live: click a row and the object lights up in the Rhino viewport. Tick a row when you've checked it; ticks are saved in the .gh file. The outputs pass on whichever rows you picked. <i>Click the chips, tabs, rows and tick boxes; the mock is interactive.</i></p>
 </header>
 
 <div class="stage">
   <div class="canvas" id="canvas">
     <div class="tag">Grasshopper canvas · DittoHopper tab</div>
     <svg class="wires" width="1060" height="640">
-      <path d="M150 120 C 230 120, 230 200, 300 200" stroke="#4a4a4a" stroke-width="2.2" fill="none"/>
-      <path d="M150 300 C 230 300, 230 222, 300 222" stroke="#4a4a4a" stroke-width="2.2" fill="none"/>
-      <path d="M395 211 C 450 211, 440 110, 500 110" stroke="#4a4a4a" stroke-width="2.2" fill="none"/>
-      <path d="M150 430 C 300 430, 400 136, 500 136" stroke="#4a4a4a" stroke-width="1.6" fill="none" stroke-dasharray="0"/>
-      <path d="M150 500 C 300 500, 400 162, 500 162" stroke="#4a4a4a" stroke-width="1.6" fill="none"/>
+      <path d="M236 110 C 380 110, 400 110, 500 110" stroke="#4a4a4a" stroke-width="2.2" fill="none"/>
+      <path d="M150 430 C 330 430, 400 188, 500 188" stroke="#4a4a4a" stroke-width="1.6" fill="none"/>
+      <path d="M150 500 C 330 500, 400 214, 500 214" stroke="#4a4a4a" stroke-width="1.6" fill="none"/>
       <path d="M966 110 C 1000 110, 1010 110, 1040 110" stroke="#4a4a4a" stroke-width="2" fill="none"/>
-      <path d="M395 211 C 470 211, 120 590, 212 590" stroke="#4a4a4a" stroke-width="1.6" fill="none" opacity=".7"/>
+      <path d="M966 110 C 1040 110, 940 590, 1000 590" stroke="#4a4a4a" stroke-width="1.6" fill="none" opacity=".55"/>
     </svg>
 
-    <div class="gh" style="left:40px;top:96px;height:48px;">
-      <div class="mid">Snap</div><div class="io r" style="padding-right:6px"><span>A ▸</span></div>
-    </div>
-    <div class="ghpanel" style="left:34px;top:60px;">A = File · tower-rev12.3dm</div>
-    <div class="gh" style="left:40px;top:276px;height:48px;">
-      <div class="mid">Snap</div><div class="io r" style="padding-right:6px"><span>B ▸</span></div>
-    </div>
-    <div class="ghpanel" style="left:34px;top:244px;">B = This document (live)</div>
-
-    <div class="gh" style="left:300px;top:184px;height:56px;">
-      <div class="io"><span>A</span><span>B</span></div>
-      <div class="mid">Model Diff</div>
-      <div class="io r"><span>D</span></div>
-    </div>
+    <div class="ghpanel" style="left:14px;top:100px;white-space:nowrap;">C:\Projects\Tower\tower-rev12.3dm</div>
+    <div style="position:absolute;left:14px;top:128px;font-size:10.5px;color:#444">A: a path (or a Snapshot). B empty: this document, live.</div>
 
     <div class="ghpanel" style="left:60px;top:418px;">Facade::*</div>
     <div class="ghpanel" style="left:60px;top:488px;">Structure::*</div>
 
-    <div class="gh" style="left:212px;top:568px;height:46px;">
+    <div class="gh" style="left:1000px;top:568px;height:46px;">
       <div class="io"><span>D</span><span>F</span></div><div class="mid">Preview</div>
     </div>
-    <div style="position:absolute;left:150px;top:620px;font-size:10.5px;color:#444">Diff Preview stays: colours every object; the focused row draws on top.</div>
+    <div style="position:absolute;left:640px;top:620px;font-size:10.5px;color:#444">Diff Preview on Result: colours every object; the focused row draws on top.</div>
 
-    <!-- The Review component -->
+    <!-- Model Diff: the diff is the panel -->
     <div class="review" id="review">
-      <div class="io l"><span>Result</span><span>Scope</span><span>Gate</span></div>
+      <div class="io l"><span>A</span><span>B</span><span>Settings</span><span>Scope</span><span>Gate</span></div>
       <div class="body">
         <div class="hd">
           <div class="title">
             <svg class="logo" viewBox="0 0 64 64"><rect width="64" height="64" rx="14" fill="#262a30"/><line x1="40.5" y1="27" x2="34.5" y2="47" stroke="#9ca3af" stroke-opacity=".4" stroke-width="10" stroke-linecap="round"/><line x1="24.5" y1="27" x2="18.5" y2="47" stroke="#f3f4f6" stroke-width="10" stroke-linecap="round"/><line x1="45.5" y1="17" x2="39.5" y2="37" stroke="#e8a33d" stroke-width="10" stroke-linecap="round"/></svg>
-            Review
+            Model Diff
             <span class="src">rev12.3dm → this document</span>
           </div>
           <div class="verdict" id="verdict"></div>
@@ -177,9 +163,9 @@
         </div>
         <div class="grip" title="drag to resize"></div>
       </div>
-      <div class="io r"><span>Changes</span><span>Focus</span><span>Ok</span></div>
+      <div class="io r"><span>Result</span><span>Changes</span><span>Focus</span><span>Ok</span><span>Pass</span></div>
     </div>
-    <div class="ghpanel" style="left:984px;top:188px;width:66px;font-size:10px;">Focus → geometry</div>
+    <div class="ghpanel" style="left:984px;top:248px;width:66px;font-size:10px;">Pass: the gate alone</div>
   </div>
 
   <div class="side">
@@ -210,10 +196,12 @@
     <div class="box">
       <h3>Inputs and outputs</h3>
       <ul>
-        <li><b>Result</b> from Model Diff · <b>Scope</b> · <b>Gate</b> (layer globs, optional).</li>
+        <li><b>A</b> a .3dm path or a Snapshot · <b>B</b> the same, or empty for this document (live) · <b>Settings</b> · <b>Scope</b> · <b>Gate</b> (layer globs, optional).</li>
+        <li><b>Result</b> the whole diff, for Diff Filter (objects by kind, and table events) and Diff Preview.</li>
         <li><b>Changes</b> the rows you picked: ticked rows, or every visible row if none are ticked (Diff Filter takes them).</li>
         <li><b>Focus</b> geometry of the focused row, for your own preview or Bake.</li>
         <li><b>Ok</b> true when the gate passes <i>and</i> every row that needs a look is ticked. Use it to gate a Bake or Data Dam.</li>
+        <li><b>Pass</b> the gate alone (no data without a Gate). Right-click → <b>Compact</b> for a small card.</li>
       </ul>
     </div>
   </div>

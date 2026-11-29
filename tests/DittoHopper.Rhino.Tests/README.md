@@ -31,7 +31,7 @@ A cold run takes about 5 s, and about 3.7 s of that is the RhinoCore boot.
 are linked in) and the same variable. It boots RhinoCore without `/safemode`, because
 Grasshopper is a plug-in, then loads the built `.gha` and solves real definitions: every
 component loads with its icon and stable GUID; Snapshot → Model Diff → Diff Filter, Assert
-Unchanged, Diff Preview and Review on a generated pair; and Snapshot and Stamp IDs on a headless document.
+Diff Preview and Model Diff's Pass (Assert Unchanged's tests, ported) on a generated pair; and Snapshot and Stamp IDs on a headless document.
 Its plain tests (layer patterns, settings names, result wording, privacy) always run.
 
 ```powershell
@@ -40,7 +40,7 @@ try { dotnet test tests/DittoHopper.Grasshopper.Tests -c Debug }
 finally { Remove-Item Env:DITTOHOPPER_RHINO_TESTS -ErrorAction SilentlyContinue }
 ```
 
-`ReviewComponentTests` solves the Review component on generated pairs: its groups and outputs, Changes falling back
+`ModelDiffPanelTests` solves Model Diff (the review panel) on generated pairs: its groups and outputs, Changes falling back
 to the visible rows when nothing is ticked (and Diff Filter taking it), Ok with a gate, ticks and needs-a-look rows,
 Ok turning False on a stale review of the open document while the result is held back, ticks, chips, tab, focus and
 size through a saved and reopened `.gh` file (a changed change comes back unticked), the panel's hit regions at
@@ -51,7 +51,9 @@ preview but keeping the ticks; a two-line Gate or Scope item not matching the ca
 during a solution leaving that solution's outputs alone and being picked up by the next; the stale check waiting the
 live Snapshot's debounce; the document watch ending with the result (also with the solver off) and staying off while unloaded; a missed close
 or an edit before Review in the same solution never changing what a downstream reader gets in that solution; and only
-the card (and the names' own boxes) picking the component. Headless documents raise no `RhinoDoc` events, so those tests count a change themselves
+the card (and the names' own boxes) picking the component; the diff computed again only for new snapshots or settings
+(a Scope only re-flags, a Gate only re-checks, panel work never diffs: counted); a path in A with B empty diffing the
+open document live; and Compact. Headless documents raise no `RhinoDoc` events, so those tests count a change themselves
 (`DocumentChanges.Note`); the screenshot run checks the real events.
 
 `PanelPerformanceTests` always runs: it paints a 5,000-row review without Rhino and bounds the cost of a warm repaint
@@ -62,7 +64,8 @@ the user's or machine's name, or on starting a process.
 
 `ScreenshotTests` writes evidence, not a gate: set `DITTOHOPPER_SCREENSHOTS` to a folder outside the repository and
 Rhino boots with a hidden window instead of none. It opens a generated revision of the design mock, edits it, reviews it
-and draws the Review component with Grasshopper's own canvas (`GH_Canvas.GenerateHiResImageTile`) into PNGs: a focused
+and draws Model Diff with Grasshopper's own canvas, starting from the minimal setup (a Panel holding a path into A, B
+empty), (`GH_Canvas.GenerateHiResImageTile`) into PNGs: a focused
 row with its card, chips filtered, the Unchanged tab, the minimum size, the zoomed-out summary, selected, a warning
 (two results), a stale review, and the input names alone with the card off screen (they must still draw). It
 also captures the Perspective view once, with Diff Preview's colours and the Review's focused row drawn by a test

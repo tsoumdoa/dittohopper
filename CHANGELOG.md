@@ -44,5 +44,13 @@
   preview; no preview while the preview is off; the panel's layout is cached and only visible rows are drawn. Row
   descriptions leave out the layer (it has its own column), and a shape edit reads "12 of 24 control points moved
   700 mm in Z" (`GeometryChange.Summary`; the card keeps the per-point list). The library version reads 0.2.0-beta.2.
+- **Breaking: the diff is the panel.** Model Diff now runs the diff and is the review panel (new GUID); the earlier
+  Model Diff (Added, Removed, Modified, Events, Result), the Review component and Assert Unchanged are removed, with
+  their GUIDs retired. Model Diff takes A and B as Snapshots or `.3dm` paths, B empty for the open document, live
+  (Snapshot's cache, watch and debounce, shared through `SnapshotSource`); Scope moved from Diff Settings to Model
+  Diff; outputs Result, Changes, Focus, Ok and Pass (the gate alone, replacing Assert Unchanged). Diff Filter gains an
+  Events output (the table events). Right-click → Compact gives a small card. The diff is matched again only for new
+  snapshots or settings (`ModelDiff.Match`); a new Scope only re-flags (`ModelDiff.Flag`), a new Gate only re-checks
+  it, and ticks, focus, chips, tabs and Compact never rerun it. None of 0.1.0-beta.1 or 0.2.0-beta.1 was published.
 - Privacy: a plain test checks that the shipped assemblies reference no networking, never read the user's or
   machine's name and start no process. The README says DittoHopper works offline with no telemetry.
