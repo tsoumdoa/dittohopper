@@ -31,8 +31,8 @@ A cold run takes about 5 s, and about 3.7 s of that is the RhinoCore boot.
 are linked in) and the same variable. It boots RhinoCore without `/safemode`, because
 Grasshopper is a plug-in, then loads the built `.gha` and solves real definitions: every
 component loads with its icon and stable GUID; Snapshot → Model Diff → Diff Filter, Assert
-Unchanged and Diff Preview on a generated pair; and Snapshot and Stamp IDs on a headless document.
-Its plain tests (layer patterns, settings names, result wording) always run.
+Unchanged, Diff Preview and Review on a generated pair; and Snapshot and Stamp IDs on a headless document.
+Its plain tests (layer patterns, settings names, result wording, privacy) always run.
 
 ```powershell
 $env:DITTOHOPPER_RHINO_TESTS = '1'
@@ -40,28 +40,23 @@ try { dotnet test tests/DittoHopper.Grasshopper.Tests -c Debug }
 finally { Remove-Item Env:DITTOHOPPER_RHINO_TESTS -ErrorAction SilentlyContinue }
 ```
 
-The same project tests the Rhino plug-in (`PlugInTests`): it loads the built `DittoHopper.rhp`
-from the test folder, checks that the plug-in, the `.gha` and the shared DLLs load once each
-and share `ReviewHub`, runs `DittoReview`'s logic on a headless document and on a file pair, sends
-a result through Open Review, lays out the HUD, and checks that an edit makes the review stale
-until Refresh. Headless documents raise no `RhinoDoc` events, so those tests count the change
-themselves (`DocumentChanges.Note`); the screenshot run checks the real events, tables included.
-Rhino remembers a plug-in loaded by path
-(`HKCU\Software\McNeel\Rhinoceros\8.0\Plug-Ins\{id}`, plus its panel settings), so the tests delete
-that registration again, but only when it points at the test folder, never a real install's.
+`ReviewComponentTests` solves the Review component on generated pairs: its groups and outputs, Changes falling back
+to the visible rows when nothing is ticked (and Diff Filter taking it), Ok with a gate, ticks and needs-a-look rows,
+Ok turning False on a stale review of the open document while the result is held back, ticks, chips, tab, focus and
+size through a saved and reopened `.gh` file (a changed change comes back unticked), and the panel's hit regions at
+several zooms. Headless documents raise no `RhinoDoc` events, so those tests count a change themselves
+(`DocumentChanges.Note`); the screenshot run checks the real events.
 
-`ScreenshotTests` writes evidence, not a gate: set `DITTOHOPPER_SCREENSHOTS` to a folder and Rhino
-boots with a hidden window instead of none. It opens a generated revision of the design mock,
-edits it, reviews it and captures the Perspective view with the review drawn. The panel's
-painted parts (the Changes list, the object card and the Unchanged tab) are saved as images,
-painted into Eto bitmaps the way the panel paints them; its text boxes and tabs can't be captured
-(the whole control comes out blank in the in-process host), so the whole panel's content is
-also written as text. `DITTOHOPPER_SCREENSHOT_HUD` (`CardAndTags`, `Card`, `Strip`, `Off`) and
-`DITTOHOPPER_SCREENSHOT_SELECT` (a row name) vary it; `DITTOHOPPER_SCREENSHOT_STALE=1` moves a
-column after the review and asserts that Rhino's own document events made the review stale.
-Capture once per run: a second capture
-crashed Rhino. The windowed test host can hang on shutdown; stop it (only that `testhost`) when
-the run has passed.
+`PrivacyTests` always runs: it reads the shipped assemblies' metadata and fails on any networking reference, on reading
+the user's or machine's name, or on starting a process.
+
+`ScreenshotTests` writes evidence, not a gate: set `DITTOHOPPER_SCREENSHOTS` to a folder outside the repository and
+Rhino boots with a hidden window instead of none. It opens a generated revision of the design mock, edits it, reviews it
+and draws the Review component with Grasshopper's own canvas (`GH_Canvas.GenerateHiResImageTile`) into PNGs: a focused
+row with its card, chips filtered, the Unchanged tab, the minimum size, the zoomed-out summary and a stale review. It
+also captures the Perspective view once, with Diff Preview's colours and the Review's focused row drawn by a test
+conduit (a headless Grasshopper runs no preview). Capture once per run: a second capture crashed Rhino. The windowed
+test host can hang on shutdown; stop it (only that `testhost`, by its PID) once the run has passed.
 
 ```powershell
 $env:DITTOHOPPER_RHINO_TESTS = '1'; $env:DITTOHOPPER_SCREENSHOTS = "$env:TEMP/dittohopper-shots"
