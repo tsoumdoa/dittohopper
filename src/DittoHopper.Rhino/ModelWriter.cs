@@ -72,7 +72,7 @@ public static class ModelWriter
             // The current layer is the Model's (the carried settings have no layers to name it).
             // (CurrentLayerId is in the Rhino 8 this runs in, not in the RhinoCommon 8.20 it builds against.)
             if (s.CurrentLayer is Guid current && f.AllLayers.Any(l => l.Id == current))
-                typeof(File3dmSettings).GetProperty("CurrentLayerId")?.SetValue(f.Settings, current);
+                ModelFingerprint.SetCurrentLayer(f.Settings, current);
 
             foreach (var b in Ordered(m.Blocks))
             {

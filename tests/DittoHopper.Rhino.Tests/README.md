@@ -142,22 +142,23 @@ It also checks:
 
 Round 2 added to `WriteSafetyTests`: a save after the last check by path (the lock catches it); a backup name taken
 during the write; a last-check failure writing nothing; a failed swap putting the original back; a file appearing
-during the swap keeping the old file aside; a staging failure leaving nothing (not retried); an interrupted write
-reported by its journals; point, text and block-member user text, nested block definitions' user text and a light's
+during the swap keeping the old file aside; a staging failure leaving nothing (not retried); point, text and block-member user text, nested block definitions' user text and a light's
 layer surviving a write; and the audit listing what the writer drops. `ModelTests` checks a failure after the first
 replacement saying what was written.
 
 Round 3 added to `WriteSafetyTests`: a staging file that can't be swapped before it is published; a replacement
 keeping the original's access rules (an explicit deny) and streams (a named one, `Zone.Identifier`), and refusing
 when the rules can't be copied; Sol's three-job repro (a file appearing at an absent target during the checks);
-named views and every file setting surviving a write; journal failures before and after the old file moves aside;
-an unexpected exception anywhere ending in an outcome; files named like a journal (`{}`, `[]`, another target's)
-left alone; and a journal naming only its own folder.
+named views and every file setting surviving a write; and an unexpected exception anywhere ending in an outcome.
 
 Round 4 added: a concurrent save to an absent target failing for the other program (the name is reserved) and the
-placeholder a crash leaves; the journal written ahead (a failure before the move aside, an interruption right after
-it, a "written" that can't be recorded); any exception once staged ending cleanly; a stream that can't be flushed;
-and every ModelSettings field covered by a check, with the current layer carried.
+placeholder a crash leaves; any exception once staged ending cleanly; a stream that can't be flushed; and every
+ModelSettings field covered by a check, with the current layer carried.
+
+Round 5 (no journal): an interruption at each step (staged, checked, reserved, aside, published) leaving side files the
+next review reads, the write refusing them, and Clean up resolving only what is safe; an exception right after the move
+aside putting the original back; a failed publish leaving no placeholder; only the exact marker being a placeholder;
+the current layer listed as a loss where Rhino can't carry it; and SubD stable through a write, in a block too.
 
 `WriteSafetyGhTests` (Grasshopper): no write inside an outer solution; Run held True writing once per press; a live
 Model whose carried settings changed not written; the obsolete Snapshot keeping v2's projection (with a rename of an
@@ -167,7 +168,8 @@ document changed, or after 10 s; an interrupted write shown on its file; and a f
 is, it equals what the write would make. Round 3: each queued write checking its own deadline; an embedded PNG or a
 named view on disk never skipped (against a control that is); Sol's SurveyLink custom units never written; and a
 drive that can't confirm file identity noted and never auto-written. Round 4: custom page units never written; a
-live Model whose named views changed (no event counts it) not written.
+live Model whose named views changed (no event counts it) not written. Round 5: an interrupted write shown on its row
+with Clean up; a filtered live Model written unless its source changed; a live SubD inside a block written.
 
 `AuthoringTests` (Core, always run) covers the token parser, rejected token values, partly qualified and extended
 paths, aliases (an administrative share included) and collisions, the plan and its quiet-change wording, the

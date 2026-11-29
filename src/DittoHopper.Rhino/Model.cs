@@ -23,6 +23,12 @@ public sealed record ModelOrigin
     /// <summary>The live document's <see cref="DocumentChanges.Count"/> when it was copied.</summary>
     public long? ChangeCount { get; init; }
 
+    /// <summary>
+    /// The live document as it was captured, whole: carried through every Model derived from it (Filter Model shares its
+    /// sources), so the commit-time live check compares the document with this, not with a filtered part of it.
+    /// </summary>
+    internal Model? Captured { get; set; }
+
     public static ModelOrigin File(string path, FileVersion? version) => new() { Path = path, Version = version };
 
     public static ModelOrigin Live(RhinoDoc doc, long count) => new() { Document = doc.RuntimeSerialNumber, ChangeCount = count, Path = doc.Path is { Length: > 0 } p ? PathIdentity.Canonical(p) : null };

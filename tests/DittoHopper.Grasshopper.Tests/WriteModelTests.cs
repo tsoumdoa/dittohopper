@@ -228,7 +228,7 @@ public sealed class WriteModelTests(RhinoHost host, ITestOutputHelper output)
             Assert.Equal(was.Bytes, File.ReadAllBytes(path));
             Assert.Equal(was.Time, File.GetLastWriteTimeUtc(path));
         }
-        Assert.Empty(Directory.EnumerateFiles(folder, "*.tmp"));
+        Assert.Empty(Directory.EnumerateFiles(folder, "*.dittohopper-*"));
         Assert.All(write.View.Files!.Rows, r => Assert.Contains("no file was changed", r.Outcome));
         Assert.Equal(0, write.FilesWritten);
     });

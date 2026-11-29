@@ -141,15 +141,17 @@ nothing reaches disk until you ask:
 Skipping uses an exact fingerprint, never the review's tolerances: a file is skipped only when, read as it
 is, it already holds exactly what the write would put there, in the version you chose. When in doubt, a
 file is written. A file Rhino saved is rewritten once (it holds views and other data DittoHopper doesn't
-carry); a file DittoHopper wrote is skipped while the Model is unchanged. A file holding SubD is rewritten
-every time (its data holds a counter that changes on every write), and its row says so.
+carry); a file DittoHopper wrote is skipped while the Model is unchanged, SubD and all.
 
 Each file goes to a staging file beside it first, held so no other program can touch it. When every
 one is written, each target is checked again and locked (no other program can open, change or move it
 until the write ends), then the new file is swapped in. No step ever overwrites a file. Until the first file is replaced the write is all or
 nothing; if something fails after that, the write stops there and each row says what happened and where
-the old file is. A write that was interrupted (Rhino closed, say) is reported on its files the next time
-you review them. **Backup** keeps the replaced file as `name.bak.3dm`, or `name.bak-2.3dm` and so on.
+the old file is. A write that was interrupted (Rhino closed, say) leaves side files beside its targets
+(`name.3dm.dittohopper-staging`, `name.3dm.dittohopper-original`, or a placeholder at a new file's name);
+the next review says what happened, Write waits, and the row's **Clean up** removes the write's own leftovers
+and puts an original back where its file is missing. It never deletes an original: one beside a new file is
+yours to keep or delete. **Backup** keeps the replaced file as `name.bak.3dm`, or `name.bak-2.3dm` and so on.
 **Version** is 8 or 7. Some files aren't written, and the row says why:
 
 - a file that changed on disk since the review, or appeared there, even while the write runs: review it
@@ -201,9 +203,9 @@ models you give it (the `.3dm` files you name, or the open document), and writes
 give Write Model. It never reads who you are. Write Model adds no author name (it writes no revision
 history) and no local path (the file is made in memory, then saved) to the files it writes. What the
 model itself carries from its source files is written as it is: notes, the model URL, user text, layer
-and object names and the rest of the content. Next to a target, a write keeps a small journal
-(`~name.dittohopper-journal-….json`) only while it runs; one is left only when a write was
-interrupted or left a file behind, so the next review can say where each file is. The panel's state is saved only inside
+and object names and the rest of the content. While a write runs, its side files sit next to the target
+(`name.3dm.dittohopper-staging`, `name.3dm.dittohopper-original`); only an interrupted write leaves
+them, and the next review says what they are. The panel's state is saved only inside
 your `.gh` file. A test checks the shipped assemblies for network access on every commit that touches
 code.
 

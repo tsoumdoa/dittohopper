@@ -217,6 +217,16 @@ public sealed class ScreenshotTests(RhinoHost host, ITestOutputHelper output)
         Assert.Equal(FileStatus.NoChange, write.Files[0].Plan.Status);
         Save(shots, "write-unchanged", doc, write, 1.5f);
 
+        // Interrupted: a write stopped just after moving the original aside (as a crash would leave it). The row says where
+        // the original is, the write waits, and Clean up puts it back.
+        File.Move(target, DittoHopper.Rhino.ModelWrite.OriginalPath(target));
+        Gh.Solve(doc);
+        Assert.True(write.Files[0].Leftover?.CanCleanUp);
+        Save(shots, "write-interrupted", doc, write, 1.5f);
+        write.CleanUp(0);
+        Assert.True(File.Exists(target));
+        Gh.Solve(doc);
+
         // Three Models through one template: changed, unchanged and new.
         var second = Gh.Add<OpenModelComponent>(doc);
         Gh.Set(second.Params.Input[0], new GH_String(pair.A));

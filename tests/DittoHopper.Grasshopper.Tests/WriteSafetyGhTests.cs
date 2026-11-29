@@ -120,8 +120,8 @@ public sealed class WriteSafetyGhTests(RhinoHost host, ITestOutputHelper output)
     });
 
     /// <summary>
-    /// Sol's probe 5: Run held True writes once per press. A model that is rewritten on every Write (it holds a SubD) used to
-    /// loop: each write's refresh found Run still True and wrote again.
+    /// Sol's probe 5: Run held True writes once per press. A plan that wants to write after every write (here another
+    /// program saves the file again each time) used to loop: each write's refresh found Run still True and wrote again.
     /// </summary>
     [RhinoFact]
     public void HoldingRunTrueWritesOncePerPress() => host.Run(() =>
@@ -130,6 +130,8 @@ public sealed class WriteSafetyGhTests(RhinoHost host, ITestOutputHelper output)
         string folder = Folder("run-held");
         long now = 0;
         SnapshotSource.Clock = () => now;
+        int saves = 0;
+        void SavedElsewhere() => Small(folder, "b.3dm", z: 1000 + ++saves); // another program's save: the plan wants to write again
         try
         {
             using var d = Build(folder, Small(folder, "a.3dm", subd: true), "b.3dm");
@@ -138,23 +140,24 @@ public sealed class WriteSafetyGhTests(RhinoHost host, ITestOutputHelper output)
             Assert.Equal(1, d.Write.FilesWritten);
             for (int i = 0; i < 6; i++)
             {
+                SavedElsewhere();
                 now += 10_000; // past every debounce: the write's own refresh and the file watch run
                 Unrelated(d.Doc);
                 Gh.Solve(d.Doc);
             }
-            Assert.Equal(FileStatus.Quiet, d.Write.Files[0].Plan.Status); // it would write again: the SubD can't be confirmed unchanged
+            Assert.True(d.Write.Files[0].Plan.WillWrite, d.Write.Files[0].Plan.Summary); // it would write again
             Assert.Equal(1, d.Write.FilesWritten);
-            Assert.Contains(d.Write.Files[0].Notes, n => n.Contains("SubD objects can't be confirmed unchanged"));
             Assert.DoesNotContain("round-trip loss", Gh.Errors(d.Write));
 
             // Each new press writes once more, up to five within a minute; then Run is refused until the minute is over.
             for (int press = 2; press <= 7; press++)
             {
+                SavedElsewhere();
+                now += 1_000;
                 Gh.Set(d.Write.Params.Input[5], new GH_Boolean(false));
                 Gh.Solve(d.Doc);
                 Gh.Set(d.Write.Params.Input[5], new GH_Boolean(true));
                 Gh.Solve(d.Doc);
-                now += 1_000;
             }
             // The first press was more than a minute ago: five more within this minute, and the sixth refused.
             Assert.Equal(1 + AutoWritePolicy.Limit, d.Write.FilesWritten);
@@ -441,28 +444,40 @@ public sealed class WriteSafetyGhTests(RhinoHost host, ITestOutputHelper output)
         finally { UiQueue.Clock = real; }
     });
 
-    /// <summary>Round 2, item 8: the review of a file an interrupted write left a journal beside says so on its row.</summary>
+    /// <summary>
+    /// Round 5: the review of a file an interrupted write left side files beside says so on its row, the row offers Clean
+    /// up, the write waits until it is resolved, and Clean up puts the original back.
+    /// </summary>
     [RhinoFact]
-    public void AnInterruptedWriteShowsOnItsFile() => host.Run(() =>
+    public void AnInterruptedWriteShowsOnItsFileWithCleanUp() => host.Run(() =>
     {
         Gh.Load();
         string folder = Folder("interrupted");
         string target = Small(folder, "b.3dm", z: 100);
+        byte[] before = File.ReadAllBytes(target);
         using var d = Build(folder, Small(folder, "a.3dm"), target);
         Assert.True(d.Write.Summary.CanWrite, d.Write.Summary.Blocked);
-        ModelWrite.BeforePublish = _ => throw new Interruption("Rhino stopped (injected)");
+        ModelWrite.AfterAside = _ => throw new Interruption("Rhino stopped (injected)");
         try
         {
             d.Write.ClickWrite();
             Assert.Throws<Interruption>(() => Gh.Idle());
         }
-        finally { ModelWrite.BeforePublish = null; }
-        // The journal is found by the next review of that file.
-        File.Delete(Directory.GetFiles(folder, "~b.dittohopper-*.tmp").Single(f => !f.Contains("-old-")));
-        File.Move(Directory.GetFiles(folder, "~b.dittohopper-old-*.tmp").Single(), target);
+        finally { ModelWrite.AfterAside = null; }
+        Assert.False(File.Exists(target)); // the original is aside, as a crash would leave it
         Gh.Set(d.Write.Params.Input[6], new GH_Boolean(true));
         Gh.Solve(d.Doc);
-        Assert.Contains(d.Write.Files[0].Notes, n => n.Contains("an earlier write") && n.Contains("didn't end cleanly"));
+        var file = d.Write.Files[0];
+        Assert.Equal(FileStatus.Error, file.Plan.Status);
+        Assert.Contains("a previous write was interrupted; your original is at", file.Plan.Summary);
+        Assert.True(file.Leftover?.CanCleanUp);
+        Assert.False(d.Write.Summary.CanWrite);
+        d.Write.CleanUp(0);
+        Assert.Contains("put your original back", d.Write.Status);
+        Assert.Equal(before, File.ReadAllBytes(target));
+        Gh.Solve(d.Doc);
+        Assert.Null(d.Write.Files[0].Leftover);
+        Assert.True(d.Write.Summary.CanWrite, d.Write.Summary.Blocked);
     });
 
     /// <summary>
@@ -711,5 +726,90 @@ public sealed class WriteSafetyGhTests(RhinoHost host, ITestOutputHelper output)
             RhinoDoc.ActiveDoc = previous;
             rhino.Dispose();
         }
+    });
+
+    // ---- Round 5 ----
+
+    /// <summary>Opens <paramref name="source"/> as the active headless document and runs <paramref name="body"/> with it.</summary>
+    private static void Live(string source, Action<RhinoDoc> body)
+    {
+        var rhino = RhinoDoc.OpenHeadless(source);
+        var previous = RhinoDoc.ActiveDoc;
+        RhinoDoc.ActiveDoc = rhino;
+        try { body(rhino); }
+        finally
+        {
+            RhinoDoc.ActiveDoc = previous;
+            rhino.Dispose();
+        }
+    }
+
+    /// <summary>
+    /// Round 5, blocker 1 (Sol's repro): the commit-time live check compares the live source with the source as it was
+    /// captured, not the filtered Model with the whole document. Unchanged, a filtered live Model is written; with the
+    /// source changed outside the filter (a named view deleted: no event counts it), it isn't.
+    /// </summary>
+    [RhinoFact]
+    public void AFilteredLiveModelIsWrittenUnlessItsSourceChanged() => host.Run(() =>
+    {
+        Gh.Load();
+        string folder = Folder("live-filtered");
+        string source = Path.Combine(folder, "a.3dm");
+        using (var f = File3dm.Read(Small(folder, "base.3dm")))
+        {
+            int other = Model.Layer(f, "Other");
+            f.Objects.AddPoint(new Point3d(5, 5, 5), new ObjectAttributes { LayerIndex = other });
+            f.AllNamedViews.Add(new ViewInfo { Name = "Front door" });
+            Assert.True(f.Write(source, 8));
+        }
+        Live(source, rhino =>
+        {
+            using var doc = new GH_Document { Enabled = true, FilePath = Path.Combine(folder, "definition.gh") };
+            var open = Gh.Add<OpenModelComponent>(doc);
+            var filter = Gh.Add<FilterModelComponent>(doc);
+            Gh.Wire(open.Params.Output[0], filter.Params.Input[0]);
+            Gh.Set(filter.Params.Input[1], new GH_String("Walls"));
+            var write = Gh.Add<WriteModelComponent>(doc);
+            Gh.Wire(filter.Params.Output[0], write.Params.Input[0]);
+            Gh.Set(write.Params.Input[1], new GH_String("walls.3dm"));
+            Gh.Solve(doc);
+            Assert.True(write.Summary.CanWrite, write.Summary.Blocked);
+            write.ClickWrite();
+            Gh.Idle();
+            Assert.True(File.Exists(Path.Combine(folder, "walls.3dm")), write.Status);
+
+            Gh.Set(write.Params.Input[1], new GH_String("walls2.3dm"));
+            Gh.Solve(doc);
+            Assert.True(rhino.NamedViews.Delete(0)); // outside the filter, and no event counts it
+            write.ClickWrite();
+            Gh.Idle();
+            Assert.False(File.Exists(Path.Combine(folder, "walls2.3dm")));
+            Assert.Contains("Model changed since this review", write.Status);
+        });
+    });
+
+    /// <summary>Round 5, blocker 1 (Sol's repro): a live document with a SubD inside a block definition, unchanged, is written.</summary>
+    [RhinoFact]
+    public void ALiveDocumentWithASubDInABlockIsWritten() => host.Run(() =>
+    {
+        Gh.Load();
+        string folder = Folder("live-subd-block");
+        string source = Path.Combine(folder, "a.3dm");
+        using (var f = new File3dm())
+        {
+            Model.Setup(f);
+            var box = SubD.CreateFromMesh(Mesh.CreateFromBox(new BoundingBox(new Point3d(0, 0, 0), new Point3d(500, 500, 500)), 1, 1, 1));
+            f.AllInstanceDefinitions.Add("Pod", "", Point3d.Origin, [box], [new ObjectAttributes()]);
+            f.Objects.AddInstanceObject(new InstanceReferenceGeometry(f.AllInstanceDefinitions.FindName("Pod")!.Id, Transform.Identity), new ObjectAttributes());
+            Assert.True(f.Write(source, 8));
+        }
+        Live(source, _ =>
+        {
+            using var d = Build(folder, "", "b.3dm");
+            Assert.True(d.Write.Summary.CanWrite, d.Write.Summary.Blocked);
+            d.Write.ClickWrite();
+            Gh.Idle();
+            Assert.True(File.Exists(Path.Combine(folder, "b.3dm")), d.Write.Status);
+        });
     });
 }

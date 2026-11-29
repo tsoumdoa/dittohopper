@@ -94,7 +94,8 @@ public static class ModelReader
                 CurrentLayer = doc.Layers.CurrentLayer?.Id,
             },
         };
-        b.Sources.Add(ModelOrigin.Live(doc, count));
+        var origin = ModelOrigin.Live(doc, count);
+        b.Sources.Add(origin);
         int referenceLayers = 0, referenceObjects = 0;
         foreach (var l in doc.Layers)
         {
@@ -134,7 +135,9 @@ public static class ModelReader
         if (referenceObjects > 0) b.Skipped.Add($"{referenceObjects} worksession reference objects");
         if (referenceLayers > 0) b.Skipped.Add($"{referenceLayers} worksession reference layers");
         b.Carried = CarriedTables.From(doc);
-        return b.Build();
+        var model = b.Build();
+        origin.Captured = model; // the source as captured: the commit-time live check compares the document against this
+        return model;
     }
 
     /// <summary>
@@ -145,13 +148,15 @@ public static class ModelReader
     /// </summary>
     public static bool LiveSettingsChanged(Model m)
     {
-        if (m.LiveSource is not { Document: uint sn } || RhinoDoc.FromRuntimeSerialNumber(sn) is not { } doc) return false;
-        // Everything the fingerprint compares, recomputed from the document now: objects, every table, the settings, named
-        // views… SubD objects excepted (their data holds a serial that changes with every read; an edit to one is an
-        // object change the document's change count already sees).
-        var now = FromDocument(doc);
-        if (now.Fingerprint.Value == m.Fingerprint.Value) return false;
-        return !ModelFingerprint.OnlySubD(now, now.Fingerprint, m, m.Fingerprint);
+        // The live source compared with the source as it was captured, never the derived Model (a filtered one is a part of
+        // the document) with the whole document: the whole fingerprint of each, recomputed from the document now.
+        foreach (var origin in m.Sources)
+        {
+            if (origin.Document is not uint sn || RhinoDoc.FromRuntimeSerialNumber(sn) is not { } doc) continue; // gone: OutOfDate says so
+            if (origin.Captured is not { } captured) return true; // when in doubt, it changed
+            if (FromDocument(doc).Fingerprint.Value != captured.Fingerprint.Value) return true;
+        }
+        return false;
     }
 
     /// <summary>The entry as a copy of its own, detached from the file or document it came from.</summary>

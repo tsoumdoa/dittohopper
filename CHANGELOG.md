@@ -137,7 +137,7 @@
       through that handle, and renamed through it to a recovery name; the new file moves in without replacing,
       and the old one becomes the backup without replacing. `ReplaceFile` is gone;
     - every write is all or nothing until its first replacement; a later failure stops it and says which
-      files were written; journals beside the targets let the next review report an interrupted write;
+      files were written;
     - a queued write is dropped when its definition, component, inputs or open document changed, when
       auto-write was turned off, or after 10 s, never run late;
     - paths: extended paths and names ending in a dot or space are errors; files are compared by Windows
@@ -159,16 +159,21 @@
       carried; what the file on disk has that the write removes is listed;
     - every file setting is carried and checked; a Model in custom units is never written (RhinoCommon can't
       write their scale);
-    - journals: a GUID name, a magic field and schema, only this folder's leaf names; verified before they are
-      trusted or deleted; a journal failure puts the original back; no exception leaves a commit without an outcome;
+    - no exception leaves a commit without an outcome;
     - a drive that can't confirm file identity is noted on the row, and auto-write leaves its files alone; a
       version-only change says "file version changes".
   - Sol's fourth review (round 4): custom page units block the write too; the current layer is read, carried and
     checked, with every ModelSettings field covered by a check; a live Model's commit-time check compares the whole
-    fingerprint; absent targets are reserved with held placeholders, so a concurrent save can't split a write; the
-    journal is written ahead (the recovery name before the move, "written" before the old file goes, a partial
-    success when it can't be); any exception ends in an outcome; stream flush failures stop the write; journal
-    names must end in a GUID.
+    fingerprint; absent targets are reserved with held placeholders, so a concurrent save can't split a write; any
+    exception ends in an outcome; stream flush failures stop the write.
+  - Sol's fifth review (round 5): the progress journal of rounds 2 to 4 is gone. The side files' fixed names
+    (`X.3dm.dittohopper-staging`, `X.3dm.dittohopper-original`) and the placeholder's exact marker content are the
+    record; a target with any of them beside it is refused, its row says what happened, and Clean up deletes the
+    write's own staging file and placeholder or moves an original back to a missing target (it never deletes an
+    original). An exception right after the move aside puts the original back; a failed publish leaves no
+    placeholder. The live check compares the source document with the source as captured (a filtered Model of an
+    unchanged document is written). SubD is normalised wherever it appears, so a file with SubD is skipped when
+    unchanged. Before Rhino 8.36 the current layer is a listed loss.
   - Limits found in RhinoCommon 8 (see design.md, "v3a as built"), each listed on the file it affects before Write:
     - `File3dm.AllViews` shares one table with `AllNamedViews` and, read first, empties both, so model views aren't
       carried and a file on disk is marked "not checked" for them; named views are carried.

@@ -238,7 +238,7 @@ public sealed class ModelTests(RhinoHost host, ITestOutputHelper output)
     }
 
     private static void NoTemps(string folder) =>
-        Assert.Empty(Directory.EnumerateFiles(folder, "*.tmp", SearchOption.AllDirectories));
+        Assert.Empty(Directory.EnumerateFiles(folder, "*.dittohopper-*", SearchOption.AllDirectories));
 
     /// <summary>A failure while writing a temp file leaves every target untouched, and no temp file behind.</summary>
     [RhinoFact]
@@ -288,7 +288,6 @@ public sealed class ModelTests(RhinoHost host, ITestOutputHelper output)
         Assert.Equal(before[paths[0]]!.Value.Bytes, File.ReadAllBytes(ModelWrite.BackupPath(paths[0])));
         Assert.Equal(FileVersion.Of(paths[0]), outcomes[0].Version);
         NoTemps(Path.GetDirectoryName(paths[0])!);
-        Assert.Empty(Directory.EnumerateFiles(Path.GetDirectoryName(paths[0])!, "*journal*", SearchOption.AllDirectories));
     });
 
     /// <summary>A file another program holds (a sharing violation), changed on disk since the review, or locked by Rhino is not written.</summary>

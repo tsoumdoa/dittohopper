@@ -71,7 +71,22 @@ public static class ModelFingerprint
 
     /// <summary>The current layer a file's settings name (in the Rhino 8 this runs in; not in the RhinoCommon 8.20 it builds against).</summary>
     internal static Guid? CurrentLayerId(File3dmSettings s) =>
-        typeof(File3dmSettings).GetProperty("CurrentLayerId")?.GetValue(s) is Guid g && g != Guid.Empty ? g : null;
+        CurrentLayerAvailable && typeof(File3dmSettings).GetProperty("CurrentLayerId")?.GetValue(s) is Guid g && g != Guid.Empty ? g : null;
+
+    /// <summary>Sets the current layer a file's settings name, where this Rhino can.</summary>
+    internal static void SetCurrentLayer(File3dmSettings s, Guid layer)
+    {
+        if (CurrentLayerAvailable) typeof(File3dmSettings).GetProperty("CurrentLayerId")?.SetValue(s, layer);
+    }
+
+    /// <summary>
+    /// Whether this Rhino can read and write a file's current layer: <c>File3dmSettings.CurrentLayerId</c> exists from
+    /// Rhino 8.36. Before that the current layer is unknown, and every file lists it as a loss.
+    /// </summary>
+    internal static bool CurrentLayerAvailable => CurrentLayerOverride ?? typeof(File3dmSettings).GetProperty("CurrentLayerId") is not null;
+
+    /// <summary>Test hook: simulates a Rhino with (true) or without (false) <c>CurrentLayerId</c>.</summary>
+    internal static bool? CurrentLayerOverride;
 
     /// <summary>
     /// Every <see cref="ModelSettings"/> field, each checked against the file a write builds: what comes back otherwise is
@@ -86,7 +101,9 @@ public static class ModelFingerprint
         [nameof(ModelSettings.AbsoluteTolerance)] = (m, f) => f.ModelAbsoluteTolerance != m.Settings.AbsoluteTolerance ? "its absolute tolerance can't be written as it is" : null,
         [nameof(ModelSettings.AngleTolerance)] = (m, f) => f.ModelAngleToleranceRadians != m.Settings.AngleTolerance ? "its angle tolerance can't be written as it is" : null,
         [nameof(ModelSettings.RelativeTolerance)] = (m, f) => f.ModelRelativeTolerance != m.Settings.RelativeTolerance ? "its relative tolerance can't be written as it is" : null,
-        [nameof(ModelSettings.CurrentLayer)] = (m, f) => m.Settings.CurrentLayer is not Guid current || CurrentLayerId(f) == current ? null
+        [nameof(ModelSettings.CurrentLayer)] = (m, f) => !CurrentLayerAvailable
+            ? "its current layer can't be carried on this Rhino version (RhinoCommon before 8.36 can't read or write it)"
+            : m.Settings.CurrentLayer is not Guid current || CurrentLayerId(f) == current ? null
             : m.Layers.Any(l => l.Id == current) ? "its current layer can't be written as it is"
             : "its current layer isn't in this Model, so another layer is current in the file written",
     };
@@ -150,7 +167,7 @@ public static class ModelFingerprint
         int attributes = 0;
         foreach (var (id, (g, a)) in written)
         {
-            if (g is TextEntity or SubD || back.Objects.FindId(id) is not { } o) continue; // left out: the build said so
+            if (g is TextEntity || back.Objects.FindId(id) is not { } o) continue; // text: its own loss; left out: the build said so
             var meant = g.Duplicate();
             Settle(meant);
             Settle(o.Geometry);
@@ -274,8 +291,41 @@ public static class ModelFingerprint
     private sealed record Box(object? Value);
 
     /// <summary>An object's opennurbs serialization, normalised (<see cref="ArchiveNormaliser"/>), with volatile ids zeroed.</summary>
-    internal static byte[] Normalised(global::Rhino.Runtime.CommonObject o, IReadOnlyList<Guid>? members = null) =>
-        ArchiveNormaliser.Normalise(Data(o.ToJSON(Options)), members);
+    internal static byte[] Normalised(global::Rhino.Runtime.CommonObject o, IReadOnlyList<Guid>? members = null)
+    {
+        var bytes = ArchiveNormaliser.Normalise(Data(o.ToJSON(Options)), members);
+        return o is SubD s ? WithoutSerial(s, bytes) : bytes;
+    }
+
+    /// <summary>
+    /// A SubD's data holds a runtime counter, and the CRCs that follow from it, which every read and copy through a file
+    /// changes, at a place only SubD's private format knows. Two round trips of the same SubD (through its own
+    /// serialization, so user data and all stay) differ exactly there: those bytes are cleared, each differing run widened
+    /// to the 4-byte field it starts. Content can't be cleared this way: a SubD and its own round trip hold the same
+    /// content, so an edit is the same in every copy. When the copies can't be compared (another length), nothing is
+    /// cleared: the file is then rewritten, never wrongly skipped.
+    /// </summary>
+    private static byte[] WithoutSerial(SubD s, byte[] bytes)
+    {
+        var differs = new bool[bytes.Length];
+        var copy = s;
+        for (int k = 0; k < 2; k++)
+        {
+            if (global::Rhino.Runtime.CommonObject.FromJSON(copy.ToJSON(Options)) is not SubD next) return bytes;
+            var other = ArchiveNormaliser.Normalise(Data(next.ToJSON(Options)));
+            if (other.Length != bytes.Length) return bytes;
+            for (int i = 0; i < bytes.Length; i++) if (bytes[i] != other[i]) differs[i] = true;
+            copy = next;
+        }
+        var result = (byte[])bytes.Clone();
+        for (int i = 0; i < bytes.Length; i++)
+        {
+            if (!differs[i]) continue;
+            if (i == 0 || !differs[i - 1]) result.AsSpan(i, Math.Min(4, bytes.Length - i)).Clear(); // a run starts: its 4-byte field
+            else result[i] = 0;
+        }
+        return result;
+    }
 
     /// <summary>The serialised bytes of a <c>ToJSON</c> result (the opennurbs build number beside them is left out).</summary>
     internal static byte[] Data(string json)
@@ -285,20 +335,6 @@ public static class ModelFingerprint
         at += 8;
         int end = json.IndexOf('"', at);
         return Convert.FromBase64String(json[at..end]);
-    }
-
-    /// <summary>
-    /// The two Models' fingerprints differ only in SubD objects (present in both), whose serialization holds a runtime
-    /// serial that changes with every write and read: the one difference the normalising can't remove, so such a file is
-    /// rewritten every time. False when anything else differs.
-    /// </summary>
-    public static bool OnlySubD(Model a, Fingerprint fa, Model b, Fingerprint fb)
-    {
-        if (Fingerprint.DifferingSections(fa, fb).Any(s => s != Objects)) return false;
-        var subd = a.Objects.Where(o => o.Shared is SubD).Select(o => o.Id.ToString()).ToHashSet();
-        subd.IntersectWith(b.Objects.Where(o => o.Shared is SubD).Select(o => o.Id.ToString()));
-        var differing = Fingerprint.Differing(fa, fb, Objects);
-        return differing.Count > 0 && differing.All(subd.Contains);
     }
 
     /// <summary>Two objects serialise alike (normalised): used to check that render settings copied whole.</summary>

@@ -17,7 +17,7 @@ public sealed class ReviewPanel
     /// <summary>Below this canvas zoom the panel draws only its verdict and counts.</summary>
     public const float DetailZoom = 0.6f;
 
-    public enum Part { None, Chip, Tab, Row, Zoom, Select, Prev, Next, Thumb, Track, Grip, Verdict, Message, File, Write, Open, Back, Auto }
+    public enum Part { None, Chip, Tab, Row, Zoom, Select, Prev, Next, Thumb, Track, Grip, Verdict, Message, File, Write, Open, Back, Auto, CleanUp }
 
     /// <summary>
     /// A clickable part: a chip's <see cref="RowFilter"/> or a tab's <see cref="ReviewTab"/> as <see cref="Index"/>; for a
@@ -50,7 +50,9 @@ public sealed class ReviewPanel
 
     /// <summary>One file of Write Model's body: its name and folder, what the write will do, notes, and the last write's outcome.</summary>
     /// <param name="Reviewable">It has a review against the file on disk, so it expands into the full panel.</param>
-    public sealed record FileRow(string Name, string Folder, FileStatus Status, string Summary, IReadOnlyList<string> Notes, string? Outcome, bool Reviewable);
+    /// <param name="CanCleanUp">An interrupted write left DittoHopper's own files here that Clean up can safely resolve: the row shows the button.</param>
+    public sealed record FileRow(string Name, string Folder, FileStatus Status, string Summary, IReadOnlyList<string> Notes, string? Outcome, bool Reviewable,
+        bool CanCleanUp = false);
 
     /// <summary>The Write button (its words and whether it can act), the line beside it, and the auto-write badge.</summary>
     public sealed record WriteBar(string Button, bool Enabled, string Note, bool Auto, string? Status)
@@ -494,6 +496,16 @@ public sealed class ReviewPanel
             var r = new RectangleF(x, ry, w - 10, h);
             r.Intersect(area);
             if (r.Height > 1) Hits.Add(new Hit(Part.File, r, i));
+            if (files.Rows[i].CanCleanUp)
+            {
+                // "Clean up" sits at the row's foot, its hit region added after the row's, so it wins (topmost).
+                const string text = "Clean up";
+                var button = new RectangleF(x + RowText, ry + h - 25, Width(g, text, Small) + 14, 18);
+                Button(g, button, text, Line, Color.White, Ink, Small);
+                var hit = button;
+                hit.Intersect(area);
+                if (hit.Height > 1) Hits.Add(new Hit(Part.CleanUp, hit, i));
+            }
         }
         g.Restore(state);
         if (MaxScroll > 0)
@@ -546,6 +558,7 @@ public sealed class ReviewPanel
             y = Wrapped(d ?? m, note, Tiny, Look, x, y + 1, width, maxLines: 2, draw: d is not null);
         if (row.Notes.Count > 4) y = Wrapped(d ?? m, $"and {row.Notes.Count - 4} more (tooltip)", Tiny, Look, x, y + 1, width, maxLines: 1, draw: d is not null);
         if (row.Outcome is { } outcome) y = Wrapped(d ?? m, outcome, Tiny, Muted, x, y + 1, width, maxLines: 2, draw: d is not null);
+        if (row.CanCleanUp) y += 24; // the Clean up button, painted by the list
         return y + 7 - top;
     }
 

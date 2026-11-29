@@ -43,6 +43,9 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
     {
         /// <summary>The drive can't confirm file identity for the target or a source, so the upstream guard can't be confirmed.</summary>
         public bool IdentityUnconfirmed { get; init; }
+
+        /// <summary>What an earlier, interrupted write left at this target (it isn't written until resolved); null when nothing.</summary>
+        public ModelWrite.Leftover? Leftover { get; init; }
     }
 
     public WriteModelComponent()
@@ -184,7 +187,7 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
             string? ghFolder = SnapshotSource.GhFolder(this);
             var rows = Files.Select(f => new ReviewPanel.FileRow(
                 System.IO.Path.GetFileName(f.Path), Folder(f.Path, ghFolder), f.Plan.Status, f.Plan.Summary, f.Notes,
-                outcomes.GetValueOrDefault(f.Path), f.Run is not null)).ToList();
+                outcomes.GetValueOrDefault(f.Path), f.Run is not null, f.Leftover?.CanCleanUp == true)).ToList();
             var bar = new ReviewPanel.WriteBar(Summary.Button, Summary.CanWrite,
                 (backup ? "keeps name.bak.3dm" : "no backup: can't be undone") + " · temp file, then swap · no render meshes", Auto.On, Status) { Good = statusGood };
             var files = new ReviewPanel.FileList(rows, bar, ExpandedFile is { Review: not null } ? Expanded : null);
@@ -353,7 +356,7 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
             if (f.ReadUpstream && Auto.On) AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, $"{name} is read upstream, so it is never written automatically: press Write.");
             else if (f.IdentityUnconfirmed && Auto.On)
                 AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, $"{name}: its drive can't confirm file identity, so whether it is read upstream can't be confirmed; it is never written automatically: press Write.");
-            if (verify.Contains(f.Path) && f.Plan.Status != FileStatus.NoChange && f.Plan.Status != FileStatus.Error && !subdOnly.Contains(f.Path))
+            if (verify.Contains(f.Path) && f.Plan.Status != FileStatus.NoChange && f.Plan.Status != FileStatus.Error)
                 AddRuntimeMessage(GH_RuntimeMessageLevel.Warning,
                     $"{name} was written, but read back it differs from the Model (a round-trip loss): {f.Plan.Summary}.");
         }
@@ -431,7 +434,7 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
     private readonly Dictionary<string, (FileVersion Version, int Archive)> archives = new(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>Targets whose only difference from the Model is in SubD objects (rewritten every time; not a round-trip loss).</summary>
-    private readonly HashSet<string> subdOnly = new(StringComparer.OrdinalIgnoreCase);
+
 
     private FileEntry Plan(int index, Model model, string path, DiffSettings settings, LayerPatterns scope, LayerPatterns gate)
     {
@@ -439,7 +442,10 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
         // A drive that can't give a stable file identity (FAT, exFAT, some servers): paths are compared as text instead.
         bool unconfirmed = !PathIdentity.Confirmed(path) || model.SourceFiles.Any(s => !PathIdentity.Confirmed(s));
         var notes = new List<string>();
-        string? error = null;
+        // An earlier write's side files beside the target say it was interrupted: nothing is written until that is resolved.
+        var leftover = ModelWrite.Interrupted(path);
+        string? error = leftover is null ? null
+            : leftover.Message + (leftover.CanCleanUp ? ". Clean up resolves DittoHopper's own files" : "");
         Model? onDisk = null;
         try
         {
@@ -447,7 +453,7 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
         }
         catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException)
         {
-            error = "can't read the file on disk: " + ex.Message;
+            error ??= "can't read the file on disk: " + ex.Message;
         }
         // Open in Rhino or locked by another Rhino: never written. A file another program holds is caught at write time.
         error ??= ModelWrite.Refusal(path, held: false);
@@ -505,7 +511,6 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
         }
         var plan = FilePlan.Decide(facts, version);
         notes.AddRange(plan.Notes);
-        subdOnly.Remove(path);
         if (onDisk is not null && plan.WillWrite)
         {
             // What the file on disk has that this write would remove: listed before Write is pressed.
@@ -520,18 +525,12 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
                     if (gone.Count > 0)
                         notes.Add($"warning: the file on disk has {Describe.Plural(gone.Count, kind)}{(section == "named-view" ? $" ({string.Join(", ", gone)})" : "")} this Model doesn't; this write removes {(gone.Count == 1 ? "it" : "them")}");
                 }
-            if (onDiskPrint is not null && ModelFingerprint.OnlySubD(onDisk, onDiskPrint, model, candidate))
-            {
-                subdOnly.Add(path);
-                notes.Add("its SubD objects can't be confirmed unchanged (their data holds a counter that changes with every write and read), so it is rewritten");
-            }
         }
         foreach (var loss in model.LossesFor(version)) notes.Add("warning: " + loss);
-        foreach (var interrupted in ModelWrite.Interrupted(path)) notes.Add("warning: " + interrupted);
         if (model.OutOfDate) notes.Add("the Model's document changed since this review");
         if (upstream && Auto.On) notes.Add("read upstream: written only when you press Write");
         if (unconfirmed) notes.Add("this drive can't confirm file identity; aliases may not be detected");
-        return new FileEntry(index, model, path, plan, run, review, notes, upstream) { IdentityUnconfirmed = unconfirmed };
+        return new FileEntry(index, model, path, plan, run, review, notes, upstream) { IdentityUnconfirmed = unconfirmed, Leftover = leftover };
     }
 
     // Per path: the file on disk's own fingerprint, for the version it was taken of.
@@ -796,6 +795,17 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
     }
 
     // ---- The panel's actions ----
+
+    /// <summary>
+    /// A row's Clean up: resolves what an interrupted write left at that target that is safe to (its staging file, its
+    /// placeholder, an original whose target is missing, moved back), then reviews again. It never deletes an original.
+    /// </summary>
+    public void CleanUp(int index)
+    {
+        if (index < 0 || index >= Files.Count || Files[index].Leftover is not { CanCleanUp: true }) return;
+        Say(ModelWrite.CleanUp(Files[index].Path));
+        ExpireSolution(true);
+    }
 
     public void OpenFile(int? index)
     {

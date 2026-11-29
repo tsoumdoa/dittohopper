@@ -44,6 +44,8 @@ public interface IReviewHost
     void OpenFile(int? index);
     /// <summary>The Write button.</summary>
     void ClickWrite();
+    /// <summary>A file row's Clean up button (an interrupted write's leftovers).</summary>
+    void CleanUp(int index) { }
     /// <summary>A file row's or the verdict's tooltip; null for the review's own.</summary>
     (string Title, string Text)? Tooltip(ReviewPanel.Part part, int index);
 }
@@ -239,7 +241,7 @@ public sealed class ReviewAttributes(GH_Component owner) : GH_ComponentAttribute
         // A row as painted. If the component solved since that paint (a new result, a new focus), the row under the
         // mouse may be another one now: the click only repaints, and the next click acts on what is shown.
         // So is a file row, and the Write button: what it would write is what was painted, or nothing.
-        if ((hit.Row is not null || hit.Part is Part.File or Part.Write or Part.Open) && Panel.PaintedRevision != Host.PanelRevision)
+        if ((hit.Row is not null || hit.Part is Part.File or Part.Write or Part.Open or Part.CleanUp) && Panel.PaintedRevision != Host.PanelRevision)
         {
             sender.Invalidate();
             return GH_ObjectResponse.Handled;
@@ -299,6 +301,10 @@ public sealed class ReviewAttributes(GH_Component owner) : GH_ComponentAttribute
                 Host.ClickWrite();
                 sender.Invalidate();
                 return GH_ObjectResponse.Handled;
+            case Part.CleanUp:
+                Host.CleanUp(hit.Index);
+                sender.Invalidate();
+                return GH_ObjectResponse.Handled;
             default:
                 return base.RespondToMouseDown(sender, e);
         }
@@ -352,7 +358,7 @@ public sealed class ReviewAttributes(GH_Component owner) : GH_ComponentAttribute
     }
 
     public override bool IsTooltipRegion(PointF canvasPoint) =>
-        Body.Contains(canvasPoint) ? Panel.HitAt(canvasPoint).Part is Part.Row or Part.Verdict or Part.Select or Part.Message or Part.File or Part.Write or Part.Auto
+        Body.Contains(canvasPoint) ? Panel.HitAt(canvasPoint).Part is Part.Row or Part.Verdict or Part.Select or Part.Message or Part.File or Part.Write or Part.Auto or Part.CleanUp
         : NameAt(canvasPoint) is not null || base.IsTooltipRegion(canvasPoint);
 
     /// <summary>The parameter whose name, outside the card, is under a canvas point.</summary>
