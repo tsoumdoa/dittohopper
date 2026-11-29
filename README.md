@@ -120,8 +120,9 @@ nothing reaches disk until you ask:
 
 1. Wire a Model (Open Model, Filter Model) into **Write Model**'s Model, and give **Path** a `.3dm` path,
    or one template for many Models, such as `out/{Name}.3dm` (`{File}` is the Model's source file name,
-   `{Name}` its name, `{Index}` its index from 0). A relative path is relative to the `.gh` file, which
-   must be saved.
+   `{Name}` its name, `{Index}` its index from 0; `::` in a value becomes `-`). A relative path is relative
+   to the `.gh` file, which must be saved. A token value that isn't one file name (a `/`, a `..`, a
+   trailing dot, `CON`…) and a partly qualified path (`C:file.3dm`, `\file.3dm`) are errors.
 2. Read the body. It's the review of the write, one row per file, against the file on disk now:
    - *new file*, with its object count;
    - *no change*: the file already holds exactly this Model, so it's skipped and never rewritten;
@@ -129,14 +130,20 @@ nothing reaches disk until you ask:
 
    Click a file's row (or **Open panel…**) to see its full review, as in Model Diff, with A the file on
    disk and B the Model; **‹ Files** goes back.
-3. Press **Write** in the body (or put a Button on **Run**). The write happens once the solution ends,
-   never during one.
+3. Press **Write** in the body, or press a Button on **Run** (each press writes once; holding Run True
+   doesn't write again). The write happens once every solution has finished, never during one, and only
+   if the plan is still the one you saw.
 
-Each file goes to a temp file beside it first, and only when every temp file is written are they
-swapped in. **Backup** keeps the replaced file as `name.bak.3dm`. **Version** is 8 or 7. Some files
-aren't written:
+Skipping uses an exact fingerprint of everything the file would hold, never the review's tolerances: when
+in doubt, a file is written. A file holding SubD is rewritten every time (its data holds a counter that
+changes on every write), and its row says so.
 
-- a file that changed on disk since the review: review it again;
+Each file goes to a staging file beside it first, and only when every one is written are they swapped
+in. **Backup** keeps the replaced file as `name.bak.3dm`, or `name.bak-2.3dm` and so on: it never
+overwrites a file. **Version** is 8 or 7. Some files aren't written, and the row says why:
+
+- a file that changed on disk since the review, or appeared there, even while the write runs: review it
+  again;
 - a file open in Rhino;
 - a file with a Rhino lock file beside it;
 - a file another program holds.
@@ -148,14 +155,17 @@ writes after every solution that changes a file's plan. It skips:
 - the solution its own write starts;
 - content it has already written.
 
-Five writes of one file within a minute turn it off.
+Five writes of one file within a minute, by Run or auto-write, stop them until you press Write.
 
-Some data can't be carried, and the body says so on each file it affects:
+Some data can't be carried, and the body says so on each file it affects, before you press Write:
 
-- text is written as plain text, without formatting;
-- named views and view layouts aren't carried (RhinoCommon's file reader doesn't list them);
-- Rhino 8 render content, embedded files and other plug-ins' document data are dropped;
-- render meshes aren't written (Rhino rebuilds them).
+- text is written as plain text, keeping its font, bold and italic;
+- a live document's lights (a file's lights are carried);
+- named views and view layouts (RhinoCommon's file reader doesn't list them, so they can't be checked
+  either: a file on disk is marked as not checked);
+- Rhino 8 render content, embedded files and other plug-ins' document data, in the Model or in the file
+  on disk that the write would replace;
+- render meshes (Rhino rebuilds them).
 
 A write isn't on any undo stack.
 
@@ -169,9 +179,9 @@ nothing; v3c adds Add to Model, for writing Grasshopper geometry to a file inste
 
 DittoHopper works fully offline. It sends nothing anywhere, has no telemetry, and reads only the
 models you give it (the `.3dm` files you name, or the open document), and writes only the paths you
-give Write Model. It never reads who you are. Like every `.3dm` Rhino saves, a file Write Model writes
-holds the Windows user name in its revision history. Rhino's file library (opennurbs) puts it there;
-DittoHopper never reads it. The panel's state is saved only inside your `.gh` file. A test checks the shipped assemblies for
+give Write Model. It never reads who you are. A file Write Model writes carries no author name (no
+revision history is written) and no local path (the file is made in memory, then saved). The panel's
+state is saved only inside your `.gh` file. A test checks the shipped assemblies for
 network access on every commit that touches code.
 
 ## Build

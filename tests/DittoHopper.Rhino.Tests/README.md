@@ -127,8 +127,26 @@ It also checks:
 - Filter Model's cache and the shared file cache;
 - the body's hit regions and saved state.
 
-`AuthoringTests` (Core, always run) covers the token parser, path sanitising and collisions, the plan, the
-fingerprint's ordering, `NameUuid` and the auto-write loop rules as a state machine.
+`WriteSafetyTests` (Rhino) reproduces each probe of the PR #12 review:
+
+- the fingerprint: one test per edit family (object user strings, layer and material properties, PBR roughness,
+  `DimensionStyle.SuppressExtension1`, notes visibility, text bold and italic, a hatch's pattern, render settings),
+  each a round trip that is equal and an edit that differs, plus a SubD's user string and edge sharpness; the
+  normalisations (copy count, derived caches) shown not to be content;
+- a save during staging and just before the swap, and a file created where a new one goes, never overwritten;
+- a backup never overwriting a file or taking a planned path; staging never overwriting a file; a failed replace
+  restoring the original and saying where each file is;
+- lights and render settings surviving a write, and a live document's lights listed as a loss;
+- no caller able to change a Model after it is hashed;
+- written files carrying no author and no local path.
+
+`WriteSafetyGhTests` (Grasshopper): no write inside an outer solution; Run held True writing once per press; a live
+Model whose carried settings changed not written; the obsolete Snapshot keeping v2's projection (with a rename of an
+unused block); what a write would remove from the file on disk listed; an alias of a file being the same file.
+
+`AuthoringTests` (Core, always run) covers the token parser, rejected token values, partly qualified paths,
+aliases and collisions, the plan, the fingerprint's ordering, the archive normaliser, `NameUuid` and the
+auto-write loop rules as a state machine.
 
 `ScreenshotTests.CaptureWriteModelOnTheCanvas` draws Write Model's body: a new file, a file with changes and its
 expanded review, a refused overwrite (changed on disk), an unchanged file (skipped), three files from one template,

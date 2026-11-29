@@ -110,19 +110,31 @@
   - **Write Model** (Model, Path, Settings, Scope, Gate, Run, Backup, Version → Result, Paths, Written):
     - Its frameless body is the review against the file on disk: one row per file (new file, no change and
       skipped, or the counts), and a file expands into the full review panel. The Write button is in the body.
-    - Skipping is decided by an exact content fingerprint, never by the tolerant diff.
-    - Writes go to temp files, all written before any swap. Backup keeps `name.bak.3dm`; Version is 8 or 7.
+    - Skipping is decided by an exact fingerprint of the file the writer would build, as opennurbs serialises
+      every entry, never by the tolerant diff: when in doubt, a file is written. A file holding SubD is rewritten
+      every time.
+    - Each file is staged beside its target in a file created exclusively, and every target is checked again once
+      all are staged and just before its swap. A new target is moved in only if nothing appeared there; an existing
+      one is replaced only if its version still matches. Backup keeps the old file under a name that overwrites
+      nothing (`name.bak.3dm`, `name.bak-2.3dm`…); a failed replace says where each file is. Version is 8 or 7.
     - A file that changed on disk since the review, is open in Rhino, has a lock file beside it, or is held by another
       program is not written.
-    - Writes happen after the solution ends, never during one. Write on every change is opt-in, with the loop rules:
-      provenance, no chained follow-ups, never rewriting its own content, and five writes a minute at most.
-    - Path templates take `{File}`, `{Name}` and `{Index}`.
+    - Writes happen on Rhino's UI thread once every solution has ended, nested ones included, and only for the plan
+      the click saw. Run writes once per press. Write on every change is opt-in, with the loop rules: provenance, no
+      chained follow-ups, never rewriting its own content, and five writes a minute per file, shared with Run.
+    - A live document's Model is checked again just before writing, settings included.
+    - Path templates take `{File}`, `{Name}` and `{Index}`. A token value that isn't one file name, and a partly
+      qualified path, are errors. Paths are compared canonically (8.3 names, links, case).
+    - A written file carries no author name and no local path.
   - **Breaking:** Snapshot is replaced by Open Model (and Filter Model for its Layers). Snapshot stays registered with
-    its GUID and inputs, hidden and obsolete, and now outputs a Model, so v2 definitions open and solve. The "Model
-    Snapshot" wire type is gone. A relative path with an unsaved `.gh` file is now an error on every path input.
-  - Limits found in RhinoCommon 8 (see design.md, "v3a as built"):
-    - `File3dm.Read` lists no views or named views, so they aren't carried.
-    - Text is written as plain text, since `File3dm` has no way to add a `TextEntity`.
-    - Render content, embedded files and other plug-ins' document data can't be carried.
-    - Like every `.3dm` Rhino saves, a written file holds the Windows user name in its revision history, put there by
-      opennurbs.
+    its GUID and inputs, hidden and obsolete, and now outputs a Model with v2's exact layer projection, so v2
+    definitions open and solve. The "Model Snapshot" wire type is gone. A relative path with an unsaved `.gh` file is
+    now an error on every path input.
+  - Carried besides the tables: a file's lights, render settings, the preview image, named construction planes, notes
+    and the earth anchor.
+  - Limits found in RhinoCommon 8 (see design.md, "v3a as built"), each listed on the file it affects before Write:
+    - `File3dm.Read` lists no views or named views, so they aren't carried, and a file on disk is marked "not checked".
+    - Text is written as plain text with its font, bold and italic, since `File3dm` has no way to add a `TextEntity`.
+    - An open document's lights can't be written.
+    - Render content, embedded files and other plug-ins' document data can't be carried, in the Model or in the file
+      the write would replace.

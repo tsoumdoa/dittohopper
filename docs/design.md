@@ -474,69 +474,124 @@ These rules extend v2's evaluation order and file semantics. They don't change h
 
 ### v3a as built (2026-11-29)
 
-v3a (0.3.0-beta.1) implements the sections above. The RhinoCommon 8.20 APIs were spiked first. This section records what was found and every place the build differs from the text above, which it overrides.
+v3a (0.3.0-beta.1) implements the sections above. The RhinoCommon 8.20 APIs were spiked first. Sol's review of PR #12 found unintended overwrites, skipped changes, silent losses and a write loop, and the fixes below answer it. This section records what was found, the review's fixes, and every place the build differs from the text above, which it overrides.
 
 **Where things live.**
 
 - Core (Rhino-free, unit tested):
-  - `FileVersion` (moved from the `.gha`);
-  - `ExactHash` and `Fingerprint`;
+  - `FileVersion`;
+  - `ExactHash`, `Fingerprint` and `ArchiveNormaliser`;
   - `NameUuid` (RFC version 5, namespace `8c9d3f2e-5b7a-4e61-9f0d-3a2b1c4d5e6f`);
-  - `PathTemplate` and `WritePaths`;
+  - `PathTemplate`, `WritePaths` and `PathIdentity`;
   - `FilePlan` and `WriteSummary`;
-  - `AutoWritePolicy` (the loop rules).
+  - `AutoWritePolicy` (the loop rules and the rate limit).
 - Rhino:
-  - `Model`, `ModelBuilder` and `ObjectEntry`;
+  - `Model`, `ModelBuilder` (internal) and `ObjectEntry`;
   - `ModelOrigin` (the provenance record, so that the snapshot reader's internal `ModelSource` keeps its name);
   - `CarriedTables`, `ModelReader`, `ModelFingerprint`, `ModelWriter`;
-  - `ModelWrite` (temp-and-swap);
+  - `ModelWrite` (staging and swap);
   - `ModelFiles` (the one file cache);
-  - `ModelFilter`.
-- Grasshopper: Open Model and Filter Model (on a new "Model" panel), Write Model (on "Write"), and the obsolete Snapshot. Model Diff and Write Model share `ReviewPanel` and `ReviewAttributes` through `IReviewHost`.
+  - `ModelFilter`, and `ModelFilterV2` for the obsolete Snapshot.
+- Grasshopper:
+  - Open Model and Filter Model (on a new "Model" panel), Write Model (on "Write"), and the obsolete Snapshot;
+  - `UiQueue`, where every write waits for the solutions to end;
+  - Model Diff and Write Model share `ReviewPanel` and `ReviewAttributes` through `IReviewHost`.
 
 **The Model.**
 
-- *Table references.* References in attributes and layers stay indices, as in a `.3dm`. Each table entry keeps its base source's `Index`, so a filtered Model keeps the numbers of the entries it keeps. The writer renumbers tables in the file it builds and remaps every reference: layer, material, linetype, groups and hatch pattern.
+- *Immutable from outside (review probe 8).*
+  - An entry's geometry and attributes are private. `ObjectEntry.Geometry`, `ObjectEntry.Attributes` and `RhinoSnapshot.GeometryOf` hand out copies, and the public `ObjectEntry` constructor copies what it is given.
+  - Table entries (layers, materials…), `BlockEntry` and `ModelBuilder` are internal; their names and counts are public.
+  - `DiffScene.Item`'s geometry is internal.
+  - A test checks by reflection that no public member exposes a shared Rhino object.
+- *Table references.* References in attributes and layers stay indices, as in a `.3dm`. Each table entry keeps its base source's `Index`, so a filtered Model keeps the numbers of the entries it keeps; the writer renumbers tables and every reference, a hatch on a built-in pattern keeping its own.
 - *Copying entries out.* Table entries are copied out of a file with `EnsurePrivateCopy`, and geometry and attributes with `Duplicate`. The file is then closed.
-- *Snapshot caching.* Each `ObjectEntry` caches its snapshot record under a key that names only the table names its hash uses (`GeometryHasher.NamesKey`): a block instance's definition, an annotation's style, a hatch's pattern. Most entries use none, so a filtered Model reuses every record (tested by counting).
-- *Snapshot geometry.* A Model's snapshot owns no geometry. Disposing it does nothing, and it shares the entries' frozen geometry; only a bare surface gets its own Brep copy.
+- *Snapshot caching.* Each entry caches its snapshot record under a key that names only the table names its hash uses (`GeometryHasher.NamesKey`), so a filtered Model reuses every record (tested by counting).
+- *Snapshot geometry.* A Model's snapshot owns no geometry: disposing it does nothing, and it shares the entries' private geometry; only a bare surface gets its own Brep copy.
+- *Canonical paths.* Provenance paths are canonical (`PathIdentity`).
 
-**The fingerprint.** These rules were found by round-trip tests (versions 8 and 7; files, filtered Models and live documents):
+**The fingerprint (review probe 6; coordinator decision: "when in doubt, it differs").**
 
-- Geometry is fingerprinted as opennurbs serializes it (`ToJSON` with user data, without render or analysis meshes), with three exceptions:
-  - A SubD's serialization doesn't survive a write, so its control net is used: the points exactly, the tags and the topology.
-  - Text is written as plain text, so its plain text, plane, height, font and justification are used.
-  - A hatch is serialized with its pattern index cleared; the pattern is added by content.
-- Lazily cached values that a write computes are settled before serializing: bounding boxes, and whether a Brep is solid. Without that, a Model fingerprinted before a write differs from itself after one.
-- Attributes are fingerprinted by their fields, with tables by id: name, layer, colour, material, linetype, print colour and width and their sources, display order, visibility, mode, space, viewport, decoration, wire density, shadows, groups, user text and URL.
-- Tables are fingerprinted by id and their properties. A block definition's members are taken by content, not by member id: those change on every write.
-- Views are left out (see below).
+- *What it is.* The full persisted form of the file the writer would build: the Model is built (`ModelWriter.Build`), serialised to bytes, read back as any reader would read it, then fingerprinted. That covers:
+  - every object, layer, material, linetype, dimension style, group, hatch pattern and block definition (its members included), each as opennurbs serialises it (`ToJSON`, user data included, no render or analysis meshes);
+  - every public property of the settings (render settings included), the notes, the earth anchor and the named construction planes;
+  - document user text, the preview image, and lights.
 
-**Fidelity: what RhinoCommon 8's `File3dm` can't carry.** Each loss is listed in the Model's `Losses` and shown on each file it affects.
+  There is no field selection, and no lossy substitute: the earlier SubD-control-net and plain-text forms are gone.
+- *Normalised, each only because a round trip proved it volatile, each with a test that it is not content:*
+  - the user data copy count (`m_userdata_copycount`, which every copy increments), zeroed;
+  - chunk CRCs, left out (derived from bytes hashed anyway), walked through an object's chunks, its user data and nested objects (`ArchiveNormaliser`);
+  - derived caches a write computes (bounding boxes, a Brep's solid flag), settled before serialising;
+  - block definition member ids, which every `AllInstanceDefinitions.Add` reassigns, zeroed.
+- *SubD: accepted as a rewrite.* A SubD's data holds a runtime serial that changes with every write and read, at a place only its private format knows. A file with SubD therefore never fingerprints as unchanged and is rewritten on every Write. Its row says so, and no round-trip warning is raised for it. Edits to a SubD (a geometry user string, edge sharpness) change its serialised form; this is tested entry by entry.
+- *Regression fixtures.* Each of these changes the fingerprint, with a test per family:
+  - object user strings;
+  - layer colour and locked;
+  - material shine;
+  - PBR roughness;
+  - `DimensionStyle.SuppressExtension1`;
+  - notes visibility;
+  - text bold and italic;
+  - a hatch's pattern;
+  - render image size;
+  - a SubD's user string and edge sharpness.
 
-- **Text** is written as plain text: `File3dmObjectTable` has no way to add a `TextEntity`, and `AddText` takes plain text. Formatting is lost.
-- **Named views and view layouts** aren't carried. `File3dm.Read` lists none, although a `RhinoDoc` opening the same file shows them, and its `AllViews` and `AllNamedViews` look like one list. A live document's named views are reported as lost. A file's can't be detected, so the README states the limit.
-- **Rhino 8 render content, embedded files and plug-ins' document data** can't be copied into a new `File3dm`. Plug-in data that every written file regains (found by writing an empty file once) isn't reported.
-- **Dimension styles.**
-  - Adding plain text can add a style named after the font. The writer deletes any style the Model doesn't have, so that text falls back to the default style.
-  - A file with no dimension style gains Rhino's default on write. Filter Model therefore keeps every style: a deviation from the carry rules, which list referenced styles only.
-- **Block definition ids:** `AllInstanceDefinitions.Add` gives a new id. The writer sets the Model's id on the added definition (verified to persist), and writes nested definitions first.
-- **The user name.** opennurbs stamps the Windows user name into `CreatedBy` and `LastEditedBy` on every write, as it does for every `.3dm` Rhino saves. RhinoCommon exposes no setter. DittoHopper never reads it; the README's Privacy section says so.
+  Against the fingerprint of 3c63e9f, the PBR, notes and hatch edits went unseen, and the other seven families failed their round trip.
 
-**Write Model.**
+**The write (review probes 1, 2, 4, 5).**
+
+- *Staging.* Each file's bytes are made in memory (`File3dm.ToByteArray`) and written to a staging file created exclusively (`FileMode.CreateNew`, random name) in the target's folder.
+- *Re-checks.* Every target is checked before staging, again once all are staged, and again just before its swap: its version, or still absent; not open in Rhino (every open document, headless ones included: `RhinoDoc.OpenDocuments(true)`); no lock file; not held.
+- *A new target* is committed with a move that fails if a file appeared meanwhile.
+- *An existing target* is replaced with `ReplaceFile`, the old file going to a backup name that overwrites nothing: `name.bak.3dm`, then `name.bak-2.3dm` and so on, never a path of the plan, unchanged rows included. Without Backup, the old file goes to a hidden unique name and is deleted after the swap.
+- *ReplaceFile failures* follow its documented modes:
+  - 1175: both files keep their names;
+  - 1176: both keep their names when a backup name is given;
+  - 1177: the old file is at the backup name and the target is missing, so it is moved back.
+
+  Every outcome says where each file is.
+- *No write during any solution.* A click, a Run press or an auto-write is posted to the UI thread (`UiQueue`, run on `RhinoApp.Idle`, waiting while any definition is solving) with the plan it saw, and dropped if the plan changed ("The review changed"). The plan is compared by `PlanKey`: every file's plan key, the version, Backup and the gate. A nested definition's `SolutionEnd` therefore can't write while the outer solution runs.
+- *Run.* Run is edge-triggered: each False → True press writes once. The first solve takes Run as it finds it, so a toggle saved True doesn't write on open. The solution a write starts never runs it. Run and auto-writes share the five-a-minute limit per file. Auto-write acts only when every file can be written; a blocked plan is not marked as seen, so it writes once unblocked. Its safety-net warning stays until auto-write is turned on again.
+- *A live document's Model.* It is checked again just before writing, against the document's carried settings read anew (`ModelReader.LiveSettingsChanged`): relative tolerance and everything else the writer serialises. A change no event counted is counted then, so the next solution reviews the document as it is. `DocumentChanges` now also counts relative tolerance, page settings, the base point, notes, the earth anchor and document user text (`UserStringChanged`).
+- *Temp files* are named `~name.dittohopper-<random>.tmp` in the target's folder; a failed write deletes them.
+- *Lock files.* The lock file is checked as both `name.rhl` and `name.3dm.rhl`. Which one Rhino 8 writes is **unverified**: it needs an interactive Rhino, which the tests never start.
+
+**Paths (review probe 3).**
+
+- *Token values.* `::` becomes `-`. Any other value that isn't one file name is an error naming it, instead of the design's `_` replacement: a dot segment, a path separator or another character a file name can't hold, a trailing dot or space, or a device name.
+- *Partly qualified paths* (`C:file.3dm`, `\file.3dm`) are errors.
+- *Canonical comparison.* Targets, collisions, backups, Rhino's open documents and provenance are compared canonically (`PathIdentity`): the full path with no `\\?\` prefix, and the existing part resolved by Windows, so 8.3 names, links and junctions count as one file.
+- *Unsaved definitions.* A relative path while the `.gh` file is unsaved is an error on every path input: Open Model, the obsolete Snapshot, Model Diff's A and B, and Write Model. In v2 such a path was taken relative to the working folder.
+
+**What RhinoCommon 8's `File3dm` can and can't carry (review probe 7, item 11).**
+
+- **Carried:**
+  - **lights** from a file, with their ids and attributes. `File3dm` can't add a light from its geometry, but it copies a light object from another file's table, so the carried tables keep a file's lights as objects;
+  - **render settings**, copied property by property and checked whole by their serialization (a partial copy is reported);
+  - the **preview image**, named construction planes, notes (visibility included) and the earth anchor.
+- **Listed as losses before Write, never dropped silently:**
+  - **text** formatting beyond font, bold and italic (`AddText` writes plain text);
+  - an open document's **lights** (RhinoCommon writes lights only from a file);
+  - **named views and view layouts**: `File3dm.Read` lists none, although a `RhinoDoc` opening the same file shows them. Every file on disk a write would replace is marked "not checked";
+  - **Rhino 8 render content, embedded files** and other plug-ins' **document data**, both in the Model and in the file on disk that the write would replace. Plug-in data that every written file regains (found by writing an empty file once) isn't reported.
+- **Dimension styles.** Adding plain text can add a style named after the font; the writer deletes any style the Model doesn't have. A file with no dimension style gains Rhino's default on write, so Filter Model keeps every style: a deviation from the carry rules, which list referenced styles only.
+- **Block definition ids.** `AllInstanceDefinitions.Add` gives a new id. The writer sets the Model's id on the added definition (verified to persist) and writes nested definitions first.
+
+**Privacy.** A written file carries no author and no local path:
+
+- `Revision = 1` before writing, so opennurbs writes no revision history and `CreatedBy` and `LastEditedBy` stay empty;
+- the bytes come from `ToByteArray` and DittoHopper writes them itself, so no staging path is embedded.
+
+A test checks both, in versions 7 and 8.
+
+**Write Model's body and outputs.**
 
 - *What the body shows.* The body is `ReviewPanel` with a file list (`FileList`), a Write bar and a back arrow. The verdict badge is one of WRITE n, NO CHANGE, BLOCKED, FAIL, STALE or NO MODEL.
 - *Notes that age.* The bar's note, and a file's failed outcome, go once the plan they describe is gone. A file's last successful write stays on its row.
 - *Outputs.* *Result* is null for a new file and for an unchanged one: neither is diffed, since the fingerprint decides first. *Written* is the set the last write wrote.
-- *Path templates.* One template for several Models must hold a token. Otherwise they would all go to one file, which is an error. A missing extension gets `.3dm`.
-- *Target checks.* "Open in Rhino" covers every open document, headless ones included (`RhinoDoc.OpenDocuments(true)`). The lock file is checked as both `name.rhl` and `name.3dm.rhl`. Which one Rhino 8 writes is **unverified**: it needs an interactive Rhino, which the tests never start. A file another program holds is found when it is opened exclusively just before the swaps, or at the swap itself.
-- *Temp files* are named `~name.dittohopper-<process>-<n>.tmp` in the target's folder. A failed write deletes them.
-- *Clicks.* A click and Run are handled at `SolutionEnd`, with the solution over. A click during a solution is compared with the plan by `PlanKey`: every file's plan key, the version, Backup and the gate.
-- *Auto-write* acts only when every file can be written. A blocked plan is not marked as seen, so the write happens once it is unblocked. Its warning (the safety net) stays on the component until auto-write is turned on again.
+- *Path templates.* One template for several Models must hold a token; otherwise they would all go to one file, which is an error. A missing extension gets `.3dm`.
 
-**Relative paths.** A relative path while the `.gh` file is unsaved is now an error on every path input: Open Model, the obsolete Snapshot, Model Diff's A and B, and Write Model. In v2 such a path was taken relative to the working folder.
-
-**The obsolete Snapshot** keeps v2's rule that a connected but empty Source is the open document. Open Model makes that an error, as designed.
+**The obsolete Snapshot (item 10).** It keeps v2's projection exactly (`ModelFilterV2`): objects on matching layers, and matching layers with their parents; every other table is kept whole. It also keeps v2's rule that a connected but empty Source means the open document; Open Model makes that an error, as designed.
 
 ## Prior art (v3)
 
