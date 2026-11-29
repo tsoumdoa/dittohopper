@@ -663,6 +663,10 @@ The building blocks are in RhinoCommon. Rigid-transform fitting, sequence diffs 
 | Split rules for v3 (2026-11-29) | A top-level layer, B layer depth N, C named layer patterns (a Names list plus a pattern tree, one branch per part; the first matching part wins), D a user-text key. The default is C. Patterns are list items, one per item, with no comma or semicolon splitting. Z bands and a custom GH key come later | Decided |
 | Split leftovers (2026-11-29) | Objects that match no part are an error, and nothing is written. The error lists them by layer with counts and suggests a catch-all part (`rest ← *`) | Decided |
 | Files only (2026-11-29) | v3 authors plain `.3dm` files. No worksessions, no attached or linked blocks for now | Decided |
+| Merge: layer state (2026-11-29) | Visible, locked and expanded don't count when comparing same-named layers: they merge, the base's state wins, and the Report says so | Decided |
+| Merge: units (2026-11-29) | A part in other units is scaled into the base's units with a warning in the Report. Check how dimension styles and text heights scale in RhinoCommon before v3b | Decided |
+| Add to Model: existing ID (2026-11-29) | An error unless Replace is True; Replace is the deliberate in-place update (Open → Add → Write to the same file) | Decided |
+| Add to Model: Rhino 8 Model Objects (2026-11-29) | Accepted: Geometry also takes Rhino 8 Grasshopper's Model Objects, keeping their layer, name, colour and user text; explicit inputs override. Spike the API before v3c | Decided |
 | Merge clashes | Same-named layers, blocks, materials, linetypes and dimension styles are merged if identical, otherwise renamed and flagged. Never silently overwritten | Decided |
 | Write safety | Nothing is written until Write is pressed (auto-write is opt-in). Unchanged files are never rewritten. Writes go through a temp file and a swap, with an optional `.bak.3dm` | Decided |
 | Snapshot becomes Open Model | Open Model and Filter Model replace Snapshot. Snapshot stays hidden and obsolete, outputting a Model, so v2 `.gh` files still work. The Model Snapshot wire type goes. Breaking, but v2 was never published | Proposed |
@@ -673,12 +677,7 @@ The building blocks are in RhinoCommon. Rigid-transform fitting, sequence diffs 
 
 ## Open questions
 
-The owner answered the seven earlier questions on 2026-11-27 and the v3 questions on 2026-11-29; the answers are in Decisions. Open for v3 (each has a proposed default under Authoring (v3), which stands unless the owner says otherwise):
-
-- [ ] **Layer clash on merge:** do visible, locked and expanded count when deciding whether two same-named layers are identical? Proposed: no; they are working state, the base's values win, and the Report says so. Counting them would rename a layer just because someone hid it.
-- [ ] **Units mismatch on merge:** scale the part into the base's units with a warning (proposed), or refuse with an error? Either way, how dimension styles and text heights scale has to be checked in RhinoCommon before v3b.
-- [ ] **Add to Model onto an existing ID:** an error unless Replace is True (proposed), or always replace? Replace is the in-place update, Open → Add → Write to the same file.
-- [ ] **Rhino 8's native Model Objects:** should Add to Model's Geometry also take Rhino 8 Grasshopper's Model Object (geometry with its layer, name, colour and user text), with the explicit inputs overriding? Needs a spike on that API before v3c.
+The owner answered the seven earlier questions on 2026-11-27 and the v3 questions on 2026-11-29; the answers are in Decisions. Nothing is open: the four v3 questions were answered on 2026-11-29 and are in Decisions (Merge layer state, Merge units, Add to Model ID clash, Rhino 8 Model Objects).
 
 ## Roadmap
 
