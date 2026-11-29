@@ -184,6 +184,8 @@ public sealed class ReviewPanel
         string badge = c.Review is null ? "No result" : v.Badge;
         var badgeColor = ToneColor(v.Tone);
         Fill(g, badgeColor, new RectangleF(x, y + 6 * k, 12 * k, 40 * k), 3 * k);
+        // The verdict's tooltip (the gate's reasons) works on the summary too: Compact has no other place for them.
+        Hits.Add(new Hit(Part.Verdict, new RectangleF(x, y - 2 * k, w, 54 * k), 0));
         Draw(g, badge, big, badgeColor, x + 24 * k, y - 2 * k);
         float bw = Width(g, badge, big);
         if (c.Review?.Gate is { } gate && v.Tone is VerdictTone.Pass or VerdictTone.Fail)

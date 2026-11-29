@@ -65,9 +65,12 @@ public sealed class ModelDiffComponent : DittoComponent
     protected override void RegisterInputParams(GH_InputParamManager p)
     {
         p.AddGenericParameter("A", "A", "The model before: a Snapshot, or the path of a .3dm file (read without opening it).", GH_ParamAccess.item);
+        // Optional so that a connected A with no model still solves: it says so, and Pass is False rather than absent.
+        p[0].Optional = true;
         p.AddGenericParameter("B", "B",
-            "The model after: a Snapshot, or the path of a .3dm file. Empty: the open Rhino document, live; the diff follows " +
-            "your edits shortly after you make them.", GH_ParamAccess.item);
+            "The model after: a Snapshot, or the path of a .3dm file. Nothing connected: the open Rhino document, live; the " +
+            "diff follows your edits shortly after you make them. Connected but empty (a Snapshot that failed, say) is an " +
+            "error, never the open document.", GH_ParamAccess.item);
         p[1].Optional = true;
         p.AddGenericParameter("Settings", "Settings", "Optional Diff Settings. Empty: the defaults.", GH_ParamAccess.item);
         p[2].Optional = true;
@@ -135,22 +138,36 @@ public sealed class ModelDiffComponent : DittoComponent
     private static float Clamp(float v, float min, float fallback) => float.IsFinite(v) ? Math.Clamp(v, min, MaximumSide) : fallback;
 
     /// <summary>
-    /// B is the open document and it changed since the diff, or it has closed: the diff no longer describes the model,
-    /// so the panel says so and Pass is False until a solve with a new diff. Read live, so the panel shows it at once.
+    /// B is the open document and it changed since the diff, or it has closed; or the diff was of a model newer than the
+    /// one its solution started with: the diff doesn't describe the model as the verdict needs, so the panel says so and
+    /// Pass is False until a solve with a new diff. Read live, so the panel shows it at once.
     /// </summary>
-    public bool Stale => Run is { } run && (run.BOutOfDate || run.BDocumentClosed);
+    public bool Stale => Run is { } run && (staleAtSolve || run.BOutOfDate || run.BDocumentClosed);
 
     /// <summary>
-    /// The staleness Pass is judged by: as of the start of the current (or last) solution, so the verdict doesn't depend
-    /// on which components run first. An edit made during the solution counts from the next one, which it schedules.
+    /// The staleness Pass is judged by: the model as of the start of the current (or last) solution, so the verdict
+    /// doesn't depend on which components run first. A snapshot of B taken at another change count than the one the
+    /// solution started with, or of a document that wasn't open then, is stale; so is a direct live B of another document
+    /// than the one open at the start. Judged from the solution-start record, never by looking documents up now.
     /// </summary>
-    private bool StaleAtStart(DiffRun run) =>
-        start is { } moment && run.B.DocumentSerialNumber is uint sn && run.B.DocumentVersion is long v
-            ? moment.Outdates(sn, v)
-            : run.BOutOfDate || run.BDocumentClosed;
+    private bool StaleAtStart(DiffRun run)
+    {
+        if (start is not { } moment) return run.BOutOfDate || run.BDocumentClosed;
+        if (liveB && run.B.DocumentSerialNumber != startOpen) return true;
+        return run.B.DocumentSerialNumber is uint sn && run.B.DocumentVersion is long v && moment.Outdates(sn, v);
+    }
 
-    /// <summary>The documents' change counts and closes as of the start of the current (or last) top-level solution.</summary>
+    /// <summary>The documents' change counts, opens and closes as of the start of the current (or last) top-level solution.</summary>
     private DocumentChanges.Moment? start;
+
+    /// <summary>The open document (<see cref="SnapshotSource.OpenDocument"/>) as of that start.</summary>
+    private uint? startOpen;
+
+    /// <summary>B was the open document itself (nothing connected to B) in the last solve.</summary>
+    private bool liveB;
+
+    /// <summary>The last solve's diff was already stale against its own solution's start (an edit during the solution).</summary>
+    private bool staleAtSolve;
 
     /// <summary>The last action's note for the card: what Select in Rhino could not select, say.</summary>
     public string? Status
@@ -197,8 +214,10 @@ public sealed class ModelDiffComponent : DittoComponent
         if (Params.Input.Count > 0 && Params.Input[0] is GH_PersistentParam<global::Grasshopper.Kernel.Types.IGH_Goo> { SourceCount: 0 } result
             && result.PersistentData.IsEmpty)
         {
+            // Even with the solver off: nothing will solve, so nothing listens any more.
             Forget();
             Watch(null);
+            sources.Release();
         }
         base.ClearData();
     }
@@ -211,6 +230,7 @@ public sealed class ModelDiffComponent : DittoComponent
     {
         Run = null;
         lastPass = false;
+        staleAtSolve = false;
         focusItems = [];
         ghostLines = [];
         ghostThin = [];
@@ -252,7 +272,14 @@ public sealed class ModelDiffComponent : DittoComponent
             return;
         }
         Forget();
+        liveB = false;
         var gate = new LayerPatterns(Texts(da, 4));
+        // A with nothing connected or stored: nothing to diff, and no verdict.
+        if (Params.Input[0].SourceCount == 0 && Params.Input[0].VolatileDataCount == 0)
+        {
+            AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, "Connect a Snapshot or the path of a .3dm file to A.");
+            return;
+        }
         // With a Gate, a diff that fails is no pass: False until a diff says otherwise. Without one, no data.
         if (gate.Text.Count > 0) da.SetData(3, false);
         foreach (var (index, name) in new[] { (0, "A"), (1, "B") })
@@ -288,7 +315,7 @@ public sealed class ModelDiffComponent : DittoComponent
         }
         foreach (string note in run.Result.Header.Notes)
             AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, note);
-        var doc = OnPingDocument()?.RhinoDocument ?? RhinoDoc.ActiveDoc;
+        var doc = SnapshotSource.OpenDocument(this);
         var units = run.OutputUnits(doc);
         if (units.Remark is { } remark) AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, remark);
 
@@ -310,23 +337,36 @@ public sealed class ModelDiffComponent : DittoComponent
                 : Geometry.ToGoo(run.A.GeometryOf(p.A!.Value), units.A)));
             BuildFocus(run, focus, doc);
         }
-        // Pass as of the start of this solution: a model edited since the diff is never a pass.
-        lastPass = State.Verdict(StaleAtStart(run)).Pass is true;
+        // Pass as of the start of this solution: a model edited since, or during it before B was read, is never a pass.
+        staleAtSolve = StaleAtStart(run);
+        lastPass = State.Verdict(staleAtSolve).Pass is true;
+        // A live B read after an edit made during this solution: the next solution, with a start that includes the
+        // edit, diffs it properly.
+        if (staleAtSolve && liveB && OnPingDocument() is { } owner) FollowUp(owner);
         if (review.Gate is not null) da.SetData(3, lastPass);
         Message = review.Gate is null ? null : lastPass ? "Pass" : "Fail";
     }
 
     /// <summary>
     /// A or B: a Snapshot as given, or the path of a .3dm file read (and cached) here. An empty B (<paramref name="live"/>)
-    /// is the open document, live. Null after an error message, or for an empty A.
+    /// is the open document, live, but only with nothing connected to it: a connected input with no model is an error,
+    /// never a fallback. Null after an error message.
     /// </summary>
     private RhinoSnapshot? Side(IGH_DataAccess da, int index, bool live)
     {
         IGH_Goo? goo = null;
-        string name = Params.Input[index].NickName;
+        var param = Params.Input[index];
+        string name = param.NickName;
         if (!da.GetData(index, ref goo) || goo is null || goo is GH_String { Value: null or "" } || (goo is GH_String t && string.IsNullOrWhiteSpace(t.Value)))
         {
-            if (live) return sources.Document(saved: false, out _);
+            if (live && param.SourceCount == 0)
+            {
+                liveB = true;
+                return sources.Document(saved: false, out _);
+            }
+            AddRuntimeMessage(GH_RuntimeMessageLevel.Error, param.SourceCount > 0
+                ? $"{name} is connected but gets no model: check what feeds it (a Snapshot of a missing file, say)."
+                : $"{name} holds no model: give it a Snapshot or the path of a .3dm file.");
             return null;
         }
         if (Unwrap<RhinoSnapshot>(goo) is { } snapshot) return snapshot;
@@ -463,7 +503,7 @@ public sealed class ModelDiffComponent : DittoComponent
     /// <summary>Zooms the active Rhino view to the focused row, with some room around it. False when it has nothing to draw.</summary>
     public bool ZoomToFocus()
     {
-        var doc = BDocument ?? OnPingDocument()?.RhinoDocument ?? RhinoDoc.ActiveDoc;
+        var doc = BDocument ?? SnapshotSource.OpenDocument(this);
         if (!focusBox.IsValid || doc?.Views.ActiveView is not { } view)
         {
             Status = State.Focused is null ? null : "Nothing to zoom to: the focused row has no geometry to draw.";
@@ -547,29 +587,44 @@ public sealed class ModelDiffComponent : DittoComponent
     /// <para>
     /// The solution it asks for waits <see cref="SnapshotSource.RefreshDelay"/>, the live snapshot's debounce:
     /// Grasshopper runs a schedule at its shortest delay, so a shorter one here would rebuild a live diff upstream on
-    /// every keystroke of an edit.
+    /// every keystroke of an edit. With B the open document itself, it asks for none: its own snapshot source refreshes
+    /// once edits pause, and any solution before that recomputes Pass at its start.
     /// </para>
     /// </summary>
     private void ExpireIfStale()
     {
-        if (!lastPass || !Stale || Locked || OnPingDocument() is not { } doc) return;
+        if (!lastPass || !Stale || Locked || OnPingDocument() is not { } doc || !InContext(doc)) return;
         if (!Solving(doc))
         {
             ExpireSolution(false);
-            doc.ScheduleSolution(SnapshotSource.RefreshDelay);
+            if (!liveB) doc.ScheduleSolution(SnapshotSource.RefreshDelay);
             return;
         }
-        if (expiryPending) return;
+        if (liveB || expiryPending) return;
         expiryPending = true;
         doc.ScheduleSolution(SnapshotSource.RefreshDelay, scheduled =>
         {
             expiryPending = false;
-            if (!ReferenceEquals(OnPingDocument(), scheduled) || Solving(scheduled)) return;
+            if (!ReferenceEquals(OnPingDocument(), scheduled) || Solving(scheduled) || !InContext(scheduled)) return;
             if (lastPass && Stale && !Locked) ExpireSolution(false);
         });
     }
 
-    private bool expiryPending;
+    private bool expiryPending, followUpPending;
+
+    /// <summary>A solution after this one, to diff a live B again once the solution start includes the edit.</summary>
+    private void FollowUp(GH_Document doc)
+    {
+        if (followUpPending) return;
+        followUpPending = true;
+        doc.ScheduleSolution(SnapshotSource.RefreshDelay, scheduled =>
+        {
+            followUpPending = false;
+            if (ReferenceEquals(OnPingDocument(), scheduled) && !Locked && InContext(scheduled)) ExpireSolution(false);
+        });
+    }
+
+    private static bool InContext(GH_Document doc) => doc.Context is not (GH_DocumentContext.Unloaded or GH_DocumentContext.Close);
 
     private static bool Solving(GH_Document doc) => doc.SolutionState == GH_ProcessStep.Process;
 
@@ -581,15 +636,18 @@ public sealed class ModelDiffComponent : DittoComponent
 
     /// <summary>
     /// The top-level solution start, before any object is computed: capture the documents' state that Pass is judged
-    /// against in this solution, and preflight a cached True Pass. If the model it described has changed or closed since
-    /// (even unheard, a document disposed without a close event), expire this component and its downstream now, so this
-    /// very solution recomputes Pass before anything reads it. Never during a solution in progress.
+    /// against in this solution, and preflight the cached result. If a True Pass describes a model that has changed or
+    /// closed since (even unheard, a document disposed without a close event), or another document is now the open one
+    /// that a live B reads, or a file A or B read has another version now, expire this component and its downstream,
+    /// so this very solution recomputes before anything reads it. Never during a solution in progress.
     /// </summary>
     private void OnSolutionStart(object sender, GH_SolutionEventArgs e)
     {
         if (sender is not GH_Document doc || Solving(doc) || !ReferenceEquals(OnPingDocument(), doc)) return;
         start = DocumentChanges.Capture();
-        if (lastPass && !Locked && Run is { } run && StaleAtStart(run)) ExpireSolution(false);
+        startOpen = SnapshotSource.OpenDocument(this)?.RuntimeSerialNumber;
+        if (Locked || Run is not { } run) return;
+        if ((lastPass && StaleAtStart(run)) || sources.FilesChanged()) ExpireSolution(false);
     }
 
     public override void RemovedFromDocument(GH_Document document)

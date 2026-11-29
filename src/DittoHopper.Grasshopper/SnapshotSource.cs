@@ -8,10 +8,10 @@ namespace DittoHopper.Grasshopper;
 
 /// <summary>
 /// The snapshots a component takes itself, shared by Snapshot and Model Diff (its A as a path, its B as a path or the
-/// open document). File reads are cached per file version (path, size, last write time), so re-solving never re-reads
-/// an unchanged file. A live snapshot is cached per document version (<see cref="DocumentChanges"/>), so it is taken
-/// again after any change it would see; the owner is expired <see cref="RefreshDelay"/> after an edit, once edits pause.
-/// A last-saved snapshot follows the document's saves.
+/// open document). File reads are cached per file version (<see cref="FileVersions"/>: the content's hash), so
+/// re-solving never re-reads an unchanged file. A live snapshot is cached per document version
+/// (<see cref="DocumentChanges"/>), so it is taken again after any change it would see; the owner is expired once edits
+/// have paused for <see cref="RefreshDelay"/>. A last-saved snapshot follows the document's saves.
 /// <para>
 /// Use: <see cref="Begin"/> before a solve, the readers during it, <see cref="End"/> after it; <see cref="Removed"/> and
 /// <see cref="ContextChanged"/> from the owner's overrides. Snapshots it hands out are never disposed by it, because
@@ -34,9 +34,30 @@ public sealed class SnapshotSource(GH_Component owner)
     /// <summary>Serial numbers of the documents this solution captured live, and read the last save of.</summary>
     private uint? liveDoc, savedDoc;
     private bool watching, refreshScheduled;
+    private long lastEdit;
+    /// <summary>The files this solve read, at the version it read: what <see cref="FilesChanged"/> checks.</summary>
+    private readonly Dictionary<string, ulong> files = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>The clock the debounce measures quiet periods with, in milliseconds: replaced by tests.</summary>
+    internal static Func<long> Clock = () => Environment.TickCount64;
 
     /// <summary>True when the last solve took a live snapshot of the open document.</summary>
     public bool Live => liveDoc is not null;
+
+    /// <summary>True while it listens to document events (edits, saves, switches).</summary>
+    public bool Watching => watching;
+
+    /// <summary>How many times a debounced refresh expired the owner: for tests.</summary>
+    public int Refreshes { get; private set; }
+
+    /// <summary>
+    /// The open Rhino document a live snapshot reads: the active document, else the one the owner's Grasshopper document
+    /// is bound to. On Windows these are the same document; the active one is what the user calls "this document".
+    /// </summary>
+    public static RhinoDoc? OpenDocument(GH_Component owner) => RhinoDoc.ActiveDoc ?? owner.OnPingDocument()?.RhinoDocument;
+
+    /// <summary>True when a file this owner read in its last solve now has another version, or is gone.</summary>
+    public bool FilesChanged() => files.Any(f => FileVersions.Changed(f.Key, f.Value));
 
     /// <summary>How many snapshots were actually taken (files read, documents captured): for tests of the caching.</summary>
     public int Taken { get; private set; }
@@ -45,18 +66,32 @@ public sealed class SnapshotSource(GH_Component owner)
     {
         used.Clear();
         usedViews.Clear();
+        files.Clear();
         liveDoc = savedDoc = null;
     }
 
-    /// <summary>Forgets what this solve didn't use, and watches the documents it read live or as last saved.</summary>
+    /// <summary>
+    /// Forgets what this solve didn't use, and watches the documents it read live or as last saved: only while the
+    /// owner is in a loaded definition, never while it is unloaded or closing, even when it is made to solve then.
+    /// </summary>
     public void End()
     {
         foreach (var key in cache.Keys.Where(k => !used.Contains(k)).ToList())
             Forget(key);
         foreach (var key in filtered.Keys.Where(k => !usedViews.Contains(k)).ToList())
             filtered.Remove(key);
-        Watch(liveDoc is not null || savedDoc is not null);
+        Watch((liveDoc is not null || savedDoc is not null) && InContext());
     }
+
+    /// <summary>The owner's result went away (its input cleared, even with the solver off): stop listening.</summary>
+    public void Release()
+    {
+        liveDoc = savedDoc = null;
+        Watch(false);
+    }
+
+    /// <summary>The owner is in a definition that is loaded: not unloaded, not closing, not removed.</summary>
+    private bool InContext() => owner.OnPingDocument() is { } doc && doc.Context is not (GH_DocumentContext.Unloaded or GH_DocumentContext.Close);
 
     /// <summary>
     /// The owner's Rhino document (the active one without), live or as last saved. Throws InvalidOperationException when
@@ -64,8 +99,7 @@ public sealed class SnapshotSource(GH_Component owner)
     /// </summary>
     public RhinoSnapshot Document(bool saved, out string label)
     {
-        var doc = owner.OnPingDocument()?.RhinoDocument ?? RhinoDoc.ActiveDoc
-            ?? throw new InvalidOperationException("There is no active Rhino document.");
+        var doc = OpenDocument(owner) ?? throw new InvalidOperationException("There is no active Rhino document.");
         if (!saved)
         {
             liveDoc = doc.RuntimeSerialNumber;
@@ -94,7 +128,9 @@ public sealed class SnapshotSource(GH_Component owner)
     {
         var file = new FileInfo(path);
         if (!file.Exists) throw new IOException($"File not found: {path}");
-        string key = $"file:{file.FullName.ToUpperInvariant()}:{file.Length}:{file.LastWriteTimeUtc.Ticks}:{label}";
+        ulong version = FileVersions.Of(file.FullName);
+        files[file.FullName] = version;
+        string key = $"file:{file.FullName.ToUpperInvariant()}:{version:x16}:{label}";
         return Cached(key, () =>
         {
             using var model = File3dm.Read(file.FullName) ?? throw new IOException($"Could not read '{path}' as a Rhino file.");
@@ -202,19 +238,41 @@ public sealed class SnapshotSource(GH_Component owner)
     private void OnSwitched(object? sender, EventArgs e) => Refresh();
 
     /// <summary>
-    /// Expires the owner once edits pause, on the UI thread, rather than on every event. The cache keys decide what is
-    /// captured again: a live one by the document's change count, a file one by the file's version.
+    /// Expires the owner once edits have paused for <see cref="RefreshDelay"/>, on the UI thread, rather than on every
+    /// event: each edit starts the quiet period again. The cache keys decide what is captured again: a live one by the
+    /// document's change count, a file one by the file's version.
     /// </summary>
     private void Refresh() => RhinoApp.InvokeOnUiThread(new Action(() =>
     {
-        if (refreshScheduled || owner.Locked || owner.OnPingDocument() is not { } doc) return;
+        lastEdit = Clock();
+        if (refreshScheduled || !CanRefresh() || owner.OnPingDocument() is not { } doc) return;
         refreshScheduled = true;
-        doc.ScheduleSolution(RefreshDelay, _ =>
+        Schedule(doc, RefreshDelay);
+    }));
+
+    /// <summary>
+    /// A pending refresh. When it comes due it checks again that the owner is still in that definition, unlocked, loaded
+    /// and listening; and if an edit came since it was asked for, it waits out the rest of the quiet period instead.
+    /// </summary>
+    private void Schedule(GH_Document doc, int delay) => doc.ScheduleSolution(delay, scheduled =>
+    {
+        if (!ReferenceEquals(owner.OnPingDocument(), scheduled) || !CanRefresh())
         {
             refreshScheduled = false;
-            owner.ExpireSolution(false);
-        });
-    }));
+            return;
+        }
+        long quiet = Clock() - lastEdit;
+        if (quiet < RefreshDelay)
+        {
+            Schedule(scheduled, (int)Math.Max(1, RefreshDelay - quiet));
+            return;
+        }
+        refreshScheduled = false;
+        Refreshes++;
+        owner.ExpireSolution(false);
+    });
+
+    private bool CanRefresh() => watching && !owner.Locked && InContext();
 
     public void Removed()
     {

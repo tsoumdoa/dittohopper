@@ -65,7 +65,7 @@ public sealed record ReviewCard(
 public sealed record UnchangedLayer(string Path, int Identical, int Objects, int ThroughTables, string Names);
 
 /// <summary>
-/// The one presentation of a diff that the Review component's panel and the Grasshopper text share: the summary,
+/// The one presentation of a diff that Model Diff's panel and the Grasshopper text share: the summary,
 /// the count chips, the Changes tab's groups and rows, each row's object card, the Unchanged tab and an optional gate.
 /// Plain data, built once per result; every text comes from <see cref="Describe"/>, <see cref="DiffSummary"/> and
 /// <see cref="Detectors"/>.

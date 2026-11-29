@@ -862,11 +862,19 @@ public sealed class ModelDiffPanelTests(RhinoHost host, ITestOutputHelper output
         }
     });
 
-    /// <summary>Feeds Model Diff's Gate, and moves B's column while it solves: so it runs before Model Diff in the same solution.</summary>
+    /// <summary>
+    /// Feeds Model Diff's Gate, and edits B's document while it solves (moves an object, or disposes the document): so it
+    /// runs before Model Diff in the same solution.
+    /// </summary>
     private sealed class GateEditor : GH_Component
     {
         public RhinoDoc? Rhino;
         public int Edits;
+        public string Truth = "column", Gate = "Structure::*";
+        public double Dx = 100;
+        /// <summary>Dispose <see cref="Rhino"/> (headless: no close event), making <see cref="Other"/> the active document.</summary>
+        public bool DisposeIt;
+        public RhinoDoc? Other;
         public GateEditor() : base("Gate editor", "GateEdit", "Test only.", "Test", "Test") { }
         public override Guid ComponentGuid => new("6f7b2a10-27d4-4a0e-8c45-0e2b0d6a3c21");
         protected override void RegisterInputParams(GH_InputParamManager p) { }
@@ -874,9 +882,50 @@ public sealed class ModelDiffPanelTests(RhinoHost host, ITestOutputHelper output
 
         protected override void SolveInstance(IGH_DataAccess da)
         {
-            if (Rhino is not null) for (int i = 0; i < Edits; i++) Move(Rhino, "column", 100);
-            da.SetData(0, "Structure::*");
+            if (Rhino is not null) for (int i = 0; i < Edits; i++) Move(Rhino, Truth, Dx);
+            if (DisposeIt && Rhino is not null)
+            {
+                RhinoDoc.ActiveDoc = Other;
+                Rhino.Dispose();
+                Rhino = null;
+            }
+            da.SetData(0, Gate);
         }
+    }
+
+    private static GateEditor Editor(GH_Document doc, ModelDiffComponent diff, RhinoDoc rhino)
+    {
+        var editor = new GateEditor { Rhino = rhino };
+        editor.CreateAttributes();
+        doc.AddObject(editor, false);
+        diff.Params.Input[4].RemoveAllSources();
+        Gh.Wire(editor.Params.Output[0], diff.Params.Input[4]);
+        return editor;
+    }
+
+    /// <summary>Model Diff in the minimal setup: a .3dm path in A (a text parameter, as a Panel would feed it), B empty.</summary>
+    private static (GH_Document Doc, ModelDiffComponent Diff, global::Grasshopper.Kernel.Parameters.Param_String APath) Minimal(string a, string? gate = null)
+    {
+        var doc = new GH_Document { Enabled = true };
+        var diff = Gh.Add<ModelDiffComponent>(doc);
+        var path = new global::Grasshopper.Kernel.Parameters.Param_String();
+        path.CreateAttributes();
+        doc.AddObject(path, false);
+        path.PersistentData.Append(new GH_String(a));
+        Gh.Wire(path, diff.Params.Input[0]);
+        if (gate is not null) Gh.Set(diff.Params.Input[4], new GH_String(gate));
+        return (doc, diff, path);
+    }
+
+    private static bool? PassOf(ModelDiffComponent diff) => Gh.Out(diff, 3).OfType<GH_Boolean>().SingleOrDefault()?.Value;
+
+    private static global::Grasshopper.Kernel.Parameters.Param_Boolean ReaderOf(GH_Document doc, ModelDiffComponent diff)
+    {
+        var reader = new global::Grasshopper.Kernel.Parameters.Param_Boolean();
+        reader.CreateAttributes();
+        doc.AddObject(reader, false);
+        reader.AddSource(diff.Params.Output[3]);
+        return reader;
     }
 
     /// <summary>
@@ -1141,6 +1190,373 @@ public sealed class ModelDiffPanelTests(RhinoHost host, ITestOutputHelper output
         Assert.True(copy.Read(chunk));
         Assert.True(copy.Compact);
         Assert.False(SavedState.Defaults.Compact);
+    });
+
+    // ---- Sol round 4 ----
+
+    /// <summary>
+    /// Sol's repro (1): B is the open document itself, and a component upstream of Model Diff moves the wall back during
+    /// the solution, so B agrees with A by the time Model Diff reads it. The model at the start of that solution had the
+    /// wall moved: the verdict must not PASS. It is STALE with Pass False, and the follow-up solution the edit asks for
+    /// diffs the edited model properly.
+    /// </summary>
+    [RhinoFact]
+    public void AnEditDuringTheSolutionBeforeALiveBIsReadIsStaleNotAPass() => host.Run(() =>
+    {
+        Gh.Load();
+        var pair = FixturePair.Create("r4-restore", BuildModel, _ => { });
+        var rhino = RhinoDoc.OpenHeadless(pair.A);
+        var previous = RhinoDoc.ActiveDoc;
+        RhinoDoc.ActiveDoc = rhino;
+        try
+        {
+            Move(rhino, "wall", 500);
+            var (doc, diff, _) = Minimal(pair.A);
+            using var _doc = doc;
+            var editor = Editor(doc, diff, rhino);
+            editor.Truth = "wall";
+            editor.Dx = -500;
+            editor.Gate = "Walls";
+            Gh.Solve(doc);
+            Assert.Equal(false, PassOf(diff)); // the wall moved
+            Assert.Equal(VerdictTone.Fail, diff.Verdict.Tone);
+
+            editor.Edits = 1;
+            editor.ExpireSolution(false);
+            Unrelated(doc); // the editor moves the wall back, then Model Diff reads B: identical to A now
+            Assert.Equal(false, PassOf(diff));
+            Assert.True(diff.Stale);
+            Assert.Equal(VerdictTone.Stale, diff.Verdict.Tone);
+
+            editor.Edits = 0;
+            Unrelated(doc); // the follow-up: its start includes the edit
+            Assert.False(diff.Stale);
+            Assert.Equal(true, PassOf(diff));
+            Assert.Equal(VerdictTone.Pass, diff.Verdict.Tone);
+        }
+        finally
+        {
+            RhinoDoc.ActiveDoc = previous;
+            rhino.Dispose();
+        }
+    });
+
+    /// <summary>
+    /// Sol's repro (1): B is the open document itself and Pass is True; then another document becomes the open one, and
+    /// a solution runs before any refresh notification. A downstream reader must not get the cached True: the result
+    /// was of a document that is no longer "this document".
+    /// </summary>
+    [RhinoFact]
+    public void ADocumentSwitchBeforeTheRefreshCannotLeaveACachedPassTrue() => host.Run(() =>
+    {
+        Gh.Load();
+        var pair = FixturePair.Create("r4-switch", BuildModel, _ => { });
+        var rhino = RhinoDoc.OpenHeadless(pair.A);
+        var other = RhinoDoc.CreateHeadless(null);
+        var previous = RhinoDoc.ActiveDoc;
+        RhinoDoc.ActiveDoc = rhino;
+        try
+        {
+            var (doc, diff, _) = Minimal(pair.A, gate: "Structure::*");
+            using var _doc = doc;
+            var reader = ReaderOf(doc, diff);
+            Gh.Solve(doc);
+            Assert.Equal(true, Read(reader));
+
+            RhinoDoc.ActiveDoc = other; // headless: no event reaches anything
+            Unrelated(doc);
+            Assert.NotEqual(true, Read(reader));
+            Assert.NotEqual(rhino.RuntimeSerialNumber, diff.Run?.B.DocumentSerialNumber);
+        }
+        finally
+        {
+            RhinoDoc.ActiveDoc = previous;
+            other.Dispose();
+            rhino.Dispose();
+        }
+    });
+
+    /// <summary>
+    /// Sol's repro (1): a held B whose document is disposed during the solution, before Model Diff runs. As of that
+    /// solution's start the document was open and unchanged, so the verdict holds in it (whatever runs first); the next
+    /// solution's start no longer has the document, and Pass turns False.
+    /// </summary>
+    [RhinoFact]
+    public void AHeldBDisposedDuringTheSolutionKeepsItsStartVerdictUntilTheNext() => host.Run(() =>
+    {
+        Gh.Load();
+        var pair = FixturePair.Create("r4-dispose", BuildModel, _ => { });
+        var rhino = RhinoDoc.OpenHeadless(pair.A);
+        var other = RhinoDoc.CreateHeadless(null);
+        var previous = RhinoDoc.ActiveDoc;
+        RhinoDoc.ActiveDoc = rhino;
+        uint serial = rhino.RuntimeSerialNumber;
+        try
+        {
+            var d = Solve(pair.A, null);
+            using var doc = d.Doc;
+            Hold(d, d.BOutput);
+            var editor = Editor(d.Doc, d.Diff, rhino);
+            editor.Other = other;
+            var reader = Reader(d);
+            Gh.Solve(d.Doc);
+            Assert.Equal(true, Read(reader));
+
+            editor.DisposeIt = true;
+            editor.ExpireSolution(false);
+            Unrelated(d.Doc); // the editor disposes B's document, then Model Diff solves in the same solution
+            Assert.Null(RhinoDoc.FromRuntimeSerialNumber(serial));
+            Assert.Equal(true, Read(reader)); // as of the start of this solution
+
+            Unrelated(d.Doc);
+            Assert.Equal(false, Read(reader));
+        }
+        finally
+        {
+            RhinoDoc.ActiveDoc = previous;
+            other.Dispose();
+            if (RhinoDoc.FromRuntimeSerialNumber(serial) is { } still) still.Dispose();
+        }
+    });
+
+    /// <summary>
+    /// Sol's repro (2): B is connected to a Snapshot of a missing file. B must never fall back to the open document
+    /// (identical to A here, so the gate would pass): the result goes, Pass is False with a Gate, and the error names B.
+    /// A connected A with no model is the same.
+    /// </summary>
+    [RhinoFact]
+    public void AConnectedInputThatGetsNoModelIsAnErrorNotTheOpenDocument() => host.Run(() =>
+    {
+        Gh.Load();
+        var pair = FixturePair.Create("r4-errored-b", BuildModel, _ => { });
+        var rhino = RhinoDoc.OpenHeadless(pair.A);
+        var previous = RhinoDoc.ActiveDoc;
+        RhinoDoc.ActiveDoc = rhino;
+        try
+        {
+            var (doc, diff, _) = Minimal(pair.A, gate: "Structure::*");
+            using var _doc = doc;
+            Gh.Solve(doc);
+            Assert.Equal(true, PassOf(diff)); // B empty: the open document, identical to A
+            Assert.True(diff.Sources.Live);
+
+            var missing = Gh.Add<SnapshotComponent>(doc);
+            Gh.Set(missing.Params.Input[0], new GH_String(Path.Combine(Path.GetTempPath(), "dittohopper-no-such-file.3dm")));
+            Gh.Wire(missing.Params.Output[0], diff.Params.Input[1]);
+            Gh.Solve(doc);
+            Assert.NotEmpty(missing.RuntimeMessages(GH_RuntimeMessageLevel.Error));
+            Assert.Equal(false, PassOf(diff));
+            Assert.Null(diff.Run);
+            Assert.Empty(diff.FocusItems);
+            Assert.False(diff.Sources.Live);
+            Assert.False(diff.Watching);
+            Assert.Contains("B is connected but gets no model", string.Join(" ", diff.RuntimeMessages(GH_RuntimeMessageLevel.Error)));
+            Assert.Equal(VerdictTone.NoGate, diff.Verdict.Tone);
+            Assert.Equal("No result", diff.Verdict.Text);
+
+            // A connected to the failing Snapshot: the same, naming A.
+            diff.Params.Input[1].RemoveAllSources();
+            diff.Params.Input[0].RemoveAllSources();
+            Gh.Wire(missing.Params.Output[0], diff.Params.Input[0]);
+            Gh.Solve(doc);
+            Assert.Equal(false, PassOf(diff));
+            Assert.Null(diff.Run);
+            Assert.Contains("A is connected but gets no model", string.Join(" ", diff.RuntimeMessages(GH_RuntimeMessageLevel.Error)));
+        }
+        finally
+        {
+            RhinoDoc.ActiveDoc = previous;
+            rhino.Dispose();
+        }
+    });
+
+    /// <summary>
+    /// Sol's repro (3): with B the open document itself, both listeners (Model Diff's and its snapshot source's) end when
+    /// A is disconnected with the solver off, never start while the definition is unloaded (even when it is made to
+    /// solve), and a refresh that comes due while it is unloaded does nothing.
+    /// </summary>
+    [RhinoFact]
+    public void TheLiveWatchEndsWithTheResultAndNeverRunsWhileUnloaded() => host.Run(() =>
+    {
+        Gh.Load();
+        var pair = FixturePair.Create("r4-watch", BuildModel, _ => { });
+        var rhino = RhinoDoc.OpenHeadless(pair.A);
+        var previous = RhinoDoc.ActiveDoc;
+        RhinoDoc.ActiveDoc = rhino;
+        try
+        {
+            var (doc, diff, path) = Minimal(pair.A);
+            using var _doc = doc;
+            Gh.Solve(doc);
+            Assert.True(diff.Watching);
+            Assert.True(diff.Sources.Watching);
+
+            // The solver off, as Grasshopper's "Disable solver" leaves it.
+            GH_Document.EnableSolutions = false;
+            doc.Enabled = false;
+            try
+            {
+                diff.Params.Input[0].RemoveAllSources();
+                diff.Params.Input[0].ExpireSolution(true);
+                Assert.False(diff.Watching);
+                Assert.False(diff.Sources.Watching);
+            }
+            finally
+            {
+                doc.Enabled = true;
+                GH_Document.EnableSolutions = true;
+            }
+            Gh.Wire(path, diff.Params.Input[0]);
+            Gh.Solve(doc);
+            Assert.True(diff.Sources.Watching);
+
+            doc.Context = GH_DocumentContext.Unloaded;
+            Assert.False(diff.Sources.Watching);
+            Gh.Solve(doc); // forced, while unloaded
+            Assert.False(diff.Watching);
+            Assert.False(diff.Sources.Watching);
+            doc.Context = GH_DocumentContext.Loaded;
+            Assert.True(diff.Sources.Watching);
+
+            // A refresh asked for while loaded, coming due after the definition was unloaded: nothing.
+            int refreshes = diff.Sources.Refreshes;
+            long now = 0;
+            SnapshotSource.Clock = () => now;
+            Move(rhino, "wall", 10);
+            now = 10_000;
+            doc.Context = GH_DocumentContext.Unloaded;
+            Unrelated(doc);
+            Assert.Equal(refreshes, diff.Sources.Refreshes);
+        }
+        finally
+        {
+            SnapshotSource.Clock = () => Environment.TickCount64;
+            RhinoDoc.ActiveDoc = previous;
+            rhino.Dispose();
+        }
+    });
+
+    /// <summary>
+    /// Sol's repro (4): A is a .3dm path, and the file is overwritten while the result is held. An unrelated solution
+    /// must not reuse the result: first an ordinary overwrite, then one with the same length and the same timestamps,
+    /// which only the content shows.
+    /// </summary>
+    [RhinoFact]
+    public void AnOverwrittenFileIsNeverReusedByAnUnrelatedSolution() => host.Run(() =>
+    {
+        Gh.Load();
+        var pair = FixturePair.Create("r4-file", BuildModel, _ => { });
+        // Two revisions written the same way, the column moved 5 or 7 mm: the same length, other bytes.
+        var five = FixturePair.Create("r4-file-5", BuildModel, b => Model.Transform(b, "column", Transform.Translation(0, 0, 5)));
+        var seven = FixturePair.Create("r4-file-7", BuildModel, b => Model.Transform(b, "column", Transform.Translation(0, 0, 7)));
+        string folder = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), "dittohopper-tests", Guid.NewGuid().ToString("N"))).FullName;
+        try
+        {
+            string a = Path.Combine(folder, "A.3dm");
+            File.Copy(five.B, a);
+            using var doc = new GH_Document { Enabled = true };
+            var diff = Gh.Add<ModelDiffComponent>(doc);
+            Gh.Set<IGH_Goo>(diff.Params.Input[0], new GH_String(a));
+            Gh.Set<IGH_Goo>(diff.Params.Input[1], new GH_String(five.B));
+            Gh.Set(diff.Params.Input[4], new GH_String("Structure::*"));
+            Gh.Solve(doc);
+            Assert.Equal(true, PassOf(diff)); // A is B's copy
+
+            // 1. An ordinary overwrite: the column where it was.
+            File.Copy(pair.B, a, overwrite: true);
+            Unrelated(doc);
+            Assert.Equal(false, PassOf(diff));
+
+            // 2. Back to B's copy, then a same-length replacement with the timestamps put back.
+            File.Copy(five.B, a, overwrite: true);
+            Unrelated(doc);
+            Assert.Equal(true, PassOf(diff));
+            Assert.Equal(new FileInfo(seven.B).Length, new FileInfo(a).Length);
+            var written = File.GetLastWriteTimeUtc(a);
+            var created = File.GetCreationTimeUtc(a);
+            File.Copy(seven.B, a, overwrite: true);
+            File.SetCreationTimeUtc(a, created);
+            File.SetLastWriteTimeUtc(a, written);
+            Assert.Equal(written, File.GetLastWriteTimeUtc(a));
+            for (int i = 0; i < 100 && !FileVersions.IsDue(a); i++) Thread.Sleep(50); // the folder watcher's event
+            Unrelated(doc);
+            Assert.Equal(false, PassOf(diff)); // A's column is 2 mm off B's now
+            Assert.Contains(diff.Review!.Rows, r => r.Name == "C-01");
+        }
+        finally
+        {
+            Directory.Delete(folder, true);
+        }
+    });
+
+    /// <summary>
+    /// Sol's repro (5): the live refresh waits for a quiet period after the last edit, not the first. Two edits 300 ms
+    /// apart: 400 ms after the first, nothing is refreshed; 400 ms after the second, it is.
+    /// </summary>
+    [RhinoFact]
+    public void EachEditRestartsTheLiveRefreshsQuietPeriod() => host.Run(() =>
+    {
+        Gh.Load();
+        var pair = FixturePair.Create("r4-debounce", BuildModel, _ => { });
+        var rhino = RhinoDoc.OpenHeadless(pair.A);
+        var previous = RhinoDoc.ActiveDoc;
+        RhinoDoc.ActiveDoc = rhino;
+        long now = 0;
+        SnapshotSource.Clock = () => now;
+        try
+        {
+            var (doc, diff, _) = Minimal(pair.A); // no Gate: only the refresh can re-diff
+            using var _doc = doc;
+            Gh.Solve(doc);
+            int refreshes = diff.Sources.Refreshes, taken = diff.Sources.Taken;
+
+            Move(rhino, "wall", 10); // t = 0
+            now = 300;
+            Move(rhino, "wall", 10); // t = 300
+            now = 400;
+            Unrelated(doc); // 400 ms after the first edit, 100 ms after the last
+            Assert.Equal(refreshes, diff.Sources.Refreshes);
+            Assert.Equal(taken, diff.Sources.Taken);
+
+            now = 700;
+            Unrelated(doc); // the rescheduled check comes due
+            Unrelated(doc); // and the solution it expired the component for
+            Assert.Equal(refreshes + 1, diff.Sources.Refreshes);
+            Assert.Equal(taken + 1, diff.Sources.Taken);
+        }
+        finally
+        {
+            SnapshotSource.Clock = () => Environment.TickCount64;
+            RhinoDoc.ActiveDoc = previous;
+            rhino.Dispose();
+        }
+    });
+
+    /// <summary>Sol's repro (6): the Compact card's verdict has the gate's reasons as its tooltip.</summary>
+    [RhinoFact]
+    public void TheCompactVerdictShowsTheGatesReasons() => host.Run(() =>
+    {
+        Gh.Load();
+        var pair = Pair("r4-compact-tip");
+        var d = Solve(pair.A, pair.B, gate: "Structure::*");
+        using var doc = d.Doc;
+        d.Diff.SetCompact(true);
+        var attributes = (ReviewAttributes)d.Diff.Attributes;
+        attributes.ExpireLayout();
+        attributes.PerformLayout();
+        using (var bitmap = new Bitmap(800, 600))
+        using (var g = Graphics.FromImage(bitmap))
+        {
+            float scroll = 0;
+            attributes.Panel.Paint(g, attributes.Body, d.Diff.View, ref scroll, null, 1);
+        }
+        var verdict = attributes.Panel.Hits.Single(h => h.Part == ReviewPanel.Part.Verdict);
+        var at = new PointF(verdict.Rect.X + verdict.Rect.Width / 2, verdict.Rect.Y + verdict.Rect.Height / 2);
+        Assert.True(attributes.IsTooltipRegion(at));
+        var tip = Tooltip();
+        attributes.SetupTooltip(at, tip);
+        Assert.StartsWith("FAIL", tip.Title);
+        Assert.Contains(d.Diff.Review!.Gate!.Why[0], tip.Text);
     });
 
     private static void Move(RhinoDoc doc, string truth, double dx)

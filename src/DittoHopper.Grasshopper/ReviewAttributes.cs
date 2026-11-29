@@ -10,7 +10,7 @@ using Part = DittoHopper.Grasshopper.ReviewPanel.Part;
 namespace DittoHopper.Grasshopper;
 
 /// <summary>
-/// The Review component on the canvas. There is no component capsule: the panel card (<see cref="ReviewPanel"/>) is
+/// Model Diff on the canvas. There is no component capsule: the panel card (<see cref="ReviewPanel"/>) is
 /// the whole component and its <see cref="GH_Attributes{T}.Bounds"/>. Grips sit on the card's edges, inputs left and
 /// outputs right, near the top; their names are drawn outside the card, just above each grip's line so a wire doesn't
 /// strike through them. The card's border shows the state GH's capsule would: selected, warning, error; a disabled
@@ -150,6 +150,19 @@ public sealed class ReviewAttributes(ModelDiffComponent owner) : GH_ComponentAtt
             message ? string.Join(" · ", c.RuntimeMessages(level)) : null, level == GH_RuntimeMessageLevel.Error, c.Hidden);
     }
 
+    private static System.Drawing.Drawing2D.GraphicsPath RoundedRect(RectangleF r, float radius)
+    {
+        var path = new System.Drawing.Drawing2D.GraphicsPath();
+        float d = Math.Min(2 * radius, Math.Min(r.Width, r.Height));
+        if (d <= 0) { path.AddRectangle(r); return path; }
+        path.AddArc(r.X, r.Y, d, d, 180, 90);
+        path.AddArc(r.Right - d, r.Y, d, d, 270, 90);
+        path.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
+        path.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
+        path.CloseFigure();
+        return path;
+    }
+
     /// <summary>
     /// The grips on the card's edges and, unless zoomed out, the parameter names outside it: right-aligned to the left
     /// of an input grip, left-aligned to the right of an output grip, sitting just above the grip's line.
@@ -164,6 +177,7 @@ public sealed class ReviewAttributes(ModelDiffComponent owner) : GH_ComponentAtt
             using var fill = new SolidBrush(Color.White);
             using var edge = new Pen(Color.FromArgb(60, 60, 60), 1);
             using var ink = new SolidBrush(Owner.Locked ? Color.FromArgb(150, 150, 150) : Color.FromArgb(55, 58, 64));
+            using var back = new SolidBrush(Color.FromArgb(235, GH_Skin.canvas_back));
             var font = NameFont;
             float height = font.GetHeight(g);
             foreach (var (p, input) in Owner.Params.Input.Select(p => (p, true)).Concat(Owner.Params.Output.Select(p => (p, false))))
@@ -176,6 +190,9 @@ public sealed class ReviewAttributes(ModelDiffComponent owner) : GH_ComponentAtt
                 if (!names) continue;
                 float width = g.MeasureString(p.NickName, font).Width;
                 float x = input ? at.X - NameGap - width + 2 : at.X + NameGap - 2;
+                // A pill in the canvas colour behind the name, so a wire passing under it doesn't strike it through.
+                using (var pill = RoundedRect(new RectangleF(x - 1, at.Y - height - 0.5f, width - 1, height), height / 2))
+                    g.FillPath(back, pill);
                 g.DrawString(p.NickName, font, ink, x, at.Y - height - 0.5f);
             }
         }

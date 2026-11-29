@@ -59,21 +59,26 @@ public static class DocumentChanges
     public static long Count(RhinoDoc doc) => counts.GetValueOrDefault(doc.RuntimeSerialNumber);
 
     /// <summary>
-    /// Every document's change count and which documents have closed, as of now: what a solution captures when it
-    /// starts, so it can judge a live snapshot against the model as it was then, whatever changes during it.
+    /// Every document's change count, which documents are open (headless ones included) and which have closed, as of
+    /// now: what a solution captures when it starts, so it can judge a live snapshot against the model as it was then,
+    /// whatever changes during it.
     /// </summary>
-    public static Moment Capture() => new(new Dictionary<uint, long>(counts), new HashSet<uint>(closed));
+    public static Moment Capture() => new(
+        new Dictionary<uint, long>(counts), new HashSet<uint>(closed),
+        new HashSet<uint>(RhinoDoc.OpenDocuments(true).Select(d => d.RuntimeSerialNumber)));
 
-    /// <summary>The documents' change counts and closes at one moment (<see cref="Capture"/>).</summary>
-    public sealed class Moment(IReadOnlyDictionary<uint, long> counts, IReadOnlySet<uint> closed)
+    /// <summary>The documents' change counts, opens and closes at one moment (<see cref="Capture"/>).</summary>
+    public sealed class Moment(IReadOnlyDictionary<uint, long> counts, IReadOnlySet<uint> closed, IReadOnlySet<uint> open)
     {
         /// <summary>
-        /// True when a live snapshot of document <paramref name="serial"/>, taken at <paramref name="version"/>, no
-        /// longer described that document at this moment: it had changed since, or it had closed (noticed or not: a
-        /// document disposed without a close event is gone too).
+        /// True when a live snapshot of document <paramref name="serial"/>, taken at <paramref name="version"/>, doesn't
+        /// describe that document as it was at this moment: the document was closed or not open then (a document
+        /// disposed without a close event isn't open either), or the snapshot was taken at another change count, before
+        /// later edits or after edits made since this moment. Judged from this record alone, never by looking the
+        /// document up now, so a document that goes away after this moment doesn't change the answer.
         /// </summary>
         public bool Outdates(uint serial, long version) =>
-            closed.Contains(serial) || RhinoDoc.FromRuntimeSerialNumber(serial) is null || counts.GetValueOrDefault(serial) > version;
+            closed.Contains(serial) || !open.Contains(serial) || counts.GetValueOrDefault(serial) != version;
     }
 
     /// <summary>Records the settings a snapshot read, so a later properties change is compared with them.</summary>

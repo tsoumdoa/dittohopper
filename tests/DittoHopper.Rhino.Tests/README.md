@@ -53,7 +53,11 @@ watch ending with A (also with the solver off) and staying off while unloaded; a
 Diff in the same solution never changing what a downstream reader gets in that solution; only the card (and the
 names' own boxes) picking the component; the diff computed again only for new snapshots or settings (a Scope only
 re-flags, a Gate only re-checks, panel work never diffs: counted); a path in A with B empty diffing the open document
-live; and Compact. Headless documents raise no `RhinoDoc` events, so those tests count a change themselves
+live; Compact; and Sol's round 4 repros: an edit during the solution before a live B is read, a document switch
+before the refresh, and a held B disposed mid-solution, each judged against the solution start; a connected input
+with no model being an error, not the open document; the live watches ending with A and never running while
+unloaded; an overwritten file (also one with the same length and timestamps) never reused; the refresh waiting for a
+pause after the last edit; and the Compact verdict's tooltip. Headless documents raise no `RhinoDoc` events, so those tests count a change themselves
 (`DocumentChanges.Note`); the screenshot run checks the real events.
 
 `PanelPerformanceTests` always runs: it paints a 5,000-row review without Rhino and bounds the cost of a warm repaint

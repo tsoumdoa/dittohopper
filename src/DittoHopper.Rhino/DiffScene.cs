@@ -7,7 +7,7 @@ namespace DittoHopper.Rhino;
 
 /// <summary>
 /// A diff as things to draw in the status colours, both sides converted to the viewport document's units (A's when
-/// there is no document): what Diff Preview and the Review component's preview draw.
+/// there is no document): what Diff Preview and Model Diff's preview draw.
 /// Ownership: items point at the snapshots' geometry and are drawn through a model transform
 /// (units, block placement); the only geometry created here is a Brep per extrusion. Nothing is disposed: dropping the
 /// items lets the GC release it.
@@ -75,7 +75,7 @@ public static class DiffScene
     }
 
     /// <summary>
-    /// The objects of one review row, for the Review component's focus: B's objects in <paramref name="status"/>, A's
+    /// The objects of one review row, for Model Diff's focused row: B's objects in <paramref name="status"/>, A's
     /// objects only in A as <see cref="Status.Removed"/> and, with <paramref name="ghost"/>, A's version of a matched
     /// object as <see cref="Status.Previous"/>. In the document's units, as <see cref="Build"/>.
     /// </summary>

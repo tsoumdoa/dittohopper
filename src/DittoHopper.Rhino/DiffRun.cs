@@ -5,7 +5,7 @@ namespace DittoHopper.Rhino;
 
 /// <summary>
 /// One diff with the two Rhino snapshots it came from: <see cref="DiffIndex"/>'s lookups, plus the geometry the
-/// Grasshopper outputs, Diff Preview and the Review component draw. Immutable.
+/// Grasshopper outputs, Diff Preview and Model Diff's preview draw. Immutable.
 /// </summary>
 public sealed class DiffRun(DiffResult result, RhinoSnapshot a, RhinoSnapshot b) : DiffIndex(result, a.Model, b.Model)
 {
