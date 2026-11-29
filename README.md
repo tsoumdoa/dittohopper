@@ -79,7 +79,11 @@ version as a dashed ghost. Diff Preview still colours everything. There is no te
 
 When B is the open document and you edit it, the diff is **stale** until it runs again: the panel says
 "Model changed since this diff" and Pass is false. Pass always describes the model as it was when the
-solution that computed it started.
+solution that computed it started; a diff that could only see a later model (a component edited the
+model during the solution) is stale too, and the next solution diffs again. B is the open document only
+when nothing is connected to it: a connected B that brings no model (a Snapshot of a missing file) is an
+error. A `.3dm` path is read again when the file changes, even when it is replaced by one of the same
+size and date.
 
 ## Components
 

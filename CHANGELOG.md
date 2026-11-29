@@ -60,5 +60,15 @@
   footer show "7 changes · 2 need a look"; Compact shows the verdict and the counts. Core's `PanelState` keeps the
   chips, tab and focus; the saved state is format 3, and an older format's ticks are ignored on read. The tick
   design is kept in design.md's "Later: approval / sign-off review" note (commit 165a13d).
+- Review fixes, round 4: Pass is judged against the solution start's record of each document's change count, which
+  documents were open and which one was the open one, so an edit made during the solution before a live B is read,
+  a document switch, or a held B's document disposed mid-solution never gives a verdict the start's model wouldn't
+  (the result is STALE, and a follow-up solution diffs again). A connected A or B with no model is an error naming
+  it, never a fallback to the open document. The document watches end when A clears (also with the solver off) and
+  never start while the definition is unloaded; pending refreshes check again before acting. Files are versioned by
+  a content hash (`FileVersions`, hashed only when a check is due), and the solution-start check expires a result
+  whose file changed. The live refresh waits for a 400 ms pause after the last edit, not the first. The Compact
+  card's verdict has the gate's reasons as its tooltip, and the names outside the card sit on a canvas-coloured
+  pill so wires don't strike them through.
 - Privacy: a plain test checks that the shipped assemblies reference no networking, never read the user's or
   machine's name and start no process. The README says DittoHopper works offline with no telemetry.
