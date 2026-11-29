@@ -36,8 +36,8 @@ public sealed class SnapshotSource(GH_Component owner) : FileWatch.IConsumer
     private uint? liveDoc, savedDoc;
     private bool watching, tracking, refreshScheduled;
     private long lastEdit;
-    /// <summary>The files the last solve read, at the version it read.</summary>
-    private readonly Dictionary<string, FileVersion> files = new(StringComparer.OrdinalIgnoreCase);
+    /// <summary>The files the last solve read (or tried to: null for a missing file), at the version it saw.</summary>
+    private readonly Dictionary<string, FileVersion?> files = new(StringComparer.OrdinalIgnoreCase);
     /// <summary>The same files' versions as of the current solution's start (<see cref="Preflight"/>).</summary>
     private Dictionary<string, FileVersion?> atStart = new(StringComparer.OrdinalIgnoreCase);
 
@@ -160,7 +160,12 @@ public sealed class SnapshotSource(GH_Component owner) : FileWatch.IConsumer
     private RhinoSnapshot FromFile(string path, string? label)
     {
         var file = new FileInfo(path);
-        if (FileVersion.Of(file.FullName) is not { } version) throw new IOException($"File not found: {path}");
+        if (FileVersion.Of(file.FullName) is not { } version)
+        {
+            // Still watched and checked: when the file comes back, the next solution reads it.
+            files[file.FullName] = null;
+            throw new IOException($"File not found: {path}");
+        }
         if (atStart.TryGetValue(file.FullName, out var start) && start != version) StaleRead = true;
         files[file.FullName] = version;
         string key = $"file:{file.FullName.ToUpperInvariant()}:{version.Length}:{version.WrittenTicks}:{label}";
@@ -306,6 +311,13 @@ public sealed class SnapshotSource(GH_Component owner) : FileWatch.IConsumer
     });
 
     private bool CanRefresh() => (watching || tracking) && !owner.Locked && InContext();
+
+    /// <summary>The owner moved to another definition (pasted): a refresh pending in the old one is dropped there.</summary>
+    public void Moved()
+    {
+        refreshScheduled = false;
+        atStart = new(StringComparer.OrdinalIgnoreCase);
+    }
 
     public void Removed()
     {

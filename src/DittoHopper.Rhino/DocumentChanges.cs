@@ -128,9 +128,28 @@ public static class DocumentChanges
     /// now: what a solution captures when it starts, so it can judge a live snapshot against the model as it was then,
     /// whatever changes during it.
     /// </summary>
-    public static Moment Capture() => new(
-        new Dictionary<uint, long>(counts), new HashSet<uint>(closed),
-        new HashSet<uint>(RhinoDoc.OpenDocuments(true).Select(d => d.RuntimeSerialNumber)));
+    public static Moment Capture()
+    {
+        var open = new HashSet<uint>(RhinoDoc.OpenDocuments(true).Select(d => d.RuntimeSerialNumber));
+        Prune(open);
+        return new(new Dictionary<uint, long>(counts), new HashSet<uint>(closed), open);
+    }
+
+    /// <summary>
+    /// Forgets documents that are no longer open: their counts, settings and close markers. A document whose close is
+    /// in progress is still open, so its marker stays until it is gone; once gone, "not open" says the same. So the
+    /// history, and the cost of a capture, follow the open documents, not the session.
+    /// </summary>
+    private static void Prune(IReadOnlySet<uint> open)
+    {
+        foreach (var sn in counts.Keys.Where(k => !open.Contains(k)).ToList()) counts.Remove(sn);
+        foreach (var sn in settings.Keys.Where(k => !open.Contains(k)).ToList()) settings.Remove(sn);
+        closed.RemoveWhere(k => !open.Contains(k));
+    }
+
+    /// <summary>True while anything is recorded for the document: for tests of the pruning.</summary>
+    internal static bool Knows(uint serialNumber) =>
+        counts.ContainsKey(serialNumber) || settings.ContainsKey(serialNumber) || closed.Contains(serialNumber);
 
     /// <summary>The documents' change counts, opens and closes at one moment (<see cref="Capture"/>).</summary>
     public sealed class Moment(IReadOnlyDictionary<uint, long> counts, IReadOnlySet<uint> closed, IReadOnlySet<uint> open)
@@ -169,7 +188,10 @@ public static class DocumentChanges
         Closed?.Invoke(doc);
     }
 
-    /// <summary>True once the document with this runtime serial number has closed (serial numbers are never reused).</summary>
+    /// <summary>
+    /// True once the document with this runtime serial number has closed, while it still exists (serial numbers are never
+    /// reused). Once the document is gone the marker is pruned; it is then not found by its serial number at all.
+    /// </summary>
     public static bool IsClosed(uint serialNumber) => closed.Contains(serialNumber);
 
     private static (string, double, double) Read(RhinoDoc doc) =>

@@ -60,7 +60,10 @@ unloaded; an overwritten file never reused; the refresh waiting for a
 pause after the last edit; and the Compact verdict's tooltip; and round 5's: an edit in the first live solution counted from a cold
 start, a file read through a Snapshot checked like a path, a file changed between the solution start and its read
 being stale, folder watchers shared and released (and retired by an error), and the card turning STALE when another
-document becomes the open one. Headless documents raise no `RhinoDoc` events, so those tests count a change themselves
+document becomes the open one; and round 6's: a pasted Model Diff (through `MergeDocument`) judging its first
+solution as of its start, an undone delete and an opened file keeping the start record, a Snapshot's stale read
+making Model Diff stale, and a deleted file read again when it comes back. `DocumentChangesTests` checks that a
+document that is gone is forgotten. Headless documents raise no `RhinoDoc` events, so those tests count a change themselves
 (`DocumentChanges.Note`); the screenshot run checks the real events.
 
 `PanelPerformanceTests` always runs: it paints a 5,000-row review without Rhino and bounds the cost of a warm repaint

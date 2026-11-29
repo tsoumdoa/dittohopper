@@ -72,12 +72,7 @@ public static class FileWatch
     /// <summary>Stops watching anything for <paramref name="consumer"/>.</summary>
     public static void Untrack(IConsumer consumer) => Track(consumer, []);
 
-    /// <summary>How many folder watchers exist, and whether a folder has one: for tests.</summary>
-    internal static int Watchers
-    {
-        get { lock (gate) return folders.Values.Count(f => f.Watcher is not null); }
-    }
-
+    /// <summary>A folder's watcher, if it has one: for tests.</summary>
     internal static FileSystemWatcher? WatcherOf(string folder)
     {
         lock (gate) return folders.TryGetValue(folder, out var f) ? f.Watcher : null;

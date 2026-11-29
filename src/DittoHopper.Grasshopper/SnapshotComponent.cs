@@ -87,7 +87,9 @@ public sealed class SnapshotComponent : DittoComponent
             if (snapshot.Model.Objects.Count == 0)
                 AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, $"No objects on layers matching {glob}.");
         }
-        da.SetData(0, new SnapshotGoo(snapshot));
+        // A file that changed during this solution before it was read: the snapshot says so, so Model Diff downstream
+        // treats its result as stale until the follow-up re-read.
+        da.SetData(0, new SnapshotGoo(snapshot) { StaleRead = source.StaleRead });
     }
 
     protected override void AfterSolveInstance()
@@ -109,26 +111,24 @@ public sealed class SnapshotComponent : DittoComponent
 
     private bool followUp;
 
-    public override void AddedToDocument(GH_Document document)
-    {
-        document.SolutionStart += OnSolutionStart;
-        base.AddedToDocument(document);
-    }
-
     /// <summary>
     /// The top-level solution start: if the file this component read has changed on disk since (its length or last write
     /// time), expire it and its downstream now, so this solution reads the new version before anything uses the old one.
     /// The folder watcher does the same between solutions; this catches a missed or late event.
     /// </summary>
-    private void OnSolutionStart(object sender, GH_SolutionEventArgs e)
+    protected override void SolutionStarted(GH_Document document)
     {
-        if (sender is not GH_Document doc || doc.SolutionState == GH_ProcessStep.Process || !ReferenceEquals(OnPingDocument(), doc)) return;
         if (source.Preflight() && !Locked) ExpireSolution(false);
+    }
+
+    protected override void DocumentMoved()
+    {
+        followUp = false;
+        source.Moved();
     }
 
     public override void RemovedFromDocument(GH_Document document)
     {
-        document.SolutionStart -= OnSolutionStart;
         source.Removed();
         base.RemovedFromDocument(document);
     }

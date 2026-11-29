@@ -156,6 +156,9 @@ public sealed class ModelDiffComponent : DittoComponent
     /// </summary>
     private bool StaleAtStart(DiffRun run)
     {
+        // A live B in a solution with no start record for this component (it was just pasted, say): the model as of the
+        // start is unknown, so the result fails closed.
+        if (liveB && !InRecordedSolution) return true;
         if (start is not { } moment) return run.BOutOfDate || run.BDocumentClosed;
         if (liveB && run.B.DocumentSerialNumber != startOpen) return true;
         return run.B.DocumentSerialNumber is uint sn && run.B.DocumentVersion is long v && moment.Outdates(sn, v);
@@ -169,6 +172,12 @@ public sealed class ModelDiffComponent : DittoComponent
 
     /// <summary>B was the open document itself (nothing connected to B) in the last solve.</summary>
     private bool liveB;
+
+    /// <summary>An input snapshot was read from a file that changed during its solution (<see cref="SnapshotGoo.StaleRead"/>).</summary>
+    private bool inputStale;
+
+    /// <summary>Follow-ups asked for in a row because a solution had no start record: one is tried, then it stays STALE.</summary>
+    private int unrecordedFollowUps;
 
     /// <summary>The last solve's diff was already stale against its own solution's start (an edit during the solution).</summary>
     private bool staleAtSolve;
@@ -279,6 +288,7 @@ public sealed class ModelDiffComponent : DittoComponent
         }
         Forget();
         liveB = false;
+        inputStale = false;
         var gate = new LayerPatterns(Texts(da, 4));
         // A with nothing connected or stored: nothing to diff, and no verdict.
         if (Params.Input[0].SourceCount == 0 && Params.Input[0].VolatileDataCount == 0)
@@ -344,11 +354,15 @@ public sealed class ModelDiffComponent : DittoComponent
             BuildFocus(run, focus, doc);
         }
         // Pass as of the start of this solution: a model edited since, or during it before B was read, is never a pass.
-        staleAtSolve = StaleAtStart(run) || sources.StaleRead;
+        staleAtSolve = StaleAtStart(run) || sources.StaleRead || inputStale;
         lastPass = State.Verdict(staleAtSolve).Pass is true;
-        // A live B read after an edit made during this solution, or a file read after it changed during it: the next
-        // solution, with a start that includes the change, reads it again.
-        if (staleAtSolve && (liveB || sources.StaleRead) && OnPingDocument() is { } owner) FollowUp(owner);
+        // A live B read after an edit made during this solution, a file read after it changed during it, or a solution
+        // with no start record: the next solution, with a start that includes the change, reads it again. (A stale input
+        // snapshot is re-read by the Snapshot that made it.) Without a start record, one follow-up is tried, not more.
+        bool unrecorded = liveB && !InRecordedSolution;
+        unrecordedFollowUps = unrecorded ? unrecordedFollowUps + 1 : 0;
+        if (staleAtSolve && (liveB || sources.StaleRead) && (!unrecorded || unrecordedFollowUps <= 1) && OnPingDocument() is { } owner)
+            FollowUp(owner);
         if (review.Gate is not null) da.SetData(3, lastPass);
         Message = review.Gate is null ? null : lastPass ? "Pass" : "Fail";
     }
@@ -375,7 +389,11 @@ public sealed class ModelDiffComponent : DittoComponent
                 : $"{name} holds no model: give it a Snapshot or the path of a .3dm file.");
             return null;
         }
-        if (Unwrap<RhinoSnapshot>(goo) is { } snapshot) return snapshot;
+        if (Unwrap<RhinoSnapshot>(goo) is { } snapshot)
+        {
+            if (goo is SnapshotGoo { StaleRead: true }) inputStale = true;
+            return snapshot;
+        }
         if (goo is GH_String text || (goo.ScriptVariable() is string))
             return sources.File(goo is GH_String s ? s.Value : (string)goo.ScriptVariable(), out _);
         AddRuntimeMessage(GH_RuntimeMessageLevel.Error, $"{name} needs a Snapshot or the path of a .3dm file, not {goo.TypeName}.");
@@ -574,9 +592,13 @@ public sealed class ModelDiffComponent : DittoComponent
     /// <summary>Another document is the open one: a live B's card turns STALE at once (it reads it live), and a True Pass expires.</summary>
     private void OnActiveDocumentChanged(object? sender, DocumentEventArgs e)
     {
+        SwitchesHeard++;
         global::Grasshopper.Instances.InvalidateCanvas();
         ExpireIfStale();
     }
+
+    /// <summary>How many active-document switches this component reacted to: for tests.</summary>
+    internal int SwitchesHeard { get; private set; }
 
     /// <summary>
     /// B's document changed or closed after the diff: redraw the panel (it reads <see cref="Stale"/> live) and expire
@@ -643,12 +665,6 @@ public sealed class ModelDiffComponent : DittoComponent
 
     private static bool Solving(GH_Document doc) => doc.SolutionState == GH_ProcessStep.Process;
 
-    public override void AddedToDocument(GH_Document document)
-    {
-        document.SolutionStart += OnSolutionStart;
-        base.AddedToDocument(document);
-    }
-
     /// <summary>
     /// The top-level solution start, before any object is computed: capture the documents' state that Pass is judged
     /// against in this solution, and preflight the cached result. If a True Pass describes a model that has changed or
@@ -656,19 +672,29 @@ public sealed class ModelDiffComponent : DittoComponent
     /// that a live B reads, or a file A or B read has another version now, expire this component and its downstream,
     /// so this very solution recomputes before anything reads it. Never during a solution in progress.
     /// </summary>
-    private void OnSolutionStart(object sender, GH_SolutionEventArgs e)
+    protected override void SolutionStarted(GH_Document document)
     {
-        if (sender is not GH_Document doc || Solving(doc) || !ReferenceEquals(OnPingDocument(), doc)) return;
         start = DocumentChanges.Capture();
         startOpen = SnapshotSource.OpenDocument(this)?.RuntimeSerialNumber;
         bool filesChanged = sources.Preflight();
-        if (Locked || Run is not { } run) return;
-        if ((lastPass && StaleAtStart(run)) || filesChanged) ExpireSolution(false);
+        if (Locked) return;
+        // A file read last time changed (or came back): even with no result shown, so a missing file is read again.
+        if (filesChanged || (lastPass && Run is { } run && StaleAtStart(run))) ExpireSolution(false);
+    }
+
+    /// <summary>Pasted into another definition: the old one's solution-start record and pending callbacks don't apply.</summary>
+    protected override void DocumentMoved()
+    {
+        start = null;
+        startOpen = null;
+        expiryPending = followUpPending = false;
+        unrecordedFollowUps = 0;
+        sources.Moved();
+        Watch(Run);
     }
 
     public override void RemovedFromDocument(GH_Document document)
     {
-        document.SolutionStart -= OnSolutionStart;
         Watch(null);
         sources.Removed();
         matched = null;

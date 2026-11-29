@@ -906,9 +906,9 @@ public sealed class ModelDiffPanelTests(RhinoHost host, ITestOutputHelper output
     }
 
     /// <summary>Model Diff in the minimal setup: a .3dm path in A (a text parameter, as a Panel would feed it), B empty.</summary>
-    private static (GH_Document Doc, ModelDiffComponent Diff, global::Grasshopper.Kernel.Parameters.Param_String APath) Minimal(string a, string? gate = null)
+    private static (GH_Document Doc, ModelDiffComponent Diff, global::Grasshopper.Kernel.Parameters.Param_String APath) Minimal(string a, string? gate = null, GH_Document? into = null)
     {
-        var doc = new GH_Document { Enabled = true };
+        var doc = into ?? new GH_Document { Enabled = true };
         var diff = Gh.Add<ModelDiffComponent>(doc);
         var path = new global::Grasshopper.Kernel.Parameters.Param_String();
         path.CreateAttributes();
@@ -1695,16 +1695,209 @@ public sealed class ModelDiffPanelTests(RhinoHost host, ITestOutputHelper output
             Gh.Solve(doc);
             Assert.Equal(VerdictTone.Pass, diff.Verdict.Tone);
 
+            int heard = diff.SwitchesHeard;
             RhinoDoc.ActiveDoc = other;
+            // Headless, setting the active document raises nothing: raise ActiveDocumentChanged as Rhino's native
+            // callback does, which reaches only the handlers subscribed to it.
+            typeof(RhinoDoc).GetMethod("OnSetActiveDocument", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!
+                .Invoke(null, [other.RuntimeSerialNumber]);
             Assert.True(diff.Stale);
             Assert.Equal(VerdictTone.Stale, diff.Verdict.Tone);
             Assert.Equal(false, diff.Verdict.Pass);
+            // The switch was heard (Rhino's ActiveDocumentChanged): the card is redrawn and the True Pass expired now.
+            Assert.True(diff.SwitchesHeard > heard, "the active-document switch was not heard");
+            Assert.Equal(GH_SolutionPhase.Blank, diff.Phase);
         }
         finally
         {
             RhinoDoc.ActiveDoc = previous;
             other.Dispose();
             rhino.Dispose();
+        }
+    });
+
+    // ---- Sol round 6 ----
+
+    /// <summary>
+    /// Sol's repro (1): Model Diff (B empty) and an upstream editor, pasted into a definition the way Grasshopper pastes:
+    /// built in a temporary definition, then moved with <see cref="GH_Document.MergeDocument(GH_Document)"/>. In the
+    /// pasted components' first solution the editor moves the wall back to match A: as of that solution's start the wall
+    /// was moved, so no PASS. The components must listen to their new definition: the follow-up solution, which has a
+    /// start record, then passes.
+    /// </summary>
+    [RhinoFact]
+    public void APastedModelDiffJudgesItsFirstSolutionAsOfItsStart() => host.Run(() =>
+    {
+        Gh.Load();
+        var pair = FixturePair.Create("r6-paste", BuildModel, _ => { });
+        var rhino = RhinoDoc.OpenHeadless(pair.A);
+        var previous = RhinoDoc.ActiveDoc;
+        RhinoDoc.ActiveDoc = rhino;
+        try
+        {
+            Move(rhino, "wall", 500);
+            var clipboard = new GH_Document();
+            var (_, diff, _) = Minimal(pair.A, into: clipboard);
+            var editor = Editor(clipboard, diff, rhino);
+            editor.Truth = "wall";
+            editor.Dx = -500;
+            editor.Gate = "Walls";
+            editor.Edits = 1;
+
+            using var doc = new GH_Document { Enabled = true };
+            Assert.True(doc.MergeDocument(clipboard));
+            Assert.Same(doc, diff.OnPingDocument());
+            Gh.Solve(doc); // the pasted components' first solution
+            Assert.Equal(false, PassOf(diff));
+            Assert.True(diff.Stale);
+
+            editor.Edits = 0;
+            Unrelated(doc); // the follow-up, with a start record in the new definition
+            Assert.Equal(true, PassOf(diff));
+            Assert.False(diff.Stale);
+        }
+        finally
+        {
+            RhinoDoc.ActiveDoc = previous;
+            rhino.Dispose();
+        }
+    });
+
+    /// <summary>
+    /// The other ways into a definition keep the start record: a deleted Model Diff brought back (as undo does, by
+    /// adding the same object again), and a definition saved and opened. With B empty, a solution without a record
+    /// would fail closed (STALE); these pass.
+    /// </summary>
+    [RhinoFact]
+    public void UndoOfADeleteAndOpeningAFileKeepTheStartRecord() => host.Run(() =>
+    {
+        Gh.Load();
+        Gh.Register();
+        var pair = FixturePair.Create("r6-lifecycle", BuildModel, _ => { });
+        var rhino = RhinoDoc.OpenHeadless(pair.A);
+        var previous = RhinoDoc.ActiveDoc;
+        RhinoDoc.ActiveDoc = rhino;
+        string folder = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), "dittohopper-tests", Guid.NewGuid().ToString("N"))).FullName;
+        try
+        {
+            var (doc, diff, _) = Minimal(pair.A, gate: "Structure::*");
+            Gh.Solve(doc);
+            Assert.Equal(true, PassOf(diff));
+
+            // Delete, then undo: the same object added back.
+            doc.RemoveObject(diff, false);
+            doc.AddObject(diff, false);
+            Gh.Wire(doc.Objects.OfType<global::Grasshopper.Kernel.Parameters.Param_String>().Single(), diff.Params.Input[0]);
+            Gh.Solve(doc);
+            Assert.Equal(true, PassOf(diff));
+            Assert.False(diff.Stale);
+
+            // Save and open.
+            string path = Path.Combine(folder, "live.gh");
+            var archive = new GH_Archive();
+            Assert.True(archive.AppendObject(doc, "Definition"));
+            Assert.True(archive.WriteToFile(path, true, false));
+            doc.Dispose();
+            var opened = new GH_Archive();
+            Assert.True(opened.ReadFromFile(path));
+            using var reopened = new GH_Document { Enabled = true };
+            Assert.True(opened.ExtractObject(reopened, "Definition"));
+            Gh.Solve(reopened);
+            var again = reopened.Objects.OfType<ModelDiffComponent>().Single();
+            Assert.Equal(true, PassOf(again));
+            Assert.False(again.Stale);
+        }
+        finally
+        {
+            RhinoDoc.ActiveDoc = previous;
+            rhino.Dispose();
+            Directory.Delete(folder, true);
+        }
+    });
+
+    /// <summary>
+    /// Sol's repro (2): a Snapshot of a file that changed during the solution, before the Snapshot read it (written by a
+    /// component upstream), wired into Model Diff's A. The stale read travels on the snapshot: Model Diff is STALE with
+    /// Pass False, and the Snapshot's follow-up re-read clears it.
+    /// </summary>
+    [RhinoFact]
+    public void AStaleReadInASnapshotMakesModelDiffStale() => host.Run(() =>
+    {
+        Gh.Load();
+        var pair = FixturePair.Create("r6-snap-stale", BuildModel, _ => { });
+        var five = FixturePair.Create("r6-snap-stale-5", BuildModel, b => Model.Transform(b, "column", Transform.Translation(0, 0, 5)));
+        string folder = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), "dittohopper-tests", Guid.NewGuid().ToString("N"))).FullName;
+        try
+        {
+            string a = Path.Combine(folder, "A.3dm");
+            File.Copy(pair.B, a);
+            using var doc = new GH_Document { Enabled = true };
+            var writer = new FileWriter { Target = a };
+            writer.CreateAttributes();
+            doc.AddObject(writer, false);
+            var snap = Gh.Add<SnapshotComponent>(doc);
+            Gh.Wire(writer.Params.Output[0], snap.Params.Input[0]);
+            var diff = Gh.Add<ModelDiffComponent>(doc);
+            Gh.Wire(snap.Params.Output[0], diff.Params.Input[0]);
+            Gh.Set<IGH_Goo>(diff.Params.Input[1], new GH_String(five.B));
+            Gh.Set(diff.Params.Input[4], new GH_String("Structure::*"));
+            Gh.Solve(doc);
+            Assert.Equal(false, PassOf(diff)); // the column moved 5 mm in B
+
+            writer.Source = five.B; // A becomes B's copy, during the next solution, before the Snapshot reads it
+            writer.ExpireSolution(false);
+            Unrelated(doc);
+            Assert.True(((SnapshotGoo)Assert.Single(Gh.Out(snap, 0))).StaleRead);
+            Assert.True(diff.Stale);
+            Assert.Equal(false, PassOf(diff));
+
+            Unrelated(doc); // the Snapshot's follow-up re-read
+            Assert.False(((SnapshotGoo)Assert.Single(Gh.Out(snap, 0))).StaleRead);
+            Assert.False(diff.Stale);
+            Assert.Equal(true, PassOf(diff));
+        }
+        finally
+        {
+            Directory.Delete(folder, true);
+        }
+    });
+
+    /// <summary>
+    /// Sol's repro (3): A's file is deleted, so Model Diff errors; then the file comes back. The missing path is still
+    /// watched and checked, so the next solution reads it again.
+    /// </summary>
+    [RhinoFact]
+    public void ADeletedFileIsReadAgainWhenItComesBack() => host.Run(() =>
+    {
+        Gh.Load();
+        var five = FixturePair.Create("r6-deleted", BuildModel, b => Model.Transform(b, "column", Transform.Translation(0, 0, 5)));
+        string folder = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), "dittohopper-tests", Guid.NewGuid().ToString("N"))).FullName;
+        try
+        {
+            string a = Path.Combine(folder, "A.3dm");
+            File.Copy(five.B, a);
+            using var doc = new GH_Document { Enabled = true };
+            var diff = Gh.Add<ModelDiffComponent>(doc);
+            Gh.Set<IGH_Goo>(diff.Params.Input[0], new GH_String(a));
+            Gh.Set<IGH_Goo>(diff.Params.Input[1], new GH_String(five.B));
+            Gh.Set(diff.Params.Input[4], new GH_String("Structure::*"));
+            Gh.Solve(doc);
+            Assert.Equal(true, PassOf(diff));
+
+            File.Delete(a);
+            Unrelated(doc);
+            Assert.Null(diff.Run);
+            Assert.Contains("File not found", string.Join(" ", diff.RuntimeMessages(GH_RuntimeMessageLevel.Error)));
+            Assert.NotNull(FileWatch.WatcherOf(folder)); // still watched while missing
+
+            File.Copy(five.B, a);
+            Unrelated(doc);
+            Assert.NotNull(diff.Run);
+            Assert.Equal(true, PassOf(diff));
+        }
+        finally
+        {
+            Directory.Delete(folder, true);
         }
     });
 
