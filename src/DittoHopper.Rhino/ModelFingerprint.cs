@@ -293,6 +293,7 @@ public static class ModelFingerprint
     /// <summary>An object's opennurbs serialization, normalised (<see cref="ArchiveNormaliser"/>), with volatile ids zeroed.</summary>
     internal static byte[] Normalised(global::Rhino.Runtime.CommonObject o, IReadOnlyList<Guid>? members = null)
     {
+        if (o is SubD settled) Settle(settled); // its cached boxes are serialised: always the same state, as its copies below
         var bytes = ArchiveNormaliser.Normalise(Data(o.ToJSON(Options)), members);
         return o is SubD s ? WithoutSerial(s, bytes) : bytes;
     }
@@ -303,6 +304,8 @@ public static class ModelFingerprint
     /// stay), and <see cref="ArchiveNormaliser.ClearVolatile"/> clears, only inside its own geometry data chunk, exactly
     /// the bytes that differ between the copies and the CRCs of the chunks holding them; its user data chunks stay byte
     /// for byte. An edit is the same in every copy, so it is never cleared. When the copies can't be compared, nothing is.
+    /// The SubD and each copy are settled alike first (<see cref="Settle"/>): its level data serialises cached bounding
+    /// boxes, which a copy lacks until they are computed, and a difference there is one the layout doesn't explain.
     /// </summary>
     private static byte[] WithoutSerial(SubD s, byte[] bytes)
     {
@@ -311,6 +314,7 @@ public static class ModelFingerprint
         for (int k = 0; k < 2; k++)
         {
             if (global::Rhino.Runtime.CommonObject.FromJSON(copy.ToJSON(Options)) is not SubD next) return bytes;
+            Settle(next); // as the SubD itself was: a copy lacks its cached boxes until they are computed
             copies.Add(ArchiveNormaliser.Normalise(Data(next.ToJSON(Options))));
             copy = next;
         }

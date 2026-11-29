@@ -49,8 +49,9 @@ public sealed record WriteOutcome(string Path, bool Written, string Message, Fil
 /// a backup name that overwrites nothing. A failure in this process puts the original back when its name is free and
 /// says where every file is; the write stops there.</item>
 /// </list>
-/// A crash at any step leaves side files whose presence says where it stopped. Use on Rhino's UI thread, never during a
-/// solution.
+/// A crash at any step leaves side files whose presence says where it stopped. Nothing is ever deleted by Clean up: it
+/// moves those side files into <see cref="RecoveredFolder"/> beside the target. A folder the write created and left empty
+/// is removed again. Use on Rhino's UI thread, never during a solution.
 /// </summary>
 public static class ModelWrite
 {
@@ -69,6 +70,9 @@ public static class ModelWrite
 
     /// <summary>Test hooks: just after an old file is moved aside; just before a prepared placeholder is renamed into place (with the target).</summary>
     internal static Action<string>? AfterAside, BeforeReserve;
+
+    /// <summary>Test hook: just after an absent target's placeholder is created, before its marker is written (with the target): a throw is a full disk.</summary>
+    internal static Action<string>? PlaceholderCreated;
 
     /// <summary>The first backup name tried for <paramref name="path"/>: <c>name.bak.3dm</c> beside it.</summary>
     public static string BackupPath(string path) => Path.Combine(Path.GetDirectoryName(path)!, Path.GetFileNameWithoutExtension(path) + ".bak.3dm");
@@ -193,7 +197,7 @@ public static class ModelWrite
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException or InvalidOperationException or NotSupportedException or ArgumentException)
             {
                 attempt.Undo();
-                return [.. jobs.Select(j => NotWritten(j.Path, $"a staging file could not be written ({ex.Message.TrimEnd('.')}); no file was changed"))];
+                return [.. jobs.Select(j => NotWritten(j.Path, $"a staging file could not be written ({ex.Message.TrimEnd('.')}); no file was changed{attempt.LeftNote}"))];
             }
             foreach (var job in jobs) AfterStaging?.Invoke(job.Path);
 
@@ -219,7 +223,7 @@ public static class ModelWrite
             if (outcomes.Any(o => o is not null))
             {
                 attempt.Undo();
-                return Stopped(jobs, outcomes);
+                return Stopped(jobs, outcomes, attempt.LeftNote);
             }
 
             for (int i = 0; i < n; i++)
@@ -263,7 +267,7 @@ public static class ModelWrite
                 if (outcomes[i] is not null && published) continue;
                 outcomes[i] = NotWritten(jobs[i].Path, $"an unexpected error ({ex.Message.TrimEnd('.')}); " + (published
                     ? (staged[i] is { } s ? Where(jobs[i].Path, s, locks[i]) : "it is untouched")
-                    : "no file was changed"));
+                    : "no file was changed" + attempt.LeftNote));
                 if (published) { staged[i]?.Discard(); attempt.Release(jobs[i].Path); }
             }
         }
@@ -273,16 +277,18 @@ public static class ModelWrite
             foreach (var s in staged) s?.Handle.Dispose(); // a published file is the target now; a discarded one is deleted
             attempt.CloseAll(); // a crash leaves what is still held, which the next review reads
         }
+        // (Not after a crash: an Interruption never gets here.) A folder this write made that holds nothing goes again.
+        attempt.RemoveEmptyFolders();
         return [.. outcomes.Select((o, i) => o ?? NotWritten(jobs[i].Path, "not written"))];
     }
 
     private static WriteOutcome NotWritten(string path, string why) => new(path, false, "not written: " + why);
 
-    private static WriteOutcome[] Stopped(IReadOnlyList<WriteJob> jobs, WriteOutcome?[] outcomes)
+    private static WriteOutcome[] Stopped(IReadOnlyList<WriteJob> jobs, WriteOutcome?[] outcomes, string left = "")
     {
         string first = Path.GetFileName(jobs[Array.FindIndex(outcomes, o => o is not null)].Path);
-        return [.. jobs.Select((j, i) => outcomes[i] ?? NotWritten(j.Path,
-            $"{first} can't be written, and a write is all or nothing until its first file is replaced; no file was changed"))];
+        return [.. jobs.Select((j, i) => outcomes[i] is { } o ? o with { Message = o.Message + left } : NotWritten(j.Path,
+            $"{first} can't be written, and a write is all or nothing until its first file is replaced; no file was changed{left}"))];
     }
 
     /// <summary>Where a file's pieces are, read from the disk, for an outcome no step could describe.</summary>
@@ -547,25 +553,27 @@ public static class ModelWrite
         return new Leftover(string.Join("; ", parts), clean);
     }
 
+    /// <summary>The folder beside a target where Clean up moves what an interrupted write left: nothing is ever deleted.</summary>
+    public const string RecoveredFolder = ".dittohopper-recovered";
+
     /// <summary>
-    /// Resolves what an interrupted write left at <paramref name="target"/> that is safe to, and never deletes anything for
-    /// good (coordinator decision): its staging file, its prepared placeholder, and its placeholder (after checking its
-    /// content is exactly the marker) go to the Recycle Bin; where a drive has none, they are left in place, named, for the
-    /// user to remove if theirs to remove. When the target is missing, the original is moved back without overwriting. It
-    /// never removes an original: one beside an existing target is left for the user to keep or delete. Says what it did.
+    /// Resolves what an interrupted write left at <paramref name="target"/> that is safe to, and never deletes anything
+    /// (coordinator decision, round 7): its staging file, its prepared placeholder and its placeholder are each moved into
+    /// <see cref="RecoveredFolder"/> beside the target, to a free name there, through an exclusive handle on the file
+    /// itself, opened first and (for the placeholder) verified to hold exactly the marker through that same handle, so
+    /// the file moved is the one verified and another program's file is never moved. Where a move can't be done, the file
+    /// stays where it is and the result says so. When the target is missing, the original is moved back without
+    /// overwriting. It never moves an original beside an existing target: that is the user's to keep or delete. Says what
+    /// it did, naming where each file went.
     /// </summary>
     public static string CleanUp(string target)
     {
+        target = Path.GetFullPath(target);
         var done = new List<string>();
         string staging = StagingPath(target), original = OriginalPath(target), prepared = PlaceholderPath(target);
-        void Recycle(string path, string what)
-        {
-            if (Recycler(path, out string why)) done.Add($"sent {what} ({Path.GetFileName(path)}) to the Recycle Bin");
-            else done.Add($"left {Path.GetFileName(path)} in place: {why}, so Clean up won't delete it; remove it yourself if it is yours to remove");
-        }
-        if (File.Exists(staging)) Recycle(staging, "the staging file");
-        if (File.Exists(prepared)) Recycle(prepared, "the unfinished placeholder");
-        if (IsPlaceholder(target)) Recycle(target, "the placeholder");
+        if (File.Exists(staging)) done.Add(MoveToRecovered(staging, "the staging file", null));
+        if (File.Exists(prepared)) done.Add(MoveToRecovered(prepared, "the unfinished placeholder", null));
+        if (IsPlaceholder(target)) done.Add(MoveToRecovered(target, "the placeholder", target));
         if (File.Exists(original))
         {
             if (File.Exists(target))
@@ -580,10 +588,61 @@ public static class ModelWrite
         return done.Count == 0 ? "Nothing to clean up." : "Clean up: " + string.Join("; ", done) + ".";
     }
 
-    /// <summary>How Clean up sends a file to the Recycle Bin (<see cref="NativeFile.Recycle"/>); a test can watch it.</summary>
-    internal static RecycleFile Recycler = NativeFile.Recycle;
+    /// <summary>Test hook: just before Clean up opens a file it found by name to move it (with that file's path).</summary>
+    internal static Action<string>? BeforeCleanUpMove;
 
-    internal delegate bool RecycleFile(string path, out string why);
+    /// <summary>
+    /// Moves one leftover into <see cref="RecoveredFolder"/> beside it: opened with no sharing (nobody else can change,
+    /// replace or move it meanwhile), verified through that handle when it must be the placeholder of
+    /// <paramref name="markerOf"/>, then renamed through the same handle to a free name in that folder (never over a file;
+    /// the same volume, so a rename, never a copy). What happened, as a sentence.
+    /// </summary>
+    private static string MoveToRecovered(string path, string what, string? markerOf)
+    {
+        string leaf = Path.GetFileName(path);
+        BeforeCleanUpMove?.Invoke(path);
+        using var h = NativeFile.OpenExclusive(path, out int error);
+        if (h.IsInvalid)
+            return error is 2 or 3 ? $"{leaf} was already gone"
+                : error is NativeFile.SharingViolation or NativeFile.LockViolation ? $"left {leaf} in place: another program has it open"
+                : $"left {leaf} in place: it can't be opened (Windows error {error})";
+        if (markerOf is not null && !HoldsMarker(h, markerOf))
+            return $"left {leaf} alone: it is no longer a DittoHopper placeholder (another program saved there)";
+        string folder = Path.Combine(Path.GetDirectoryName(path)!, RecoveredFolder);
+        try
+        {
+            Directory.CreateDirectory(folder);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException)
+        {
+            return $"left {leaf} in place: {RecoveredFolder} couldn't be made beside it ({ex.Message.TrimEnd('.')})";
+        }
+        for (int n = 1; n <= 1000; n++)
+        {
+            string name = n == 1 ? leaf : $"{leaf} ({n})";
+            int moved = NativeFile.Rename(h, Path.Combine(folder, name));
+            if (moved == 0) return $"moved {what} to {RecoveredFolder}\\{name}; delete it when you're sure";
+            if (moved is not (NativeFile.AlreadyExists or NativeFile.FileExists))
+                return $"left {leaf} in place: it couldn't be moved into {RecoveredFolder} (Windows error {moved})";
+        }
+        return $"left {leaf} in place: {RecoveredFolder} has no free name for it";
+    }
+
+    /// <summary>Whether the open file holds exactly the marker of <paramref name="target"/> (the leaf compared without case), read through its handle.</summary>
+    private static bool HoldsMarker(SafeFileHandle h, string target)
+    {
+        try
+        {
+            long length = RandomAccess.GetLength(h);
+            if (length >= 4096) return false;
+            var bytes = new byte[length];
+            return RandomAccess.Read(h, bytes, 0) == length && IsMarker(bytes, target);
+        }
+        catch (IOException)
+        {
+            return false;
+        }
+    }
 
     /// <summary>Whether an open file holds exactly <paramref name="content"/>, read through its handle.</summary>
     private static bool Holds(SafeFileHandle h, byte[] content)
@@ -666,19 +725,25 @@ public static class ModelWrite
                 h.Dispose();
                 return $"its placeholder couldn't be prepared (Windows error {error})";
             }
-            RandomAccess.Write(h, Marker(path), 0);
-            if (!NativeFile.Flush(h))
+            // Owned from the moment it exists, before any byte is written: every way out below, and Undo, removes it
+            // through this handle; a crash closes it.
+            placeholders[path] = h;
+            try
             {
-                NativeFile.DeleteNow(h);
-                return "its placeholder couldn't be flushed to disk";
+                PlaceholderCreated?.Invoke(path);
+                RandomAccess.Write(h, Marker(path), 0);
+                if (!NativeFile.Flush(h)) throw new IOException("it couldn't be flushed to disk");
             }
-            placeholders[path] = h; // held from now on, prepared or in place: an abort deletes it, a crash closes it
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                Release(path);
+                return $"its placeholder couldn't be written ({ex.Message.TrimEnd('.')})";
+            }
             BeforeReserve?.Invoke(path);
             int renamed = NativeFile.Rename(h, path);
             if (renamed != 0)
             {
-                placeholders.Remove(path);
-                NativeFile.DeleteNow(h);
+                Release(path);
                 return File.Exists(path) || Directory.Exists(path) ? "a file appeared there since this review; review again" : $"it couldn't be reserved (Windows error {renamed})";
             }
             return null;
@@ -686,14 +751,38 @@ public static class ModelWrite
 
         public SafeFileHandle? Placeholder(string path) => placeholders.TryGetValue(path, out var h) && !h.IsClosed ? h : null;
 
-        /// <summary>Removes a placeholder this write still holds, through its handle. True when there was one.</summary>
+        /// <summary>
+        /// Removes a placeholder this write still holds, through its handle, and closes it. True when there was one. Where
+        /// Windows refuses to delete it, it is closed all the same and named in <see cref="Left"/>.
+        /// </summary>
         public bool Release(string path)
         {
             if (!placeholders.Remove(path, out var h)) return false;
             bool held = !h.IsClosed;
-            if (held) NativeFile.DeleteOnClose(h);
+            if (held && NativeFile.DeleteOnClose(h) is int error and not 0)
+                Left.Add($"{System.IO.Path.GetFileName(NativeFile.FinalPath(h) ?? PlaceholderPath(path))} (Windows error {error})");
             h.Dispose();
             return held;
+        }
+
+        /// <summary>Side files this write made and then couldn't remove: they stay, and the next review shows them.</summary>
+        public List<string> Left { get; } = [];
+
+        /// <summary>A note for the outcomes when something was left, or "".</summary>
+        public string LeftNote => Left.Count == 0 ? ""
+            : $"; {string.Join(", ", Left)} couldn't be removed and {(Left.Count == 1 ? "is" : "are")} left beside {(Left.Count == 1 ? "its file" : "their files")}: the next review shows {(Left.Count == 1 ? "it" : "them")}";
+
+        /// <summary>
+        /// Removes each folder this write created that is still empty, deepest first: one nothing was written into goes
+        /// again. A folder with anything in it, or one that was there before, is never touched.
+        /// </summary>
+        public void RemoveEmptyFolders()
+        {
+            foreach (string folder in folders)
+            {
+                try { if (Directory.Exists(folder) && !Directory.EnumerateFileSystemEntries(folder).Any()) Directory.Delete(folder); }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { } // not empty after all: kept
+            }
         }
 
         /// <summary>Closes what is still held (a crash leaves those files, which the next review reads).</summary>
@@ -706,15 +795,11 @@ public static class ModelWrite
         {
             foreach (var s in files)
             {
-                s.Discard();
+                if (!s.Published && !s.Handle.IsClosed && !s.Discard()) Left.Add(System.IO.Path.GetFileName(s.Path));
                 s.Handle.Dispose();
             }
             foreach (string path in placeholders.Keys.ToList()) Release(path);
-            foreach (string folder in folders)
-            {
-                try { if (!Directory.EnumerateFileSystemEntries(folder).Any()) Directory.Delete(folder); }
-                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
-            }
+            RemoveEmptyFolders();
         }
     }
 }

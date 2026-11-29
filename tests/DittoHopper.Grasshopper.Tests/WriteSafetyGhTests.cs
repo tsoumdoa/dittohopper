@@ -1,6 +1,7 @@
 using DittoHopper.Core;
 using DittoHopper.Rhino;
 using DittoHopper.Rhino.Tests;
+using GH_IO.Serialization;
 using Grasshopper.Kernel;
 using Grasshopper.Kernel.Types;
 using Rhino;
@@ -872,6 +873,89 @@ public sealed class WriteSafetyGhTests(RhinoHost host, ITestOutputHelper output)
             d.Write.ClickWrite();
             Gh.Idle();
             Assert.Equal(1, d.Write.FilesWritten);
+        }
+        finally { SnapshotSource.Clock = () => System.Environment.TickCount64; }
+    });
+
+    /// <summary>
+    /// Round 7, item 3 (Sol's repro): Clean up, save the definition, reopen it, and keep editing with auto-write on and
+    /// Backup off. The exclusion was saved with the definition, so nothing is written until a press of Write; after that
+    /// write, the exclusion is gone from the saved definition too.
+    /// </summary>
+    [RhinoFact]
+    public void ReopeningTheDefinitionKeepsARecoveredTargetManual() => host.Run(() =>
+    {
+        Gh.Load();
+        Gh.Register(); // so the saved definition's components can be read back
+        string folder = Folder("cleanup-reopen");
+        string source = Small(folder, "a.3dm"), target = Small(folder, "b.3dm", z: 100);
+        byte[] original = File.ReadAllBytes(target);
+        string gh = Path.Combine(folder, "definition.gh");
+        long now = 0;
+        SnapshotSource.Clock = () => now;
+        static GH_Document Reopen(string path)
+        {
+            var archive = new GH_Archive();
+            Assert.True(archive.ReadFromFile(path));
+            var doc = new GH_Document { Enabled = true };
+            Assert.True(archive.ExtractObject(doc, "Definition"));
+            return doc;
+        }
+        static void Save(GH_Document doc, string path)
+        {
+            var archive = new GH_Archive();
+            Assert.True(archive.AppendObject(doc, "Definition"));
+            Assert.True(archive.WriteToFile(path, true, false));
+        }
+        try
+        {
+            using (var d = Build(folder, source, target))
+            {
+                ModelWrite.AfterAside = _ => throw new Interruption("Rhino stopped (injected)");
+                try
+                {
+                    d.Write.ClickWrite();
+                    Assert.Throws<Interruption>(() => Gh.Idle());
+                }
+                finally { ModelWrite.AfterAside = null; }
+                Gh.Set(d.Write.Params.Input[6], new GH_Boolean(false)); // Backup off
+                d.Write.SetAuto(true);
+                Gh.Solve(d.Doc);
+                d.Write.CleanUp(0);
+                Gh.Idle();
+                Assert.Equal(original, File.ReadAllBytes(target)); // the original is back
+                Save(d.Doc, gh);
+            }
+
+            using (var doc = Reopen(gh))
+            {
+                var write = doc.Objects.OfType<WriteModelComponent>().Single();
+                Gh.Solve(doc);
+                Assert.True(write.Auto.On);
+                for (int i = 0; i < 3; i++)
+                {
+                    Small(folder, "a.3dm", z: 10 * (i + 1)); // the user keeps editing
+                    now += 10_000;
+                    Gh.Solve(doc);
+                    Gh.Idle();
+                }
+                Assert.True(write.Files[0].Plan.WillWrite);
+                Assert.Equal(0, write.FilesWritten);
+                Assert.Equal(original, File.ReadAllBytes(target)); // never written over automatically
+                Assert.Contains(write.RuntimeMessages(GH_RuntimeMessageLevel.Remark), m => m.Contains("isn't written automatically until you press Write"));
+
+                write.ClickWrite(); // a press writes it, and lifts the exclusion
+                Gh.Idle();
+                Assert.Equal(1, write.FilesWritten);
+                Save(doc, gh);
+            }
+
+            using (var doc = Reopen(gh))
+            {
+                Gh.Solve(doc);
+                var write = doc.Objects.OfType<WriteModelComponent>().Single();
+                Assert.DoesNotContain(write.RuntimeMessages(GH_RuntimeMessageLevel.Remark), m => m.Contains("isn't written automatically until you press Write"));
+            }
         }
         finally { SnapshotSource.Clock = () => System.Environment.TickCount64; }
     });

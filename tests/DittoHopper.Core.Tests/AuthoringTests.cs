@@ -229,30 +229,50 @@ public sealed class AuthoringTests
     // ---- Round 6: the SubD mask ----
 
     /// <summary>
-    /// A serialised object as opennurbs writes a SubD's: a class chunk holding its class id, its geometry data (a nested
-    /// chunk with a runtime counter and a geometry byte beside it, with CRCs), and one piece of user data whose payload holds
-    /// a one-byte counter next to a one-byte user value.
+    /// A serialised object laid out as opennurbs writes a SubD (<see cref="ArchiveNormaliser.SubDLayout"/>, measured on Rhino
+    /// 8's): a class chunk holding its class id, its class data (the presence byte, then the SubD's anonymous chunk: version
+    /// 1.4, one level, ids, a box, the level's chunk, the texture tag's and symmetry's chunks, the 8-byte runtime counter
+    /// <paramref name="serial"/>, then <paramref name="geometry"/> right beside it, a uuid, a bool and the packing hash's
+    /// chunk), and one piece of user data whose payload holds a one-byte counter next to a one-byte user value. Every CRC
+    /// is a real one, over each chunk's direct bytes (its nested chunks left out), as opennurbs computes it.
     /// </summary>
-    private static byte[] SubDLike(byte serial, byte geometry, byte dataCounter, byte userValue)
+    private static byte[] SubDLike(int serial, byte geometry, byte dataCounter, byte userValue, bool presence = true)
     {
-        byte[] Crc(byte[] body) => [.. body, .. BitConverter.GetBytes(Crc32(body))];
-        var inner = Chunk(0x40008000, Crc([1, 2, 3, serial, geometry, 4, 5]));
-        var classData = Chunk(ArchiveNormaliser.ClassData, Crc([.. Chunk(0x40008000, Crc([9, 9])), .. inner]));
+        static byte[] Leaf(byte[] body) => Chunk(0x40008000, [.. body, .. BitConverter.GetBytes(ArchiveNormaliser.Crc32.Append(0, body))]);
+        var direct = new List<byte>();
+        var content = new List<byte>();
+        void Bytes(params byte[] x) { direct.AddRange(x); content.AddRange(x); }
+        void Nested(byte[] chunk) => content.AddRange(chunk);
+        Bytes([.. BitConverter.GetBytes(1), .. BitConverter.GetBytes(4)]); // version 1.4
+        Bytes([.. BitConverter.GetBytes(1), .. BitConverter.GetBytes(8), .. BitConverter.GetBytes(12), .. BitConverter.GetBytes(6), .. new byte[48]]);
+        Nested(Leaf([1, 0, 0, 0, 1, 0, 0, 0, 4, 4, 4, 9, 9, 9]));
+        Bytes(0);
+        Nested(Leaf([1, 0, 0, 0, 0, 0, 0, 0, 5]));
+        Nested(Leaf([1, 0, 0, 0, 0, 0, 0, 0, 6]));
+        Bytes(BitConverter.GetBytes((long)serial));
+        Bytes([geometry, .. new byte[16], 0]);
+        Nested(Leaf([1, 0, 0, 0, 0, 0, 0, 0, 7, 7]));
+        var anon = Chunk(0x40008000, [.. content, .. BitConverter.GetBytes(ArchiveNormaliser.Crc32.Append(0, direct.ToArray()))]);
+        byte[] lead = presence ? [1] : [];
+        var classData = Chunk(ArchiveNormaliser.ClassData, [.. lead, .. anon, .. BitConverter.GetBytes(ArchiveNormaliser.Crc32.Append(0, lead))]);
+        byte[] Crc(byte[] body) => [.. body, .. BitConverter.GetBytes(ArchiveNormaliser.Crc32.Append(0, body))];
         var header = Crc([.. Guid.Parse("11111111-1111-1111-1111-111111111111").ToByteArray(), .. Guid.Parse("22222222-2222-2222-2222-222222222222").ToByteArray(),
             .. BitConverter.GetBytes(1), .. new byte[8]]);
         var userData = Chunk(ArchiveNormaliser.UserData, [0x22, .. Chunk(ArchiveNormaliser.UserDataHeader, header), .. Chunk(0x40008000, Crc([dataCounter, userValue]))]);
-        return Chunk(ArchiveNormaliser.ClassChunk, [.. Chunk(ArchiveNormaliser.ClassId, Crc(new byte[16])), .. classData, .. userData]);
+        return Chunk(ArchiveNormaliser.ClassChunk, [.. Chunk(ArchiveNormaliser.ClassId, Crc(new byte[16])), .. classData, .. userData, .. BitConverter.GetBytes(0x80027FFFu), .. new byte[8]]);
     }
 
-    private static uint Crc32(byte[] data)
+    /// <summary>The CRC opennurbs computes is zlib's: checked against the standard check value.</summary>
+    [Fact]
+    public void TheChunkCrcIsZlibs() => Assert.Equal(0xCBF43926u, ArchiveNormaliser.Crc32.Append(0, "123456789"u8));
+
+    /// <summary>Round 7: the synthetic SubD parses as the known layout, so the tests below test the mask, not the parser's refusal.</summary>
+    [Fact]
+    public void TheSyntheticSubDHasTheKnownLayout()
     {
-        uint crc = 0xFFFFFFFF;
-        foreach (byte b in data)
-        {
-            crc ^= b;
-            for (int k = 0; k < 8; k++) crc = (crc & 1) != 0 ? (crc >> 1) ^ 0xEDB88320 : crc >> 1;
-        }
-        return ~crc;
+        var layout = ArchiveNormaliser.SubDLayout.Parse(SubDLike(20, 7, 3, 17));
+        Assert.NotNull(layout);
+        Assert.Equal(20, SubDLike(20, 7, 3, 17)[layout!.Value.Serial]);
     }
 
     /// <summary>
@@ -277,6 +297,80 @@ public sealed class AuthoringTests
     {
         byte[] Clear(byte geometry) => ArchiveNormaliser.ClearVolatile(SubDLike(20, geometry, 3, 17), [SubDLike(25, geometry, 3, 17), SubDLike(31, geometry, 3, 17)]);
         Assert.NotEqual(Clear(7), Clear(8));
+    }
+
+    /// <summary>
+    /// Round 7: the counter is a runtime one, so it carries (0xFE to 0x101): a byte no copy changed differs between two
+    /// reads. The whole field the layout bounds is cleared, so they still compare equal; the geometry byte beside it isn't.
+    /// </summary>
+    [Fact]
+    public void ACounterThatCarriesStillComparesEqual()
+    {
+        byte[] Masked(int serial, byte geometry) => ArchiveNormaliser.ClearVolatile(SubDLike(serial, geometry, 3, 17), [SubDLike(serial + 1, geometry, 3, 17), SubDLike(serial + 2, geometry, 3, 17)]);
+        Assert.Equal(Masked(0xF0, 7), Masked(0x101, 7));
+        Assert.NotEqual(Masked(0xF0, 7), Masked(0x101, 8));
+    }
+
+    /// <summary>The ways Sol's round-7 review damaged a SubD archive (and three more), each applied to every copy alike.</summary>
+    public static IEnumerable<object[]> Damage => [["invalid nested length"], ["CRC-only chunk"], ["truncated"], ["no presence byte"], ["presence byte 0"], ["wrong CRC"], ["unknown minor version"]];
+
+    private static byte[] Damaged(string how, byte serial)
+    {
+        var b = SubDLike(serial, 7, 3, 17, presence: how != "no presence byte");
+        var layout = ArchiveNormaliser.SubDLayout.Parse(SubDLike(serial, 7, 3, 17))!.Value;
+        int anon = 12 + 32 + 12 + 1; // the class chunk's header, the class id chunk, the class data's header, the presence byte
+        int level = anon + 12 + 8 + 16 + 48; // its first nested chunk: the level
+        switch (how)
+        {
+            case "invalid nested length": BitConverter.GetBytes(100_000L).CopyTo(b, level + 4); break; // past its parent
+            case "CRC-only chunk": BitConverter.GetBytes(2L).CopyTo(b, level + 4); break; // a CRC chunk shorter than its CRC
+            case "truncated": b = b[..(layout.Serial + 4)]; break;
+            case "presence byte 0": b[anon - 1] = 0; break;
+            case "wrong CRC": b[layout.Crc] ^= 0xFF; break;
+            case "unknown minor version": b[anon + 12 + 4] = 5; break;
+        }
+        return b;
+    }
+
+    /// <summary>
+    /// Round 7, item 4 (Sol's repro): a malformed SubD archive is never masked. Two SubDs that differ only in the counter
+    /// compare equal when well formed (the counter is volatile), but damaged in any of these ways, their serializations
+    /// are left as they are: compared raw, they differ. Nothing throws.
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(Damage))]
+    public void AMalformedSubDIsComparedRaw(string how)
+    {
+        byte[] Masked(byte serial) => ArchiveNormaliser.ClearVolatile(Damaged(how, serial), [Damaged(how, (byte)(serial + 5)), Damaged(how, (byte)(serial + 11))]);
+        Assert.Null(ArchiveNormaliser.SubDLayout.Parse(Damaged(how, 20)));
+        Assert.Equal(Damaged(how, 20), Masked(20)); // left as it is
+        Assert.NotEqual(Masked(20), Masked(40));
+        // Well formed, the same two compare equal.
+        byte[] Good(byte serial) => ArchiveNormaliser.ClearVolatile(SubDLike(serial, 7, 3, 17), [SubDLike((byte)(serial + 5), 7, 3, 17), SubDLike((byte)(serial + 11), 7, 3, 17)]);
+        Assert.Equal(Good(20), Good(40));
+    }
+
+    /// <summary>Round 7, item 4: every truncation and every single-byte change of a SubD archive is handled without throwing, and masked only where its layout holds.</summary>
+    [Fact]
+    public void NoDamagedSubDThrows()
+    {
+        var good = SubDLike(20, 7, 3, 17);
+        var copy = SubDLike(25, 7, 3, 17);
+        for (int n = 0; n < good.Length; n++)
+        {
+            var cut = good[..n];
+            Assert.Null(ArchiveNormaliser.SubDLayout.Parse(cut));
+            Assert.Equal(cut, ArchiveNormaliser.ClearVolatile(cut, [copy[..n]]));
+        }
+        for (int i = 0; i < good.Length; i++)
+        {
+            var bad = (byte[])good.Clone();
+            bad[i] ^= 0x5A;
+            var other = (byte[])copy.Clone();
+            other[i] ^= 0x5A;
+            var masked = ArchiveNormaliser.ClearVolatile(bad, [other]);
+            if (ArchiveNormaliser.SubDLayout.Parse(bad) is null) Assert.Equal(bad, masked);
+        }
     }
 
     // ---- Paths ----

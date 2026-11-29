@@ -220,12 +220,16 @@ public sealed class ScreenshotTests(RhinoHost host, ITestOutputHelper output)
         // Interrupted: a write stopped just after moving the original aside (as a crash would leave it). The row says where
         // the original is, the write waits, and Clean up puts it back.
         File.Move(target, DittoHopper.Rhino.ModelWrite.OriginalPath(target));
+        File.WriteAllText(DittoHopper.Rhino.ModelWrite.StagingPath(target), "its unfinished new file");
         Gh.Solve(doc);
         Assert.True(write.Files[0].Leftover?.CanCleanUp);
         Save(shots, "write-interrupted", doc, write, 1.5f);
+        // Clean up deletes nothing: the staging file goes into .dittohopper-recovered, and the row says where.
         write.CleanUp(0);
         Assert.True(File.Exists(target));
+        Assert.True(File.Exists(Path.Combine(Path.GetDirectoryName(target)!, DittoHopper.Rhino.ModelWrite.RecoveredFolder, Path.GetFileName(DittoHopper.Rhino.ModelWrite.StagingPath(target)))));
         Gh.Solve(doc);
+        Save(shots, "write-cleaned-up", doc, write, 1.5f);
 
         // Three Models through one template: changed, unchanged and new.
         var second = Gh.Add<OpenModelComponent>(doc);

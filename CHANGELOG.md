@@ -179,6 +179,12 @@
     Write; the SubD mask stays in the SubD's own geometry data (user data untouched) and clears exactly the bytes that
     differ; the placeholder is prepared beside the target and renamed into place; an unexpected exception at a new
     file's publish releases its placeholder; a write recaptures each live document once.
+  - Sol's seventh review (round 7): Clean up deletes nothing and no longer uses the Recycle Bin: it moves each
+    leftover into `.dittohopper-recovered` beside the target through an exclusive handle on the file it verified (so
+    another program's save is never moved), and says where; a recovered target stays manual-only when the definition
+    is saved and reopened; the SubD mask runs only on a SubD that parses as the known layout with its CRCs checked
+    (anything malformed is compared raw); a placeholder is owned from creation, so a full disk leaves nothing held; an
+    empty folder a failed write made is removed.
   - Limits found in RhinoCommon 8 (see design.md, "v3a as built"), each listed on the file it affects before Write:
     - `File3dm.AllViews` shares one table with `AllNamedViews` and, read first, empties both, so model views aren't
       carried and a file on disk is marked "not checked" for them; named views are carried.

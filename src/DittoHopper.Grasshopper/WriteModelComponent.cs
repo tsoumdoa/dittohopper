@@ -449,7 +449,7 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
         var leftover = ModelWrite.Interrupted(path);
         if (leftover is not null) manualOnly.Add(path);
         string? error = leftover is null ? null
-            : leftover.Message + (leftover.CanCleanUp ? ". Clean up resolves DittoHopper's own files" : "");
+            : leftover.Message + (leftover.CanCleanUp ? $". Clean up moves DittoHopper's own files into {ModelWrite.RecoveredFolder} beside it (it deletes nothing)" : "");
         Model? onDisk = null;
         try
         {
@@ -811,8 +811,9 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
     // ---- The panel's actions ----
 
     /// <summary>
-    /// A row's Clean up: resolves what an interrupted write left at that target that is safe to (its staging file, its
-    /// placeholder, an original whose target is missing, moved back), then reviews again. It never deletes an original.
+    /// A row's Clean up: resolves what an interrupted write left at that target that is safe to (its staging file and
+    /// placeholders moved into .dittohopper-recovered, an original whose target is missing moved back), then reviews
+    /// again. It deletes nothing.
     /// </summary>
     public void CleanUp(int index)
     {
@@ -974,7 +975,7 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
         ExpireSolution(true);
     }
 
-    // ---- Saved with the .gh file: size, chips, tab, focus, the expanded file and auto-write. ----
+    // ---- Saved with the .gh file: size, chips, tab, focus, the expanded file, auto-write and the manual-only targets. ----
 
     private const string Chunk = "DittoWrite";
     public const int SavedVersion = 1;
@@ -990,6 +991,9 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
         if (State.FocusKey is { } focus) chunk.SetString("Focus", focus);
         if (expandedPath is not null) chunk.SetString("Expanded", expandedPath);
         chunk.SetBoolean("Auto", Auto.On);
+        // Targets written only by a press (an interrupted write's): kept with the definition, so reopening it never lets
+        // auto-write resume on one (round 7). One full path per line; a line break can't be in a Windows path.
+        if (manualOnly.Count > 0) chunk.SetString("ManualOnly", string.Join("\n", manualOnly.Select(System.IO.Path.GetFullPath).Order(StringComparer.OrdinalIgnoreCase)));
         return base.Write(writer);
     }
 
@@ -1004,11 +1008,15 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
             var items = found?.Items ?? [];
             expandedPath = items.FirstOrDefault(x => x is not null && x.Name == "Expanded" && x.Type == GH_IO.Types.GH_Types.gh_string)?._string;
             Auto.On = items.FirstOrDefault(x => x is not null && x.Name == "Auto" && x.Type == GH_IO.Types.GH_Types.gh_bool)?._bool == true;
+            manualOnly.Clear();
+            string? manual = items.FirstOrDefault(x => x is not null && x.Name == "ManualOnly" && x.Type == GH_IO.Types.GH_Types.gh_string)?._string;
+            foreach (string path in (manual ?? "").Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+                if (PathIdentity.Invalid(path) is null && System.IO.Path.IsPathFullyQualified(path)) manualOnly.Add(path);
         }
         catch (Exception ex) when (ex is not OutOfMemoryException)
         {
             expandedPath = null;
-            Auto.On = false;
+            Auto.On = false; // unreadable: auto-write off, so nothing is written automatically
         }
         Attributes?.ExpireLayout();
         return base.Read(reader);

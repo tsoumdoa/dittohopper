@@ -19,8 +19,8 @@ namespace DittoHopper.Core;
 /// around it, derived from it, left out. The same ids anywhere else are kept.</item>
 /// </list>
 /// Not normalised: user data inside an object's own data (a Brep face's, say) is part of that object's opaque data, so
-/// such an object differs on every write and its file is rewritten each time; likewise a SubD, whose data holds a runtime
-/// serial number at a place only its private format knows. A needless write, never a missed change.
+/// such an object differs on every write and its file is rewritten each time. A SubD's runtime counter is cleared
+/// separately, only where its layout is proven (<see cref="ClearVolatile"/>). A needless write, never a missed change.
 /// </summary>
 public static class ArchiveNormaliser
 {
@@ -143,79 +143,182 @@ public static class ArchiveNormaliser
     }
 
     /// <summary>
-    /// Clears what varies between an object's serialization and its own round trips (<paramref name="copies"/>), for a
-    /// SubD, whose data holds a runtime counter only its private format can place. Only inside the object's own data chunk
-    /// (the top-level class's <c>TCODE_OPENNURBS_CLASS_DATA</c>): user data chunks stay byte for byte. Inside it, exactly the
-    /// bytes that differ in any copy are cleared, never widened, and so is the CRC of every chunk whose content holds one:
-    /// the chunks are found by parsing the data as nested chunk sequences wherever a region parses exactly as one (every
-    /// byte a chunk header and its stated length, to the region's end); a region that doesn't is opaque, and its own
-    /// bytes are only cleared where they differ. A CRC covers its chunk's content, so a chunk holding a cleared byte has its
-    /// CRC cleared too (a derived value: the content is hashed anyway). When the copies can't be compared (another length,
-    /// no class data), nothing is cleared: the file is rewritten, never wrongly skipped.
+    /// Clears what varies between a SubD's serialization and its own round trips (<paramref name="copies"/>): its
+    /// <c>GeometryContentSerialNumber</c>, a runtime counter every read and copy moves, and the CRC that follows from it.
+    /// Nothing is cleared unless the serialization and every copy parse as the known SubD layout
+    /// (<see cref="SubDLayout"/>), in the same places, with their CRCs checked; and every byte that differs between them
+    /// is inside that counter or that CRC, and the counter does differ. Then the counter's 8 bytes are cleared, exactly the
+    /// field the layout bounds (a counter that carries, 0xFF to 0x100, changes a byte no copy changed), never beyond it, and
+    /// the CRC with them. Anything else (another layout, another length, a malformed or truncated archive, a difference
+    /// anywhere else) leaves the bytes as they are: the file is compared raw and rewritten, never wrongly skipped. User
+    /// data is never touched. Never throws.
     /// </summary>
     public static byte[] ClearVolatile(byte[] bytes, IReadOnlyList<byte[]> copies)
     {
-        if (copies.Count == 0 || copies.Any(c => c.Length != bytes.Length)) return bytes;
-        if (!FindClassData(bytes, out int start, out int length, out bool hasCrc)) return bytes;
-        int contentEnd = start + length - (hasCrc ? 4 : 0);
-        var differs = new SortedSet<int>();
-        for (int i = start; i < start + length; i++)
-            if (copies.Any(c => c[i] != bytes[i])) differs.Add(i);
-        if (differs.Count == 0) return bytes;
+        if (copies.Count == 0 || copies.Any(c => c is null || c.Length != bytes.Length)) return bytes;
+        if (SubDLayout.Parse(bytes) is not { } layout) return bytes;
+        foreach (var c in copies)
+            if (SubDLayout.Parse(c) != layout) return bytes; // both parsed, and laid out the same
+        var differs = new List<int>();
+        for (int i = 0; i < bytes.Length; i++)
+        {
+            if (!copies.Any(c => c[i] != bytes[i])) continue;
+            if (!layout.InSerial(i) && !layout.InCrc(i)) return bytes; // a difference the layout doesn't explain
+            differs.Add(i);
+        }
+        if (!differs.Any(layout.InSerial)) return bytes; // nothing volatile proven (a CRC alone differing is unexplained)
         var result = (byte[])bytes.Clone();
-        foreach (int i in differs) result[i] = 0;
-        // The CRC of every chunk, the class data itself included, whose content holds a cleared byte.
-        var crcs = new List<(int ContentStart, int ContentEnd)>();
-        Chunks(bytes, start, contentEnd, crcs);
-        if (hasCrc) crcs.Add((start, contentEnd));
-        foreach (var (from, to) in crcs)
-            if (differs.GetViewBetween(from, to - 1).Count > 0) result.AsSpan(to, 4).Clear();
+        result.AsSpan(layout.Serial, 8).Clear(); // the counter, as the layout bounds it
+        result.AsSpan(layout.Crc, 4).Clear(); // derived from the counter
         return result;
     }
 
-    /// <summary>The top-level class's data chunk: where its content starts, its length (CRC included), and whether it has a CRC.</summary>
-    private static bool FindClassData(byte[] bytes, out int start, out int length, out bool crc)
+    /// <summary>
+    /// Where a serialised SubD keeps its runtime counter (<see cref="Serial"/>, 8 bytes) and the CRC derived from it
+    /// (<see cref="Crc"/>, 4 bytes), found by parsing the layout opennurbs writes (<c>ON_SubD::Write</c>,
+    /// <c>ON_SubDimple::Write</c>), every chunk bounded by its parent:
+    /// <list type="bullet">
+    /// <item>a class chunk, exactly the whole serialization, whose content is a chunk sequence: its class id, its class data,
+    /// then user data and its end (never looked into);</item>
+    /// <item>the class data (with a CRC): a presence byte, 1, then exactly one anonymous chunk (with a CRC) to its end;</item>
+    /// <item>the anonymous chunk: version 1.<c>minor</c>, the level count, three maximum ids, a bounding box (48 bytes), one
+    /// anonymous chunk per level, and then by minor version: (1) a byte and the texture mapping tag's chunk, (2) the
+    /// symmetry's chunk, (3) the 8-byte <c>GeometryContentSerialNumber</c>, (4) a bool, a uuid, a bool and the face
+    /// packing hash's chunk, to its end exactly. A minor version above 4 isn't known: no layout.</item>
+    /// </list>
+    /// A chunk's CRC covers the bytes written directly in it, not its nested chunks (measured): the class data's and the
+    /// anonymous chunk's CRCs are checked that way, so a damaged archive has no layout. Null when anything doesn't parse.
+    /// </summary>
+    public readonly record struct SubDLayout(int Serial, int Crc)
     {
-        start = length = 0;
-        crc = false;
-        if (!Header(bytes, 0, out uint tcode, out int classLength) || tcode != ClassChunk) return false;
-        int pos = 12, end = 12 + classLength;
-        while (pos < end && Header(bytes, pos, out uint t, out int l))
+        public bool InSerial(int i) => i >= Serial && i < Serial + 8;
+        public bool InCrc(int i) => i >= Crc && i < Crc + 4;
+
+        public const uint Anonymous = 0x40008000;
+        public const int KnownMinor = 4;
+
+        public static SubDLayout? Parse(byte[] bytes)
         {
-            if (t == ClassData)
+            try
             {
-                start = pos + 12;
-                length = l;
-                crc = (t & CrcBit) != 0 && l >= 4;
+                return Read(bytes);
+            }
+            catch (Exception ex) when (ex is ArgumentException or IndexOutOfRangeException or OverflowException)
+            {
+                return null; // never: every read is bounded; but a parse failure is only ever "no layout"
+            }
+        }
+
+        private static SubDLayout? Read(byte[] b)
+        {
+            // The class chunk is the whole serialization.
+            if (!Long(b, 0, b.Length, ClassChunk, crc: false, out int start, out int end) || end != b.Length) return null;
+            // Its content: the class id, the class data, then the rest (user data, its end) as whole chunks to its end.
+            int pos = start;
+            if (!Long(b, pos, end, ClassId, crc: true, out _, out int next)) return null;
+            pos = next;
+            if (!Long(b, pos, end, ClassData, crc: true, out int dataStart, out int dataEnd)) return null;
+            for (int p = dataEnd; p < end;)
+            {
+                if (!Header(b.AsSpan(0, end), p, out _, out int length)) return null;
+                p += 12 + length;
+                if (p == end) break;
+            }
+            // The class data: the presence byte (1: a SubD with content), then one anonymous chunk, to its CRC exactly.
+            int dataContentEnd = dataEnd - 4;
+            if (dataContentEnd - dataStart < 1 + 12 + 4 + 8 || b[dataStart] != 1) return null;
+            if (!Long(b, dataStart + 1, dataContentEnd, Anonymous, crc: true, out int s, out int e) || e != dataContentEnd) return null;
+            if (!CrcHolds(b, dataStart, dataEnd, [(dataStart + 1, e)])) return null;
+
+            // The anonymous chunk: version, counts, ids, box, levels, then by minor version.
+            int contentEnd = e - 4;
+            pos = s;
+            if (!Int(b, ref pos, contentEnd, out int major) || major != 1) return null;
+            if (!Int(b, ref pos, contentEnd, out int minor) || minor < 0 || minor > KnownMinor) return null;
+            if (!Int(b, ref pos, contentEnd, out int levels) || levels < 0) return null;
+            if (!Skip(ref pos, contentEnd, 12 + 48)) return null; // three maximum ids; the bounding box
+            var nested = new List<(int From, int To)>();
+            bool Child(ref int at)
+            {
+                if (!Long(b, at, contentEnd, Anonymous, crc: true, out _, out int to)) return false;
+                nested.Add((at, to));
+                at = to;
                 return true;
             }
-            pos += 12 + l;
+            for (int l = 0; l < levels; l++)
+                if (!Child(ref pos)) return null;
+            int serial = -1;
+            if (minor >= 1 && !(Skip(ref pos, contentEnd, 1) && Child(ref pos))) return null; // texture domain; mapping tag
+            if (minor >= 2 && !Child(ref pos)) return null; // symmetry
+            if (minor >= 3)
+            {
+                serial = pos;
+                if (!Skip(ref pos, contentEnd, 8)) return null;
+            }
+            if (minor >= 4 && !(Skip(ref pos, contentEnd, 1 + 16 + 1) && Child(ref pos))) return null; // symmetric; packing id; sync; hash
+            if (pos != contentEnd || serial < 0) return null;
+            if (!CrcHolds(b, s, e, nested)) return null;
+            return new SubDLayout(serial, contentEnd);
         }
-        return false;
+
+        /// <summary>A long chunk of type <paramref name="tcode"/> at <paramref name="pos"/>, inside [.., <paramref name="limit"/>), with a CRC when asked (and room for it).</summary>
+        private static bool Long(byte[] b, int pos, int limit, uint tcode, bool crc, out int start, out int end)
+        {
+            start = end = 0;
+            if (!Header(b.AsSpan(0, limit), pos, out uint t, out int length) || t != tcode || (t & ShortBit) != 0) return false;
+            if (((t & CrcBit) != 0) != crc || (crc && length < 4)) return false;
+            start = pos + 12;
+            end = start + length;
+            return true;
+        }
+
+        private static bool Int(byte[] b, ref int pos, int limit, out int value)
+        {
+            value = 0;
+            if (limit - pos < 4) return false;
+            value = BinaryPrimitives.ReadInt32LittleEndian(b.AsSpan(pos, 4));
+            pos += 4;
+            return true;
+        }
+
+        private static bool Skip(ref int pos, int limit, int count)
+        {
+            if (limit - pos < count) return false;
+            pos += count;
+            return true;
+        }
+
+        /// <summary>Whether the CRC at the end of [<paramref name="start"/>, <paramref name="end"/>) is that of its direct bytes (its nested chunks left out).</summary>
+        private static bool CrcHolds(byte[] b, int start, int end, IReadOnlyList<(int From, int To)> nested)
+        {
+            uint crc = 0;
+            int pos = start;
+            foreach (var (from, to) in nested)
+            {
+                crc = Crc32.Append(crc, b.AsSpan(pos, from - pos));
+                pos = to;
+            }
+            crc = Crc32.Append(crc, b.AsSpan(pos, end - 4 - pos));
+            return crc == BinaryPrimitives.ReadUInt32LittleEndian(b.AsSpan(end - 4, 4));
+        }
     }
 
-    /// <summary>
-    /// Every chunk with a CRC in [<paramref name="from"/>, <paramref name="to"/>), nested ones included, when the region
-    /// parses exactly as a sequence of chunks; nothing when it doesn't (opaque data).
-    /// </summary>
-    private static void Chunks(byte[] bytes, int from, int to, List<(int ContentStart, int ContentEnd)> crcs)
+    /// <summary>The CRC-32 opennurbs puts on its chunks (zlib's).</summary>
+    public static class Crc32
     {
-        var found = new List<(int Start, int Length, uint Tcode)>();
-        int pos = from;
-        while (pos < to)
+        private static readonly uint[] Table = Enumerable.Range(0, 256).Select(n =>
         {
-            if (!Header(bytes.AsSpan(0, to), pos, out uint tcode, out int length)) return;
-            found.Add((pos + 12, length, tcode));
-            pos += 12 + length;
-        }
-        if (pos != to) return;
-        foreach (var (start, length, tcode) in found)
+            uint c = (uint)n;
+            for (int k = 0; k < 8; k++) c = (c & 1) != 0 ? 0xEDB88320 ^ (c >> 1) : c >> 1;
+            return c;
+        }).ToArray();
+
+        /// <summary>The CRC of what <paramref name="crc"/> covered followed by <paramref name="data"/> (0 for nothing yet).</summary>
+        public static uint Append(uint crc, ReadOnlySpan<byte> data)
         {
-            if ((tcode & ShortBit) != 0) continue;
-            bool crc = (tcode & CrcBit) != 0 && length >= 4;
-            int end = start + length - (crc ? 4 : 0);
-            if (crc) crcs.Add((start, end));
-            Chunks(bytes, start, end, crcs);
+            uint c = ~crc;
+            foreach (byte x in data) c = Table[(c ^ x) & 0xFF] ^ (c >> 8);
+            return ~c;
         }
     }
 

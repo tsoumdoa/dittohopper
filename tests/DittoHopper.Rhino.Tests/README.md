@@ -160,10 +160,17 @@ next review reads, the write refusing them, and Clean up resolving only what is 
 aside putting the original back; a failed publish leaving no placeholder; only the exact marker being a placeholder;
 the current layer listed as a loss where Rhino can't carry it; and SubD stable through a write, in a block too.
 
-Round 6: Clean up sending a user's staging-named file to the real Recycle Bin (found there by its content, then
-removed) and leaving it in place where there is no bin; the prepared-placeholder state; a case-insensitive marker; an
+Round 6: the prepared-placeholder state; a case-insensitive marker; an
 unexpected exception at a new file's publish leaving nothing; and, in `AuthoringTests`, the SubD mask never touching
 user data (Sol's repro: a one-byte counter beside a user value 17 → 42) and seeing a geometry edit beside the counter.
+
+Round 7: Clean up deleting nothing (each leftover found in `.dittohopper-recovered` with its content, a second
+Clean up taking free names), never moving another program's save that replaced the placeholder after the check, and
+leaving a file in place where the move can't be done; a full disk right after a placeholder is created leaving
+nothing, and a placeholder Windows won't delete closed and named; an empty folder a failed write made removed; real
+SubDs of several kinds parsing as the known layout; and, in `AuthoringTests`, a malformed SubD (an invalid nested
+length, a CRC-only chunk, truncated data, no presence byte, a wrong CRC, an unknown minor version) compared raw, no
+truncation or byte change throwing, and a counter that carries still comparing equal.
 
 `WriteSafetyGhTests` (Grasshopper): no write inside an outer solution; Run held True writing once per press; a live
 Model whose carried settings changed not written; the obsolete Snapshot keeping v2's projection (with a rename of an
@@ -176,7 +183,8 @@ drive that can't confirm file identity noted and never auto-written. Round 4: cu
 live Model whose named views changed (no event counts it) not written. Round 5: an interrupted write shown on its row
 with Clean up; a filtered live Model written unless its source changed; a live SubD inside a block written. Round 6:
 Sol's sequence (interrupt, auto-write on, Backup off, Clean up) writing nothing until a press of Write; one recapture
-of a live document per write.
+of a live document per write. Round 7: the same sequence through a saved and reopened definition writing nothing
+until a press of Write, and the exclusion gone from the definition saved after it.
 
 `AuthoringTests` (Core, always run) covers the token parser, rejected token values, partly qualified and extended
 paths, aliases (an administrative share included) and collisions, the plan and its quiet-change wording, the

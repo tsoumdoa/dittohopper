@@ -853,23 +853,11 @@ public sealed class WriteSafetyTests(RhinoHost host, ITestOutputHelper output)
 
     public static IEnumerable<object[]> Steps => [["staged"], ["checked"], ["prepared"], ["reserved"], ["aside"], ["published"]];
 
-    /// <summary>
-    /// Clean up's Recycle Bin, for tests: files "recycled" are moved to a folder of the test's own, so the user's bin isn't
-    /// filled. (The real Recycle Bin is checked once, in <see cref="CleanUpSendsAUsersFileToTheRecycleBin"/>.)
-    /// </summary>
-    private static T WithTestBin<T>(string bin, Func<T> body)
-    {
-        var real = ModelWrite.Recycler;
-        Directory.CreateDirectory(bin);
-        ModelWrite.Recycler = (string path, out string why) =>
-        {
-            why = "";
-            File.Move(path, Path.Combine(bin, Guid.NewGuid().ToString("N") + "-" + Path.GetFileName(path)));
-            return true;
-        };
-        try { return body(); }
-        finally { ModelWrite.Recycler = real; }
-    }
+    /// <summary>The folder Clean up moves leftovers into, beside <paramref name="folder"/>'s targets, and what is there.</summary>
+    private static string Recovered(string folder) => Path.Combine(folder, ModelWrite.RecoveredFolder);
+
+    private static IEnumerable<string> RecoveredFiles(string folder) =>
+        Directory.Exists(Recovered(folder)) ? Directory.EnumerateFiles(Recovered(folder)).Select(f => Path.GetFileName(f)) : [];
 
     /// <summary>
     /// Round 5 (coordinator decision): an interruption at each step leaves side files whose presence says where it stopped.
@@ -902,8 +890,7 @@ public sealed class WriteSafetyTests(RhinoHost host, ITestOutputHelper output)
         var refused = Assert.Single(ModelWrite.WriteAll([new WriteJob(m, target, FileVersion.Of(target))], backup: false, 8));
         Assert.False(refused.Written);
         Assert.Contains("an earlier write left files here", refused.Message);
-        string bin = Path.Combine(folder, "test-bin");
-        string result = WithTestBin(bin, () => ModelWrite.CleanUp(target));
+        string result = ModelWrite.CleanUp(target);
         output.WriteLine("  " + result);
         switch (step)
         {
@@ -918,7 +905,7 @@ public sealed class WriteSafetyTests(RhinoHost host, ITestOutputHelper output)
                 Assert.Contains("while reserving this name", left.Message);
                 Assert.Contains("target.3dm.dittohopper-placeholder", left.Message);
                 Assert.True(left.CanCleanUp);
-                Assert.Contains("to the Recycle Bin", result);
+                Assert.Contains(@"moved the unfinished placeholder to .dittohopper-recovered\target.3dm.dittohopper-placeholder; delete it when you're sure", result);
                 Assert.False(File.Exists(ModelWrite.PlaceholderPath(target)));
                 Assert.False(File.Exists(target));
                 Assert.Null(ModelWrite.Interrupted(target));
@@ -949,8 +936,9 @@ public sealed class WriteSafetyTests(RhinoHost host, ITestOutputHelper output)
                 break;
         }
         Assert.DoesNotContain(Leftovers(folder), f => step != "published" || f != original);
-        // Nothing Clean up removed is destroyed: it is all in the (test's) Recycle Bin.
-        if (step is not ("aside" or "published")) Assert.NotEmpty(Directory.EnumerateFiles(bin));
+        // Nothing Clean up removed is destroyed: it is all in .dittohopper-recovered (round 7).
+        if (step != "published") Assert.NotEmpty(RecoveredFiles(folder)); // "aside" left its staging file too
+        else Assert.Empty(RecoveredFiles(folder));
     });
 
     /// <summary>
@@ -1011,7 +999,7 @@ public sealed class WriteSafetyTests(RhinoHost host, ITestOutputHelper output)
         string ours = Path.Combine(folder, "ours.3dm");
         File.WriteAllBytes(ours, ModelWrite.Marker(ours));
         Assert.True(ModelWrite.IsPlaceholder(ours));
-        Assert.Contains("sent the placeholder", WithTestBin(Path.Combine(folder, "test-bin"), () => ModelWrite.CleanUp(ours)));
+        Assert.Contains(@"moved the placeholder to .dittohopper-recovered\ours.3dm", ModelWrite.CleanUp(ours));
         // Round 6, item 4: the leaf name in the marker is compared without case, as Windows names are.
         string upper = Path.Combine(folder, "Upper.3dm");
         File.WriteAllBytes(upper, ModelWrite.Marker(Path.Combine(folder, "UPPER.3DM")));
@@ -1076,53 +1064,193 @@ public sealed class WriteSafetyTests(RhinoHost host, ITestOutputHelper output)
         Assert.False(ModelFingerprint.Normalised(plain).AsSpan().SequenceEqual(ModelFingerprint.Normalised(tagged)));
     });
 
-    // ---- Round 6: Clean up never deletes for good ----
-
     /// <summary>
-    /// Round 6, blocker 1 (Sol's repro) and the coordinator's rule: a user's own file that happens to be named
-    /// <c>X.3dm.dittohopper-staging</c> is sent to the Windows Recycle Bin by Clean up, never destroyed; it is found there,
-    /// by its content, through the user's real bin (and then removed, as this test made it).
+    /// Round 7, item 4: real SubDs of several kinds parse as the known layout (CRCs checked), so the strict parse costs no
+    /// needless writes: each compares equal to its own second round trip, and an edit still differs.
     /// </summary>
     [RhinoFact]
-    public void CleanUpSendsAUsersFileToTheRecycleBin() => host.Run(() =>
+    public void RealSubDsHaveTheKnownLayout() => host.Run(() =>
     {
-        var (_, target) = Target("recycle");
-        string staging = ModelWrite.StagingPath(target);
-        string token = "a user's own file, " + Guid.NewGuid().ToString("N");
-        File.WriteAllText(staging, token);
+        SubD Box(int n) => SubD.CreateFromMesh(Mesh.CreateFromBox(new BoundingBox(new Point3d(0, 0, 0), new Point3d(500, 500, 500)), n, n, n));
+        var tagged = Box(1);
+        tagged.SetUserString("Panel", "P-1");
+        var subdivided = Box(1);
+        subdivided.Subdivide(1);
+        var scaled = Box(2);
+        scaled.Transform(Transform.Scale(Point3d.Origin, 2));
+        var kinds = new (string, SubD)[]
+        {
+            ("box", Box(1)), ("denser box", Box(3)), ("user string", tagged), ("subdivided", subdivided), ("scaled", scaled),
+            ("sphere", SubD.CreateFromMesh(Mesh.CreateQuadSphere(new Sphere(Point3d.Origin, 10), 2))),
+        };
+        var options = new SerializationOptions { WriteUserData = true, WriteRenderMeshes = false, WriteAnalysisMeshes = false };
+        foreach (var (name, s) in kinds)
+        {
+            var layout = ArchiveNormaliser.SubDLayout.Parse(ArchiveNormaliser.Normalise(ModelFingerprint.Data(s.ToJSON(options))));
+            output.WriteLine($"{name}: {layout}");
+            Assert.True(layout is not null, name);
+            var again = (SubD)global::Rhino.Runtime.CommonObject.FromJSON(((SubD)global::Rhino.Runtime.CommonObject.FromJSON(s.ToJSON(options))).ToJSON(options));
+            Assert.True(ModelFingerprint.Normalised(s).AsSpan().SequenceEqual(ModelFingerprint.Normalised(again)), name);
+        }
+        var moved = Box(1);
+        moved.Transform(Transform.Translation(0, 0, 1));
+        Assert.False(ModelFingerprint.Normalised(Box(1)).AsSpan().SequenceEqual(ModelFingerprint.Normalised(moved)));
+    });
+
+    // ---- Round 7: Clean up never deletes; it moves leftovers aside ----
+
+    /// <summary>
+    /// Round 7, item 2 (coordinator decision): Clean up deletes nothing. A user's own file that happens to be named
+    /// <c>X.3dm.dittohopper-staging</c> (Sol's round-6 repro), a prepared placeholder and a placeholder are each moved into
+    /// <c>.dittohopper-recovered</c> beside the target, found there with their content, and the result names where each
+    /// went. A second Clean up with the same names there takes free names, overwriting nothing.
+    /// </summary>
+    [RhinoFact]
+    public void CleanUpNeverDeletesItMovesLeftoversAside() => host.Run(() =>
+    {
+        var (_, target) = Target("moved-aside", exists: false);
+        string folder = Path.GetDirectoryName(target)!;
+        string staging = ModelWrite.StagingPath(target), prepared = ModelWrite.PlaceholderPath(target);
+        void Leave()
+        {
+            File.WriteAllText(staging, "a user's own file");
+            File.WriteAllText(prepared, "half a placeholder");
+            File.WriteAllBytes(target, ModelWrite.Marker(target));
+        }
+        Leave();
         string result = ModelWrite.CleanUp(target);
         output.WriteLine(result);
-        Assert.Contains("to the Recycle Bin", result);
-        Assert.False(File.Exists(staging));
-        string bin = Path.Combine(Path.GetPathRoot(staging)!, "$Recycle.Bin", System.Security.Principal.WindowsIdentity.GetCurrent().User!.Value);
-        var found = Directory.EnumerateFiles(bin, "$R*").Where(f => { try { return File.ReadAllText(f) == token; } catch (IOException) { return false; } }).ToList();
-        Assert.Single(found);
-        foreach (var f in found)
+        foreach (string name in new[] { "target.3dm.dittohopper-staging", "target.3dm.dittohopper-placeholder", "target.3dm" })
+            Assert.Contains($@"to .dittohopper-recovered\{name}; delete it when you're sure", result);
+        Assert.Equal("a user's own file", File.ReadAllText(Path.Combine(Recovered(folder), "target.3dm.dittohopper-staging")));
+        Assert.Equal("half a placeholder", File.ReadAllText(Path.Combine(Recovered(folder), "target.3dm.dittohopper-placeholder")));
+        Assert.Equal(ModelWrite.Marker(target), File.ReadAllBytes(Path.Combine(Recovered(folder), "target.3dm")));
+        Assert.False(File.Exists(target));
+        Assert.Empty(Leftovers(folder));
+        Assert.Null(ModelWrite.Interrupted(target));
+
+        Leave();
+        result = ModelWrite.CleanUp(target);
+        Assert.Contains(@"to .dittohopper-recovered\target.3dm.dittohopper-staging (2)", result);
+        Assert.Equal(6, RecoveredFiles(folder).Count());
+        Assert.Equal("a user's own file", File.ReadAllText(Path.Combine(Recovered(folder), "target.3dm.dittohopper-staging")));
+    });
+
+    /// <summary>
+    /// Round 7, item 1 (Sol's repro): another program's save replaces the placeholder between Clean up's check and its
+    /// action. The file Clean up moves is opened first and verified through that handle, so the other program's file is
+    /// found not to be a placeholder and stays at the target, untouched.
+    /// </summary>
+    [RhinoFact]
+    public void CleanUpNeverMovesAnotherProgramsSave() => host.Run(() =>
+    {
+        var (_, target) = Target("cleanup-race", exists: false);
+        File.WriteAllBytes(target, ModelWrite.Marker(target));
+        Assert.True(ModelWrite.IsPlaceholder(target));
+        string result = "";
+        Hook(ref ModelWrite.BeforeCleanUpMove, path =>
         {
-            File.Delete(f);
-            string info = Path.Combine(bin, "$I" + Path.GetFileName(f)[2..]);
-            if (File.Exists(info)) File.Delete(info);
-        }
+            if (!PathIdentity.Comparer.Equals(path, target)) return;
+            File.Delete(target); // another program saves its model there, after the check
+            File.WriteAllText(target, "another program's completed save");
+        }, () => result = ModelWrite.CleanUp(target));
+        output.WriteLine(result);
+        Assert.Equal("another program's completed save", File.ReadAllText(target));
+        Assert.Contains("left target.3dm alone: it is no longer a DittoHopper placeholder", result);
+        Assert.Empty(RecoveredFiles(Path.GetDirectoryName(target)!));
+    });
+
+    /// <summary>Round 7: where the move can't be done (here, a file has the folder's name), the leftover stays where it is and the result says so.</summary>
+    [RhinoFact]
+    public void AMoveThatCantBeDoneLeavesTheFile() => host.Run(() =>
+    {
+        var (_, target) = Target("no-move");
+        string staging = ModelWrite.StagingPath(target);
+        File.WriteAllText(staging, "kept");
+        File.WriteAllText(Recovered(Path.GetDirectoryName(target)!), "a file, not a folder");
+        string result = ModelWrite.CleanUp(target);
+        output.WriteLine(result);
+        Assert.Contains("left target.3dm.dittohopper-staging in place: .dittohopper-recovered couldn't be made beside it", result);
+        Assert.Equal("kept", File.ReadAllText(staging));
         Assert.Equal("the file on disk before the write", File.ReadAllText(target));
     });
 
     /// <summary>
-    /// Round 6: where the drive has no Recycle Bin (a network share, say: simulated), Clean up leaves the file in place,
-    /// names it, and tells the user to remove it if theirs to remove.
+    /// Round 7, item 5 (Sol's repro): the disk fills right after an absent target's placeholder is created, before its
+    /// marker is written. The placeholder was owned from creation, so the abort removes it through its handle: nothing is
+    /// left, and nothing is held.
     /// </summary>
     [RhinoFact]
-    public void WithoutARecycleBinCleanUpLeavesTheFile() => host.Run(() =>
+    public void AFullDiskWhileReservingLeavesNothing() => host.Run(() =>
     {
-        var (_, target) = Target("no-bin");
-        string staging = ModelWrite.StagingPath(target);
-        File.WriteAllText(staging, "kept");
-        NativeFile.BinAvailable = _ => false;
-        string result;
-        try { result = ModelWrite.CleanUp(target); }
-        finally { NativeFile.BinAvailable = null; }
-        Assert.Contains("left target.3dm.dittohopper-staging in place: its drive has no Recycle Bin", result);
-        Assert.Contains("remove it yourself if it is yours to remove", result);
-        Assert.Equal("kept", File.ReadAllText(staging));
+        var (m, target) = Target("reserve-full", exists: false);
+        IReadOnlyList<WriteOutcome> outcomes = [];
+        Hook(ref ModelWrite.PlaceholderCreated, _ => throw new IOException("There is not enough space on the disk (injected)"),
+            () => outcomes = ModelWrite.WriteAll([new WriteJob(m, target, null)], backup: false, 8));
+        var outcome = Assert.Single(outcomes);
+        output.WriteLine(outcome.Message);
+        Assert.False(outcome.Written);
+        Assert.Contains("its placeholder couldn't be written (There is not enough space on the disk (injected))", outcome.Message);
+        Assert.False(File.Exists(target));
+        Assert.Empty(Leftovers(Path.GetDirectoryName(target)!));
+        Assert.Null(ModelWrite.Interrupted(target));
+    });
+
+    /// <summary>
+    /// Round 7, item 5: where Windows also refuses to delete the partial placeholder, its handle is closed all the same
+    /// (it can be opened exclusively at once), and the outcome names what was left; the next review shows it, and Clean up
+    /// moves it aside.
+    /// </summary>
+    [RhinoFact]
+    public void AReservationThatCantBeRemovedIsNamed() => host.Run(() =>
+    {
+        var (m, target) = Target("reserve-stuck", exists: false);
+        string prepared = ModelWrite.PlaceholderPath(target);
+        IReadOnlyList<WriteOutcome> outcomes = [];
+        NativeFile.FailDelete = 5;
+        try
+        {
+            Hook(ref ModelWrite.PlaceholderCreated, _ => throw new IOException("There is not enough space on the disk (injected)"),
+                () => outcomes = ModelWrite.WriteAll([new WriteJob(m, target, null)], backup: false, 8));
+        }
+        finally { NativeFile.FailDelete = 0; }
+        var outcome = Assert.Single(outcomes);
+        output.WriteLine(outcome.Message);
+        Assert.False(outcome.Written);
+        Assert.Contains("target.3dm.dittohopper-placeholder (Windows error 5)", outcome.Message);
+        Assert.Contains("couldn't be removed", outcome.Message);
+        Assert.True(File.Exists(prepared));
+        using (var h = NativeFile.OpenExclusive(prepared, out int error)) Assert.False(h.IsInvalid, $"still held (Windows error {error})");
+        Assert.Contains("while reserving this name", ModelWrite.Interrupted(target)!.Message);
+        string cleaned = ModelWrite.CleanUp(target);
+        Assert.Contains(@"to .dittohopper-recovered\target.3dm.dittohopper-placeholder", cleaned);
+        Assert.Contains(@"to .dittohopper-recovered\target.3dm.dittohopper-staging", cleaned); // its staging file couldn't be removed either
+    });
+
+    /// <summary>
+    /// Round 7, item 6: a write into a folder it had to create, that publishes nothing, removes that folder again; a folder
+    /// someone put a file into meanwhile, or one that was there before, is kept.
+    /// </summary>
+    [RhinoFact]
+    public void AFailedWriteRemovesTheFolderItMade() => host.Run(() =>
+    {
+        var (m, existing) = Target("folder-made", exists: false);
+        string made = Path.Combine(Path.GetDirectoryName(existing)!, "new", "deeper");
+        string target = Path.Combine(made, "target.3dm");
+        IReadOnlyList<WriteOutcome> outcomes = [];
+        Hook(ref ModelWrite.BeforePublish, _ => throw new IOException("the move failed (injected)"),
+            () => outcomes = ModelWrite.WriteAll([new WriteJob(m, target, null)], backup: false, 8));
+        Assert.False(Assert.Single(outcomes).Written);
+        Assert.False(Directory.Exists(Path.GetDirectoryName(made)), "the folders it made are still there");
+        Assert.True(Directory.Exists(Path.GetDirectoryName(existing)));
+
+        Hook(ref ModelWrite.BeforePublish, _ =>
+        {
+            File.WriteAllText(Path.Combine(made, "someone's.txt"), "put here meanwhile");
+            throw new IOException("the move failed (injected)");
+        }, () => outcomes = ModelWrite.WriteAll([new WriteJob(m, target, null)], backup: false, 8));
+        Assert.False(Assert.Single(outcomes).Written);
+        Assert.Equal("put here meanwhile", File.ReadAllText(Path.Combine(made, "someone's.txt")));
     });
 
     /// <summary>
