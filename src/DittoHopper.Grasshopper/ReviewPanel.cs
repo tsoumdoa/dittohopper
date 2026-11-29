@@ -526,24 +526,26 @@ public sealed class ReviewPanel
         bool canSelect = c.CanSelect;
         string? status = c.Status;
 
-        float Layout(Graphics? d, float x0, float y0)
+        // Measures and draws with the Graphics of the paint that calls it (m), never the one the layout was first built
+        // with: the cached item outlives that paint, and its Graphics is disposed after it.
+        float Layout(Graphics m, Graphics? d, float x0, float y0)
         {
             float cy = y0 + 6, px = x0 + left + 8, key = Math.Min(92, inner * 0.3f), vx = px + key, vw = inner - key;
             foreach (var change in card.Changed)
             {
-                float a = Wrapped(d ?? g, change.Property, Small, Muted, px, cy, key - 6, draw: d is not null);
-                float b = Value(g, d, change, vx, cy, vw);
+                float a = Wrapped(m, change.Property, Small, Muted, px, cy, key - 6, draw: d is not null);
+                float b = Value(m, d, change, vx, cy, vw);
                 cy = Math.Max(a, b) + 2;
             }
             foreach (var why in card.Why.Take(3))
-                cy = Wrapped(d ?? g, why, Tiny, Look, px, cy + 1, inner, maxLines: 2, draw: d is not null);
-            cy = Wrapped(d ?? g, "Matched by " + card.Badge + " · " + card.Meta, Tiny, Muted, px, cy + 3, inner, maxLines: 2, draw: d is not null);
-            if (status is not null) cy = Wrapped(d ?? g, status, Tiny, Look, px, cy + 2, inner, maxLines: 3, draw: d is not null);
+                cy = Wrapped(m, why, Tiny, Look, px, cy + 1, inner, maxLines: 2, draw: d is not null);
+            cy = Wrapped(m, "Matched by " + card.Badge + " · " + card.Meta, Tiny, Muted, px, cy + 3, inner, maxLines: 2, draw: d is not null);
+            if (status is not null) cy = Wrapped(m, status, Tiny, Look, px, cy + 2, inner, maxLines: 3, draw: d is not null);
             cy += 5;
             float bx = px;
             foreach (var (text, part, enabled) in new[] { ("Zoom to", Part.Zoom, true), ("Select in Rhino", Part.Select, canSelect), (ticked ? "Untick" : "Tick", Part.TickButton, true) })
             {
-                float bw = Width(g, text, Small) + 14;
+                float bw = Width(m, text, Small) + 14;
                 var rect = new RectangleF(bx, cy, bw, 17);
                 if (d is not null) Button(d, rect, text, ButtonBorder, Color.White, enabled ? Ink : Unchanged, Small);
                 else hits.Add(new Hit(part, rect, index, row));
@@ -552,7 +554,7 @@ public sealed class ReviewPanel
             return cy + 17 + 7 - y0;
         }
 
-        float h = Layout(null, 0, top) + 4;
+        float h = Layout(g, null, 0, top) + 4;
         // Hits were laid out at x = 0 in content coordinates, so they are already where the list expects them.
         y = top + h;
         return new Item
@@ -564,7 +566,7 @@ public sealed class ReviewPanel
             {
                 var rect = new RectangleF(x + left, yy, cardWidth, h - 6);
                 using (var path = Round(rect, 4)) using (var fill = new SolidBrush(CardBack)) using (var pen = new Pen(CardBorder, 1)) { gg.FillPath(fill, path); gg.DrawPath(pen, path); }
-                Layout(gg, x, yy);
+                Layout(gg, gg, x, yy);
             },
         };
     }

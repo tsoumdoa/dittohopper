@@ -27,6 +27,13 @@ public sealed class SnapshotComponent : DittoComponent
     private uint? liveDoc, savedDoc;
     private bool watching, refreshScheduled;
 
+    /// <summary>
+    /// How long a live snapshot waits after an edit before it is taken again, in milliseconds: edits in a row become
+    /// one refresh. Anything else that schedules a solution for a document edit (Review's stale check) waits as long,
+    /// since Grasshopper runs a schedule at its shortest delay.
+    /// </summary>
+    public const int RefreshDelay = 400;
+
     public SnapshotComponent()
         : base("Snapshot", "Snapshot",
             "Captures a Rhino model for Model Diff: a .3dm file (read without opening it), or the active document. " +
@@ -250,7 +257,7 @@ public sealed class SnapshotComponent : DittoComponent
     {
         if (refreshScheduled || Locked || OnPingDocument() is not { } doc) return;
         refreshScheduled = true;
-        doc.ScheduleSolution(400, _ =>
+        doc.ScheduleSolution(RefreshDelay, _ =>
         {
             refreshScheduled = false;
             ExpireSolution(false);

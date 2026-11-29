@@ -128,8 +128,9 @@ public sealed class ReviewChecklist
     {
         if (row.Event is { } e) return e.Id;
         var s = row.Set;
-        var parts = new List<string?> { s?.Kind.ToString(), s?.Change?.Property.ToString(), s?.Change?.Key };
-        parts.AddRange(row.Objects.Select(p => $"{p.A:N}>{p.B:N}"));
+        var parts = new Parts();
+        parts.Add(s?.Kind.ToString(), s?.Change?.Property.ToString(), s?.Change?.Key);
+        parts.List(row.Objects, (x, p) => x.Add(Id(p.A), Id(p.B)));
         return StableId.From("row", [.. parts]);
     }
 
@@ -145,104 +146,175 @@ public sealed class ReviewChecklist
         if (row.Set is not { } s) yield break;
         foreach (var pair in s.Objects)
             yield return new ReviewMember(
-                StableId.From("member", s.Kind.ToString(), s.Change?.Property.ToString(), s.Change?.Key, $"{pair.A:N}", $"{pair.B:N}"),
+                StableId.From("member", s.Kind.ToString(), s.Change?.Property.ToString(), s.Change?.Key, Id(pair.A), Id(pair.B)),
                 PairPrint(run, s, pair));
+    }
+
+    /// <summary>
+    /// The parts of a fingerprint. Every field is its own part, and every list is its count then its items, so the
+    /// length-prefixed hash (<see cref="StableId"/>) can never read two different values as the same bytes: user text
+    /// {a: "b,c=d"} and {a: "b", c: "d"} differ.
+    /// </summary>
+    private sealed class Parts : List<string?>
+    {
+        public void Add(params string?[] values) => AddRange(values);
+
+        public void List<T>(IEnumerable<T> items, Action<Parts, T> each)
+        {
+            var list = items.ToList();
+            Add(Num(list.Count));
+            foreach (var item in list) each(this, item);
+        }
     }
 
     /// <summary>
     /// One object's change, from structured values: an added or removed object whole (geometry hash, representation,
     /// placement, layer path and every attribute); a modified one by the changed property's values on both sides, the
-    /// change's from → to and the geometry ladder's verdict; a pairing by how it was matched.
+    /// change's from → to and the geometry ladder's verdict; a pairing by how it was matched. A change with a root cause
+    /// (a nested block edited inside, at any depth) also carries that event's fingerprint.
     /// </summary>
     private static string PairPrint(DiffIndex run, ChangeSet s, ObjectPair pair)
     {
         var a = pair.A is Guid ia ? run.ObjectA(ia) : null;
         var b = pair.B is Guid ib ? run.ObjectB(ib) : null;
         string? pathA = pair.A is Guid la ? run.LayerOfA(la) : null, pathB = pair.B is Guid lb ? run.LayerOfB(lb) : null;
-        var parts = new List<string?> { s.Kind.ToString() };
+        var parts = new Parts();
+        parts.Add(s.Kind.ToString());
         if (s.Kind != ChangeKind.Modified)
         {
-            parts.Add(Whole(a, pathA, run.ModelA));
-            parts.Add(Whole(b, pathB, run.ModelB));
+            Whole(parts, a, pathA, run.ModelA);
+            Whole(parts, b, pathB, run.ModelB);
         }
         else if (s.Change is { } c)
         {
-            parts.AddRange([c.Property.ToString(), c.Key, c.From, c.To, c.FromSource?.ToString(), c.ToSource?.ToString()]);
-            parts.Add(Slice(a, pathA, run.ModelA, c));
-            parts.Add(Slice(b, pathB, run.ModelB, c));
+            parts.Add(c.Property.ToString(), c.Key, c.From, c.To, c.FromSource?.ToString(), c.ToSource?.ToString());
+            Slice(parts, a, pathA, run.ModelA, c);
+            Slice(parts, b, pathB, run.ModelB, c);
             if (run.GeometryOf(pair) is { } g)
-                parts.AddRange([g.Level.ToString(), g.Detail, Num(g.MaxDeviation), Num(g.MeanDeviation), g.Rigid is { } r ? Matrix(r) : null]);
+            {
+                parts.Add(g.Level.ToString(), g.Detail, Num(g.MaxDeviation), Num(g.MeanDeviation));
+                Matrix(parts, g.Rigid);
+            }
             if (c.Property == PropertyKind.Pairing && pair.A is Guid m && run.MatchOfA(m) is { } match)
-                parts.AddRange([match.By.ToString(), Num(match.Confidence)]);
+                parts.Add(match.By.ToString(), Num(match.Confidence));
         }
+        parts.Add(s.RootCauseEventId);
+        if (s.RootCauseEventId is { } cause && run.Result.TableEvents.FirstOrDefault(e => e.Id == cause) is { } root)
+            parts.Add(EventPrint(run, root));
         return StableId.From("print", [.. parts]);
     }
 
     /// <summary>Everything a snapshot holds about an object.</summary>
-    private static string? Whole(ObjectRecord? o, string? path, ModelSnapshot model) => o is null ? null : string.Join("|",
-        o.Kind, Geometry(o), path, o.Name, Num(o.Color.Value), o.Color.Source, o.Material.Value, o.Material.Source,
-        o.Linetype.Value, o.Linetype.Source, Num(o.PrintWidth.Value), o.PrintWidth.Source, o.DisplayOrder,
-        string.Join(",", o.GroupIds.Order()), string.Join(",", o.UserText.OrderBy(kv => kv.Key, StringComparer.Ordinal).Select(kv => kv.Key + "=" + kv.Value)),
-        o.BlockDefinitionId, Block(model, o.BlockDefinitionId), o.InstanceXform is { } x ? Matrix(x) : null);
+    private static void Whole(Parts parts, ObjectRecord? o, string? path, ModelSnapshot model)
+    {
+        parts.Add(o is null ? "absent" : "present");
+        if (o is null) return;
+        parts.Add(o.Kind.ToString());
+        Geometry(parts, o);
+        parts.Add(path, o.Name, Num(o.Color.Value), o.Color.Source.ToString(), Id(o.Material.Value), o.Material.Source.ToString(),
+            Id(o.Linetype.Value), o.Linetype.Source.ToString(), Num(o.PrintWidth.Value), o.PrintWidth.Source.ToString(), Num(o.DisplayOrder));
+        parts.List(o.GroupIds.Order(), (x, g) => x.Add(Id(g)));
+        parts.List(o.UserText.OrderBy(kv => kv.Key, StringComparer.Ordinal), (x, kv) => x.Add(kv.Key, kv.Value));
+        parts.Add(Id(o.BlockDefinitionId));
+        Block(parts, model, o.BlockDefinitionId, 0);
+        Matrix(parts, o.InstanceXform);
+    }
 
     /// <summary>What a snapshot holds about the property a change is about.</summary>
-    private static string? Slice(ObjectRecord? o, string? path, ModelSnapshot model, PropertyChange c) => o is null ? null : c.Property switch
+    private static void Slice(Parts parts, ObjectRecord? o, string? path, ModelSnapshot model, PropertyChange c)
     {
-        PropertyKind.Transform or PropertyKind.Geometry => Geometry(o) + "|" + (o.InstanceXform is { } x ? Matrix(x) : ""),
-        PropertyKind.Layer => path,
-        PropertyKind.Block or PropertyKind.BlockContent => $"{o.BlockDefinitionId}|{Block(model, o.BlockDefinitionId)}",
-        PropertyKind.Color => $"{Num(o.Color.Value)}|{o.Color.Source}",
-        PropertyKind.Material => $"{o.Material.Value}|{o.Material.Source}",
-        PropertyKind.Linetype => $"{o.Linetype.Value}|{o.Linetype.Source}",
-        PropertyKind.PrintWidth => $"{Num(o.PrintWidth.Value)}|{o.PrintWidth.Source}",
-        PropertyKind.Name => o.Name,
-        PropertyKind.DisplayOrder => Num(o.DisplayOrder),
-        PropertyKind.Groups => string.Join(",", o.GroupIds.Order()),
-        PropertyKind.UserText => c.Key is { } k && o.UserText.TryGetValue(k, out var v) ? v : null,
-        _ => Geometry(o),
-    };
+        parts.Add(o is null ? "absent" : "present");
+        if (o is null) return;
+        switch (c.Property)
+        {
+            case PropertyKind.Transform or PropertyKind.Geometry:
+                Geometry(parts, o);
+                Matrix(parts, o.InstanceXform);
+                break;
+            case PropertyKind.Layer: parts.Add(path); break;
+            case PropertyKind.Block or PropertyKind.BlockContent:
+                parts.Add(Id(o.BlockDefinitionId));
+                Block(parts, model, o.BlockDefinitionId, 0);
+                break;
+            case PropertyKind.Color: parts.Add(Num(o.Color.Value), o.Color.Source.ToString()); break;
+            case PropertyKind.Material: parts.Add(Id(o.Material.Value), o.Material.Source.ToString()); break;
+            case PropertyKind.Linetype: parts.Add(Id(o.Linetype.Value), o.Linetype.Source.ToString()); break;
+            case PropertyKind.PrintWidth: parts.Add(Num(o.PrintWidth.Value), o.PrintWidth.Source.ToString()); break;
+            case PropertyKind.Name: parts.Add(o.Name); break;
+            case PropertyKind.DisplayOrder: parts.Add(Num(o.DisplayOrder)); break;
+            case PropertyKind.Groups: parts.List(o.GroupIds.Order(), (x, g) => x.Add(Id(g))); break;
+            case PropertyKind.UserText: parts.Add(c.Key is { } k && o.UserText.TryGetValue(k, out var v) ? v : null); break;
+            default: Geometry(parts, o); break;
+        }
+    }
 
-    private static string Geometry(ObjectRecord o) => $"{o.Geometry.Hash:x16}:{o.Geometry.Representation:x16}";
+    private static void Geometry(Parts parts, ObjectRecord o) =>
+        parts.Add(o.Geometry.Hash.ToString("x16", Inv), o.Geometry.Representation.ToString("x16", Inv));
 
-    private static string? Block(ModelSnapshot model, Guid? id) =>
-        id is Guid b && model.Blocks.FirstOrDefault(x => x.Id == b) is { } r
-            ? $"{r.ContentHash:x16}:{string.Join(",", r.Nested.Select(n => $"{n.DefinitionId:N}@{n.PlacementHash:x16}").Order())}"
-            : null;
+    /// <summary>A block definition's content, and its nested definitions' content at every depth (cycles stop at 16).</summary>
+    private static void Block(Parts parts, ModelSnapshot model, Guid? id, int depth)
+    {
+        var record = id is Guid b ? model.Blocks.FirstOrDefault(x => x.Id == b) : null;
+        parts.Add(record is null ? "none" : record.ContentHash.ToString("x16", Inv));
+        if (record is null || depth >= 16) return;
+        parts.List(record.Members.Select(m => (m.Hash, m.LayerId)).Order(), (x, m) => x.Add(m.Hash.ToString("x16", Inv), Id(m.LayerId)));
+        parts.List(record.Nested.Select(n => (n.DefinitionId, n.PlacementHash)).Order(), (x, n) =>
+        {
+            x.Add(Id(n.DefinitionId), n.PlacementHash.ToString("x16", Inv));
+            Block(x, model, n.DefinitionId, depth + 1);
+        });
+    }
 
     /// <summary>A table event, with the table entry's values on both sides.</summary>
     private static string EventPrint(DiffIndex run, TableEvent e)
     {
-        var parts = new List<string?>
-        {
-            e.Table.ToString(), e.Kind.ToString(), e.Property?.ToString(), e.Label, e.From, e.To, Num(e.AffectedObjects), e.Inferred.ToString(), Num(e.Confidence),
-        };
-        parts.AddRange(e.Shares.Select(x => $"{x.B:N}:{x.Objects}"));
-        parts.Add(Entry(run.ModelA, run.LayerPathsA, e.Table, e.A));
-        parts.Add(Entry(run.ModelB, run.LayerPathsB, e.Table, e.B));
+        var parts = new Parts();
+        parts.Add(e.Table.ToString(), e.Kind.ToString(), e.Property?.ToString(), e.Label, e.From, e.To, Num(e.AffectedObjects), e.Inferred.ToString(), Num(e.Confidence));
+        parts.List(e.Shares, (x, share) => x.Add(Id(share.B), share.Label, Num(share.Objects), Num(share.Share)));
+        Entry(parts, run.ModelA, run.LayerPathsA, e.Table, e.A);
+        Entry(parts, run.ModelB, run.LayerPathsB, e.Table, e.B);
         return StableId.From("print", [.. parts]);
     }
 
-    private static string? Entry(ModelSnapshot m, IReadOnlyDictionary<Guid, string> paths, TableKind table, Guid? id)
+    private static void Entry(Parts parts, ModelSnapshot m, IReadOnlyDictionary<Guid, string> paths, TableKind table, Guid? id)
     {
-        if (id is not Guid g) return null;
-        return table switch
+        parts.Add(Id(id));
+        if (id is not Guid g) return;
+        switch (table)
         {
-            TableKind.Layer => m.Layers.FirstOrDefault(l => l.Id == g) is { } l
-                ? string.Join("|", paths.GetValueOrDefault(g), Num(l.Color), l.LinetypeId, l.MaterialId, Num(l.PrintWidth), l.Visible, l.Locked)
-                : null,
-            TableKind.Block => m.Blocks.FirstOrDefault(b => b.Id == g) is { } b
-                ? $"{b.Name}|{Block(m, g)}|{string.Join(",", b.Members.Select(x => $"{x.Hash:x16}@{x.LayerId:N}").Order())}"
-                : null,
-            TableKind.Material => m.Materials.FirstOrDefault(x => x.Id == g) is { } t ? $"{t.Name}|{t.ContentHash:x16}" : null,
-            TableKind.Linetype => m.Linetypes.FirstOrDefault(x => x.Id == g) is { } t ? $"{t.Name}|{t.ContentHash:x16}" : null,
-            TableKind.Group => m.Groups.FirstOrDefault(x => x.Id == g)?.Name,
-            _ => null,
-        };
+            case TableKind.Layer when m.Layers.FirstOrDefault(l => l.Id == g) is { } l:
+                parts.Add(paths.GetValueOrDefault(g), Num(l.Color), Id(l.LinetypeId), Id(l.MaterialId), Num(l.PrintWidth), l.Visible.ToString(), l.Locked.ToString());
+                break;
+            case TableKind.Block when m.Blocks.FirstOrDefault(b => b.Id == g) is { } b:
+                parts.Add(b.Name);
+                Block(parts, m, g, 0);
+                break;
+            case TableKind.Material when m.Materials.FirstOrDefault(x => x.Id == g) is { } t:
+                parts.Add(t.Name, t.ContentHash.ToString("x16", Inv));
+                break;
+            case TableKind.Linetype when m.Linetypes.FirstOrDefault(x => x.Id == g) is { } t:
+                parts.Add(t.Name, t.ContentHash.ToString("x16", Inv));
+                break;
+            case TableKind.Group:
+                parts.Add(m.Groups.FirstOrDefault(x => x.Id == g)?.Name);
+                break;
+            default:
+                parts.Add("missing");
+                break;
+        }
     }
 
-    private static string Matrix(Xform x) => string.Join(",", x.Values.Select(v => Num(v)));
+    private static void Matrix(Parts parts, Xform? x)
+    {
+        parts.Add(x is null ? "none" : "xform");
+        if (x is not null) foreach (var v in x.Values) parts.Add(Num(v));
+    }
 
-    private static string? Num(double? v) => v?.ToString("R", System.Globalization.CultureInfo.InvariantCulture);
+    private static string? Id(Guid? id) => id?.ToString("N");
+
+    private static readonly System.Globalization.CultureInfo Inv = System.Globalization.CultureInfo.InvariantCulture;
+
+    private static string? Num(double? v) => v?.ToString("R", Inv);
 
     /// <summary>A row's position in the attached review; -1 for a row of another review.</summary>
     private int IndexOf(ReviewRow row) => rowIndex.TryGetValue(row, out int i) ? i : -1;

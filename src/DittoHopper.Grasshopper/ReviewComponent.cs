@@ -21,8 +21,9 @@ public sealed class ReviewComponent : DittoComponent
     /// <summary>The panel's default and smallest size, in canvas units: the body, without the parameter columns.</summary>
     public static readonly SizeF DefaultSize = new(466, 548), MinimumSize = new(320, 340);
 
-    private (DiffRun Source, string Scope, DiffRun Run)? scoped;
-    private (DiffRun Run, string Gate, Review Review)? built;
+    // Cached by the pattern lists themselves, item by item: ["A", "B"] and ["A\nB"] are different inputs.
+    private (DiffRun Source, IReadOnlyList<string> Scope, DiffRun Run)? scoped;
+    private (DiffRun Run, IReadOnlyList<string> Gate, Review Review)? built;
     private List<DiffScene.Item> focusItems = [];
     private List<Polyline> ghostLines = [];
     /// <summary>Ghost items with no outline to dash (a point, a closed mesh, a SubD): drawn thin instead.</summary>
@@ -180,7 +181,11 @@ public sealed class ReviewComponent : DittoComponent
     /// <summary>A solve that reviewed nothing (Result empty, or not a result) leaves nothing of the last one shown.</summary>
     protected override void AfterSolveInstance()
     {
-        if (solved is null) Forget();
+        if (solved is null)
+        {
+            Forget();
+            Watch(null);
+        }
         base.AfterSolveInstance();
     }
 
@@ -191,7 +196,12 @@ public sealed class ReviewComponent : DittoComponent
     {
         // One Review shows one result. Further items (or branches) get no output, and nothing of theirs reaches the
         // checklist, the watch or Ok.
-        if (da.Iteration > 0) return;
+        if (da.Iteration > 0)
+        {
+            // No output at all for the others: not a null per item, which would pad Changes and Ok.
+            da.DisableGapLogic();
+            return;
+        }
         Forget();
         da.SetData(2, false);
         int items = Params.Input[0].VolatileDataCount;
@@ -244,20 +254,18 @@ public sealed class ReviewComponent : DittoComponent
     private DiffRun Scoped(DiffRun source, IReadOnlyList<string> scope)
     {
         if (scope.Count == 0 || scope.SequenceEqual(source.Result.Settings.ScopePatterns, StringComparer.Ordinal)) return source;
-        string key = string.Join("\n", scope);
-        if (scoped is { } c && ReferenceEquals(c.Source, source) && c.Scope == key) return c.Run;
+        if (scoped is { } c && ReferenceEquals(c.Source, source) && c.Scope.SequenceEqual(scope, StringComparer.Ordinal)) return c.Run;
         var settings = source.Result.Settings with { ScopeGlob = null, ScopeGlobs = [.. scope] };
         var run = new DiffRun(RhinoDiff.Diff(source.A, source.B, settings), source.A, source.B);
-        scoped = (source, key, run);
+        scoped = (source, [.. scope], run);
         return run;
     }
 
     private Review Built(DiffRun run, IReadOnlyList<string> gate)
     {
-        string key = string.Join("\n", gate);
-        if (built is { } c && ReferenceEquals(c.Run, run) && c.Gate == key) return c.Review;
+        if (built is { } c && ReferenceEquals(c.Run, run) && c.Gate.SequenceEqual(gate, StringComparer.Ordinal)) return c.Review;
         var review = Core.Review.Build(run, gate);
-        built = (run, key, review);
+        built = (run, [.. gate], review);
         return review;
     }
 
@@ -395,9 +403,13 @@ public sealed class ReviewComponent : DittoComponent
 
     // ---- Stale: follow B's document while it is the open document. ----
 
+    /// <summary>True while this component listens to B's document: only with a live B, a solved result, and a loaded definition.</summary>
+    public bool Watching => watched is not null;
+
     private void Watch(DiffRun? run)
     {
-        uint? sn = run?.B.DocumentSerialNumber;
+        // An unloaded or closing definition listens to nothing, even when forced to solve; loading it watches again.
+        uint? sn = OnPingDocument()?.Context is GH_DocumentContext.Unloaded or GH_DocumentContext.Close ? null : run?.B.DocumentSerialNumber;
         if (sn == watched) return;
         if (watched is not null)
         {
@@ -424,40 +436,49 @@ public sealed class ReviewComponent : DittoComponent
     }
 
     /// <summary>
-    /// When the last solve output a True Ok that no longer holds, expires this component now (or right after the
-    /// solution in progress) and asks for a solution. The other outputs don't depend on staleness.
+    /// When the last solve output a True Ok that no longer holds, expires this component and asks for a solution.
+    /// <para>
+    /// Evaluation order: Ok describes the model as it was when the solution that computed it started. Review never
+    /// changes its outputs during a solution: a change heard while one runs (a component editing the model, say) is
+    /// picked up by the next solution, which this schedules. Outside a solution it expires at once, so any solution
+    /// that follows, whatever triggers it, recomputes Ok. Pending callbacks are coalesced, and each one checks again
+    /// that this component is still in that document, still unlocked, and still shows a True Ok that no longer holds.
+    /// </para>
+    /// <para>
+    /// The solution it asks for waits <see cref="SnapshotComponent.RefreshDelay"/>, the live Snapshot's debounce:
+    /// Grasshopper runs a schedule at its shortest delay, so a shorter one here would rebuild a live diff upstream on
+    /// every keystroke of an edit.
+    /// </para>
     /// </summary>
     private void ExpireIfStale()
     {
         if (!lastOk || !Stale || Locked || OnPingDocument() is not { } doc) return;
-        if (doc.SolutionState == GH_ProcessStep.Process)
+        if (!Solving(doc))
         {
-            doc.ScheduleSolution(5, _ => ExpireSolution(false));
+            ExpireSolution(false);
+            doc.ScheduleSolution(SnapshotComponent.RefreshDelay);
             return;
         }
-        ExpireSolution(false);
-        doc.ScheduleSolution(5);
+        if (expiryPending) return;
+        expiryPending = true;
+        doc.ScheduleSolution(SnapshotComponent.RefreshDelay, scheduled =>
+        {
+            expiryPending = false;
+            if (!ReferenceEquals(OnPingDocument(), scheduled) || Solving(scheduled)) return;
+            if (lastOk && Stale && !Locked) ExpireSolution(false);
+        });
     }
 
-    public override void AddedToDocument(GH_Document document)
-    {
-        document.SolutionStart += OnSolutionStart;
-        base.AddedToDocument(document);
-    }
+    private bool expiryPending;
+
+    private static bool Solving(GH_Document doc) => doc.SolutionState == GH_ProcessStep.Process;
 
     public override void RemovedFromDocument(GH_Document document)
     {
-        document.SolutionStart -= OnSolutionStart;
         Watch(null);
         scoped = null;
         built = null;
         base.RemovedFromDocument(document);
-    }
-
-    /// <summary>A safety net: any solution of this definition first re-checks a True Ok against B's document.</summary>
-    private void OnSolutionStart(object sender, GH_SolutionEventArgs e)
-    {
-        if (lastOk && Stale && !Locked) ExpireSolution(false);
     }
 
     public override void DocumentContextChanged(GH_Document document, GH_DocumentContext context)

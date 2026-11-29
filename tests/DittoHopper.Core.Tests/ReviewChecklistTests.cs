@@ -290,4 +290,63 @@ public class ReviewChecklistTests
         Assert.Null(c.Review);
         Assert.Single(c.Ticks); // kept for when the result comes back
     }
+
+    /// <summary>
+    /// Sol's repro: user text {a: "b,c=d"} and {a: "b", c: "d"} must fingerprint apart. A ticked out-of-scope addition
+    /// whose user text changes that way is a different object now: its tick clears and Ok goes with it.
+    /// </summary>
+    [Fact]
+    public void FingerprintsKeepFieldBoundaries_UserTextThatJoinsTheSameStillDiffers()
+    {
+        static Review Revision(Dictionary<string, string> text)
+        {
+            var a = new SnapshotBuilder();
+            var grid = a.Layer("Grid");
+            a.Layer("Facade");
+            a.Object(grid, o => o with { Name = "Grid-A" });
+            var b = a.Clone();
+            b.Object(grid, o => o with { Name = "Grid-X", UserText = text }, hash: 0x77);
+            var (ma, mb) = (a.Build(), b.Build());
+            return Review.Build(new DiffIndex(ModelDiff.Diff(ma, mb, Scoped), ma, mb));
+        }
+        var c = new ReviewChecklist();
+        c.Attach(Revision(new() { ["a"] = "b,c=d" }));
+        c.SetTicked(Row(c, "Grid-X"), true);
+        Assert.True(c.Verdict(false).Ok);
+
+        Assert.Equal(1, c.Attach(Revision(new() { ["a"] = "b", ["c"] = "d" })));
+        Assert.False(c.IsTicked(Row(c, "Grid-X")));
+        Assert.False(c.Verdict(false).Ok);
+    }
+
+    /// <summary>
+    /// A nested block edited inside: each outer instance has a nested-block change whose root cause is the inner
+    /// definition's event. Edited again (another content), the instances' change is a different one: their ticks clear,
+    /// though the outer definition's own content didn't change.
+    /// </summary>
+    [Fact]
+    public void ANestedBlockEditedAgainClearsTheOuterInstancesTicks()
+    {
+        static Review Revision(ulong innerContent)
+        {
+            var (a, b, inner, _) = Fixtures.NestedBlock();
+            b.EditBlock(inner, d => d with { ContentHash = innerContent });
+            var (ma, mb) = (a.Build(), b.Build());
+            return Review.Build(new DiffIndex(ModelDiff.Diff(ma, mb), ma, mb));
+        }
+        var c = new ReviewChecklist();
+        c.Attach(Revision(11));
+        var nested = c.Review!.Rows.Where(r => r.Set?.Change?.Property == PropertyKind.BlockContent).ToList();
+        Assert.NotEmpty(nested);
+        Assert.All(nested, r => Assert.NotNull(r.Set!.RootCauseEventId));
+        foreach (var row in c.Review.Rows) c.SetTicked(row, true);
+
+        Assert.Equal(0, c.Attach(Revision(11)));
+        Assert.All(c.Review!.Rows, r => Assert.True(c.IsTicked(r), r.Description));
+
+        c.Attach(Revision(12));
+        var again = c.Review!.Rows.Where(r => r.Set?.Change?.Property == PropertyKind.BlockContent).ToList();
+        Assert.NotEmpty(again);
+        Assert.All(again, r => Assert.False(c.IsTicked(r), r.Description));
+    }
 }

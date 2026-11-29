@@ -468,8 +468,11 @@ public sealed class ReviewComponentTests(RhinoHost host, ITestOutputHelper outpu
 
         Assert.Contains("Review shows one result; this input has 2.", Gh.Errors(d.Review));
         Assert.Same(((ResultGoo)firstResult).Value, d.Review.Run);
-        Assert.Single(Gh.Out(d.Review, 0));
-        Assert.Single(Gh.Out(d.Review, 2));
+        // Raw counts, nulls included: one entry each, not one per input item.
+        Assert.Single(d.Review.Params.Output[0].VolatileData.AllData(false));
+        Assert.Single(d.Review.Params.Output[2].VolatileData.AllData(false));
+        Assert.Empty(d.Review.Params.Output[1].VolatileData.AllData(false)); // nothing focused
+        Assert.Equal(1, d.Review.Params.Output[0].VolatileData.PathCount);
         Assert.Contains(d.Review.Review!.Rows, r => r.Name == "C-01");
         Assert.DoesNotContain(d.Review.Review.Rows, r => r.Name == "S-01");
         Assert.Equal(VerdictTone.Pass, d.Review.Verdict.Tone); // the second result's slab move would fail this gate
@@ -604,6 +607,174 @@ public sealed class ReviewComponentTests(RhinoHost host, ITestOutputHelper outpu
         Gh.Solve(d.Doc);
         Assert.True(d.Review.Checklist.IsTicked(d.Row("C-01")));
         Assert.True(d.Ok);
+    });
+
+    /// <summary>
+    /// Sol's repro: with a held result, Gate changes from two items [Walls, Structure::Slabs] to one item holding both
+    /// names on two lines. That is a different gate (its one pattern matches no layer), not the cached one.
+    /// </summary>
+    [RhinoFact]
+    public void AGateOfOneTwoLineItemIsNotTheGateOfTwoItems() => host.Run(() =>
+    {
+        Gh.Load();
+        var pair = Pair("review-gate-key");
+        var d = Solve(pair.A, pair.B);
+        using var doc = d.Doc;
+        Hold(d, d.DiffOutput);
+        Gh.Set(d.Review.Params.Input[2], new GH_String("Walls"), new GH_String("Structure::Slabs"));
+        Gh.Solve(d.Doc);
+        Assert.Equal(VerdictTone.Fail, d.Review.Verdict.Tone); // the wall moved
+        Assert.Equal(["Walls", "Structure::Slabs"], d.Review.Review!.Gate!.Layers.Split(", "));
+
+        Gh.Set(d.Review.Params.Input[2], new GH_String("Walls\nStructure::Slabs"));
+        Gh.Solve(d.Doc);
+        Assert.Contains("No layer in A or B matches Walls\nStructure::Slabs", Gh.Errors(d.Review));
+        Assert.StartsWith("No layer in A or B matches", Assert.Single(d.Review.Review!.Gate!.Why));
+
+        // Scope too: two items, then one two-line item.
+        Gh.Set(d.Review.Params.Input[1], new GH_String("Walls"), new GH_String("Structure::*"));
+        Gh.Solve(d.Doc);
+        Assert.Equal("Walls, Structure::*", d.Review.Run!.Result.Settings.ScopeText);
+        Gh.Set(d.Review.Params.Input[1], new GH_String("Walls\nStructure::*"));
+        Gh.Solve(d.Doc);
+        Assert.Equal(["Walls\nStructure::*"], d.Review.Run!.Result.Settings.ScopePatterns);
+    });
+
+    /// <summary>Edits B's document from inside a solution, as a component that writes to the model would.</summary>
+    private sealed class EditDuringSolve : GH_Component
+    {
+        public RhinoDoc? Rhino;
+        public int Edits;
+        public EditDuringSolve() : base("Edit during solve", "Edit", "Test only.", "Test", "Test") { }
+        public override Guid ComponentGuid => new("0d1c3f3e-5a3b-4a8e-9e44-3c6c1e0f7a11");
+        protected override void RegisterInputParams(GH_InputParamManager p) { }
+        protected override void RegisterOutputParams(GH_OutputParamManager p) { }
+        public bool SawReviewSolving;
+        public ReviewComponent? Review;
+
+        protected override void SolveInstance(IGH_DataAccess da)
+        {
+            if (Rhino is null) return;
+            for (int i = 0; i < Edits; i++) Move(Rhino, "column", 10);
+            SawReviewSolving = OnPingDocument()!.SolutionState == GH_ProcessStep.Process;
+        }
+    }
+
+    private static object? Field(GH_Document doc, string name) =>
+        typeof(GH_Document).GetField(name, System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.GetValue(doc);
+
+    /// <summary>
+    /// Ok describes the model as of the start of the solution that computed it. An edit made during a solution doesn't
+    /// expire Review in it: its outputs hold, and the next solution (which the edit schedules, no sooner than the live
+    /// Snapshot's debounce) recomputes Ok. Several edits in one solution schedule one check.
+    /// </summary>
+    [RhinoFact]
+    public void AnEditDuringASolutionIsPickedUpByTheNextOne() => host.Run(() =>
+    {
+        Gh.Load();
+        var pair = FixturePair.Create("review-nested", BuildModel, _ => { });
+        var rhino = RhinoDoc.OpenHeadless(pair.A);
+        var previous = RhinoDoc.ActiveDoc;
+        RhinoDoc.ActiveDoc = rhino;
+        try
+        {
+            var d = Solve(pair.A, null, gate: "Structure::*");
+            using var doc = d.Doc;
+            Hold(d, d.DiffOutput);
+            Assert.Equal(true, OkOut(d));
+            var editor = new EditDuringSolve { Rhino = rhino, Edits = 3, Review = d.Review };
+            editor.CreateAttributes();
+            d.Doc.AddObject(editor, false);
+            int before = ((System.Collections.IList)Field(d.Doc, "m_scheduleDelegates")!).Count;
+
+            Unrelated(d.Doc); // the editor solves (it was just added) and moves the column three times mid-solve
+            Assert.True(editor.SawReviewSolving);
+            Assert.True(d.Review.Stale);
+            Assert.Equal(true, OkOut(d)); // as of the start of that solution: nothing changed mid-solve
+            Assert.Equal(GH_SolutionPhase.Computed, d.Review.Phase);
+            int pending = ((System.Collections.IList)Field(d.Doc, "m_scheduleDelegates")!).Count - before;
+            Assert.InRange(pending, 1, 2); // Review's one check (coalesced), and possibly the live Snapshot's refresh
+            Assert.True((int)Field(d.Doc, "m_scheduleDelay")! >= SnapshotComponent.RefreshDelay);
+
+            // The next solution runs the scheduled check first: Ok is recomputed against the edited model.
+            editor.Edits = 0;
+            Unrelated(d.Doc);
+            Assert.Equal(false, OkOut(d));
+        }
+        finally
+        {
+            RhinoDoc.ActiveDoc = previous;
+            rhino.Dispose();
+        }
+    });
+
+    /// <summary>
+    /// The live Snapshot waits <see cref="SnapshotComponent.RefreshDelay"/> after an edit, so typing doesn't rebuild the
+    /// diff per keystroke. Review's own stale check must not shorten that: the document's pending solution waits at
+    /// least as long, and the diff upstream is not rebuilt by the edit itself.
+    /// </summary>
+    [RhinoFact]
+    public void AStaleCheckWaitsForTheLiveSnapshotsDebounce() => host.Run(() =>
+    {
+        Gh.Load();
+        var pair = FixturePair.Create("review-debounce", BuildModel, _ => { });
+        var rhino = RhinoDoc.OpenHeadless(pair.A);
+        var previous = RhinoDoc.ActiveDoc;
+        RhinoDoc.ActiveDoc = rhino;
+        try
+        {
+            var d = Solve(pair.A, null, gate: "Structure::*");
+            using var doc = d.Doc;
+            Assert.Equal(true, OkOut(d));
+            var diff = d.DiffOutput;
+            Move(rhino, "column", 100);
+            Assert.True((int)Field(d.Doc, "m_scheduleDelay")! >= SnapshotComponent.RefreshDelay,
+                $"a solution was scheduled after {Field(d.Doc, "m_scheduleDelay")} ms");
+            Assert.Equal(GH_SolutionPhase.Computed, d.Diff.Phase); // the edit expired Review alone
+            Assert.Same(diff, d.DiffOutput);
+        }
+        finally
+        {
+            RhinoDoc.ActiveDoc = previous;
+            rhino.Dispose();
+        }
+    });
+
+    /// <summary>The document watch lives only while there is a live result, and never while the definition is unloaded.</summary>
+    [RhinoFact]
+    public void TheWatchEndsWithTheResultAndStaysOffWhileUnloaded() => host.Run(() =>
+    {
+        Gh.Load();
+        var pair = FixturePair.Create("review-watch", BuildModel, _ => { });
+        var rhino = RhinoDoc.OpenHeadless(pair.A);
+        var previous = RhinoDoc.ActiveDoc;
+        RhinoDoc.ActiveDoc = rhino;
+        try
+        {
+            var d = Solve(pair.A, null);
+            using var doc = d.Doc;
+            Assert.True(d.Review.Watching);
+
+            var source = d.Review.Params.Input[0].Sources.Single();
+            d.Review.Params.Input[0].RemoveAllSources();
+            Gh.Solve(d.Doc);
+            Assert.False(d.Review.Watching);
+            Gh.Wire(source, d.Review.Params.Input[0]);
+            Gh.Solve(d.Doc);
+            Assert.True(d.Review.Watching);
+
+            d.Doc.Context = GH_DocumentContext.Unloaded;
+            Assert.False(d.Review.Watching);
+            Gh.Solve(d.Doc); // forced, while unloaded
+            Assert.False(d.Review.Watching);
+            d.Doc.Context = GH_DocumentContext.Loaded;
+            Assert.True(d.Review.Watching);
+        }
+        finally
+        {
+            RhinoDoc.ActiveDoc = previous;
+            rhino.Dispose();
+        }
     });
 
     private static void Move(RhinoDoc doc, string truth, double dx)
