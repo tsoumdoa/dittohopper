@@ -25,10 +25,10 @@ public sealed class PanelPerformanceTests(ITestOutputHelper output)
         var (ma, mb) = (a.Build(), b.Build());
         var review = Review.Build(new DiffIndex(ModelDiff.Diff(ma, mb), ma, mb));
         Assert.Equal(5000, review.Rows.Count);
-        var checklist = new ReviewChecklist();
-        checklist.Attach(review);
-        checklist.Focus(review.Rows[3]);
-        var view = new ReviewPanel.View(review, checklist, checklist.Verdict(false), "A → B", false, null, checklist.Revision);
+        var state = new PanelState();
+        state.Attach(review);
+        state.Focus(review.Rows[3]);
+        var view = new ReviewPanel.View(review, state, state.Verdict(false), "A → B", false, null, state.Revision);
 
         var panel = new ReviewPanel();
         using var bitmap = new Bitmap(600, 700);
@@ -75,10 +75,10 @@ public sealed class PanelPerformanceTests(ITestOutputHelper output)
         b.Edit(g0, o => o with { Color = new Sourced<int>(unchecked((int)0xFFFF0000), ValueSource.ByObject) });
         var (ma, mb) = (a.Build(), b.Build());
         var review = Review.Build(new DiffIndex(ModelDiff.Diff(ma, mb, new DiffSettings { ScopeGlob = "Walls" }), ma, mb));
-        var checklist = new ReviewChecklist();
-        checklist.Attach(review);
-        checklist.Focus(review.Rows[0]); // the card is part of the cached layout
-        var view = new ReviewPanel.View(review, checklist, checklist.Verdict(false), "A → B", true, "A note in the card.", checklist.Revision);
+        var state = new PanelState();
+        state.Attach(review);
+        state.Focus(review.Rows[0]); // the card is part of the cached layout
+        var view = new ReviewPanel.View(review, state, state.Verdict(false), "A → B", true, "A note in the card.", state.Revision);
         var panel = new ReviewPanel();
         var body = new RectangleF(10, 10, 466, 548);
         float scroll = 0;

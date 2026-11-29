@@ -190,7 +190,7 @@ public sealed class ReviewAttributes(ModelDiffComponent owner) : GH_ComponentAtt
     {
         if (e.Button != MouseButtons.Left) return base.RespondToMouseDown(sender, e);
         var hit = HitAt(sender, e.CanvasLocation);
-        // A row as painted. If the component solved since that paint (a new result, a tick elsewhere), the row under the
+        // A row as painted. If the component solved since that paint (a new result, a new focus), the row under the
         // mouse may be another one now: the click only repaints, and the next click acts on what is shown.
         if (hit.Row is not null && Panel.PaintedRevision != Owner.PanelRevision)
         {
@@ -221,9 +221,6 @@ public sealed class ReviewAttributes(ModelDiffComponent owner) : GH_ComponentAtt
             case Part.Tab:
                 Scroll = 0;
                 Owner.SetTab((ReviewTab)hit.Index);
-                return GH_ObjectResponse.Handled;
-            case Part.Tick or Part.TickButton when Row() is { } row:
-                Owner.ToggleTick(row);
                 return GH_ObjectResponse.Handled;
             case Part.Row when Row() is { } row:
                 Owner.Focus(row);
@@ -273,7 +270,7 @@ public sealed class ReviewAttributes(ModelDiffComponent owner) : GH_ComponentAtt
                 return GH_ObjectResponse.Handled;
         }
         var hit = HitAt(sender, e.CanvasLocation);
-        var row = hit.Part is Part.Row or Part.Tick ? hit.Row : null;
+        var row = hit.Part is Part.Row ? hit.Row : null;
         sender.Cursor = hit.Part == Part.Grip ? Cursors.SizeNWSE : hit.Part is Part.None or Part.Verdict ? Cursors.Default : Cursors.Hand;
         if (!ReferenceEquals(row, hover))
         {
@@ -317,8 +314,8 @@ public sealed class ReviewAttributes(ModelDiffComponent owner) : GH_ComponentAtt
                     Environment.NewLine + "Matched by " + row.Badge + ". Click to focus, double-click to zoom to it.";
                 return;
             case Part.Verdict:
-                e.Title = Owner.Verdict.Badge + " · " + Owner.Verdict.OkText;
-                e.Text = Owner.Stale ? "B is the open document and it changed after this review, so the review and its gate no longer describe it. It clears when the diff is computed again."
+                e.Title = Owner.Verdict.Badge + (Owner.Verdict.Pass is bool pass ? " · Pass = " + (pass ? "true" : "false") : "");
+                e.Text = Owner.Stale ? "B is the open document and it changed after this diff, so the diff and its gate no longer describe it, and Pass is False. It clears when the diff is computed again."
                     : review?.Gate is { } gate ? string.Join(Environment.NewLine, gate.Why) : Owner.Verdict.Text;
                 return;
             case Part.Message:

@@ -13,13 +13,13 @@ namespace DittoHopper.Grasshopper;
 /// <summary>
 /// Model Diff: compares model A (before) with model B (after), and its body is the review panel. A and B are Snapshots
 /// or .3dm paths; an empty B is the open document, live. The panel lists the changes grouped (Needs a look, Table events,
-/// In scope), with filter chips, an Unchanged tab, a card for the focused row and a tick box per row; ticks are saved in
-/// the .gh file (<see cref="ReviewChecklist"/> decides what a tick means). Outputs: the whole Result, the picked rows
-/// (Changes), the focused row's geometry, Ok, and Pass (the gate alone). The preview draws only the focused row.
+/// In scope), with filter chips, an Unchanged tab and a card for the focused row; the chips, tab and focus are saved in
+/// the .gh file (<see cref="PanelState"/>). Outputs: the whole Result, the visible rows (Changes), the focused row's
+/// geometry, and Pass: the gate's verdict while the diff is current. The preview draws only the focused row.
 /// <para>
 /// Caching: the diff is matched again only when A, B or the settings change (<see cref="MatchRuns"/>); a new Scope only
-/// re-flags and regroups the matched diff (<see cref="FlagRuns"/>); a new Gate only re-checks the gate. Ticks, focus,
-/// chips, tabs and Compact never touch the diff.
+/// re-flags and regroups the matched diff (<see cref="FlagRuns"/>); a new Gate only re-checks the gate. Focus, chips,
+/// tabs and Compact never touch the diff.
 /// </para>
 /// </summary>
 public sealed class ModelDiffComponent : DittoComponent
@@ -36,7 +36,8 @@ public sealed class ModelDiffComponent : DittoComponent
     private List<Polyline> ghostLines = [];
     /// <summary>Ghost items with no outline to dash (a point, a closed mesh, a SubD): drawn thin instead.</summary>
     private List<DiffScene.Item> ghostThin = [];
-    private bool lastOk;
+    /// <summary>The last solve output Pass = True: the stale checks watch for it to stop holding.</summary>
+    private bool lastPass;
     private BoundingBox focusBox = BoundingBox.Empty;
     private uint? watched;
     private SizeF size = DefaultSize;
@@ -45,11 +46,9 @@ public sealed class ModelDiffComponent : DittoComponent
         : base("Model Diff", "Diff",
             "Compares model A (before) with model B (after) and shows the result as a review panel on the canvas. A and B are " +
             "Snapshots or .3dm paths; leave B empty for the open document, live. Each change is reported once, at its root " +
-            "cause, grouped with what needs a look first. Tick each row once you've checked it: ticks are saved in the .gh file " +
-            "and clear when that change becomes a different one. Click a row to focus it, double-click to zoom to it; drag the " +
-            "bottom-right corner to resize, or right-click for Compact. Changes passes on the ticked rows, or every row the " +
-            "chips show when none is ticked. Ok is True when the gate passes, every row that needs a look is ticked and the " +
-            "model hasn't changed since the diff; Pass is the gate alone.",
+            "cause, grouped with what needs a look first. Click a row to focus it, double-click to zoom to it; drag the " +
+            "bottom-right corner to resize, or right-click for Compact. Changes passes on the rows the filter chips show. " +
+            "Pass is True when nothing on the Gate's layers changed and the model hasn't changed since the diff.",
             DiffPanel)
     {
         sources = new SnapshotSource(this);
@@ -79,7 +78,7 @@ public sealed class ModelDiffComponent : DittoComponent
         p[3].Optional = true;
         p.AddTextParameter("Gate", "Gate",
             "Layers that must not change: Pass is False, with reasons, if anything on them changed, if a fuzzy pairing there " +
-            "needs review, or if any pattern matches no layer. * checks the whole model. " +
+            "needs review, or if any pattern matches no layer. * checks the whole model. Without a Gate, Pass has no data. " +
             LayerPatterns.Help.Replace("Empty: every layer.", "Empty: no gate."),
             GH_ParamAccess.list);
         p[4].Optional = true;
@@ -91,20 +90,17 @@ public sealed class ModelDiffComponent : DittoComponent
             "The whole diff. Connect to Diff Filter (the added, removed and modified objects, and the table events) or Diff " +
             "Preview; a Panel shows its summary.", GH_ParamAccess.item);
         p.AddGenericParameter("Changes", "Changes",
-            "The rows you picked, as a result with only their change sets and table events: the ticked rows, or, when none is " +
-            "ticked, every row the filter chips show. Connect to Diff Filter or Diff Preview.",
+            "The rows the filter chips show, as a result with only their change sets and table events (the whole diff with " +
+            "every chip on). Connect to Diff Filter or Diff Preview.",
             GH_ParamAccess.item);
         p.AddGeometryParameter("Focus", "Focus",
             "The focused row's objects in the Rhino document's units (A's without one): as they are in B, or as they were in A " +
             "for removed ones. A block instance is its insertion point.",
             GH_ParamAccess.list);
-        p.AddBooleanParameter("Ok", "Ok",
-            "True only when the gate passes (or there is none), every row that needs a look is ticked, and the diff is not " +
-            "stale: when B is the open document, it hasn't changed since. Use it to gate a Bake or a Data Dam.",
-            GH_ParamAccess.item);
         p.AddBooleanParameter("Pass", "Pass",
-            "The gate alone: True when nothing on the Gate's layers changed. No data without a Gate. The reasons are in the " +
-            "verdict line's tooltip.", GH_ParamAccess.item);
+            "True when nothing on the Gate's layers changed and the diff is current. False when the gate fails, or when B is " +
+            "the open document and it changed since the diff (stale), as of the start of this solution. No data without a " +
+            "Gate. The reasons are in the verdict line's tooltip. Use it to gate a Bake or a Data Dam.", GH_ParamAccess.item);
     }
 
     /// <summary>How many times the diff was matched (snapshots and settings), flagged (a scope) and reviewed (a gate): for tests of the caching.</summary>
@@ -115,13 +111,13 @@ public sealed class ModelDiffComponent : DittoComponent
     /// <summary>The snapshots this component takes itself (a path, the open document); <see cref="SnapshotSource.Taken"/> counts them.</summary>
     public SnapshotSource Sources => sources;
 
-    /// <summary>The small card: the verdict, the counts and the progress, as when zoomed out. Saved with the component.</summary>
+    /// <summary>The small card: the verdict and the counts, as when zoomed out. Saved with the component.</summary>
     public bool Compact { get; set; }
 
-    /// <summary>Ticks, chips, tab and focus: saved with the component.</summary>
-    public ReviewChecklist Checklist { get; } = new();
+    /// <summary>Chips, tab and focus: saved with the component.</summary>
+    public PanelState State { get; } = new();
 
-    public Review? Review => Run is null ? null : Checklist.Review;
+    public Review? Review => Run is null ? null : State.Review;
 
     /// <summary>The diff shown: A against B with the settings and the Scope.</summary>
     public DiffRun? Run { get; private set; }
@@ -139,13 +135,13 @@ public sealed class ModelDiffComponent : DittoComponent
     private static float Clamp(float v, float min, float fallback) => float.IsFinite(v) ? Math.Clamp(v, min, MaximumSide) : fallback;
 
     /// <summary>
-    /// B is the open document and it changed since the review, or it has closed: the review no longer describes the
-    /// model, so the panel says so and Ok is False until a solve with a new diff. Read live, so the panel shows it at once.
+    /// B is the open document and it changed since the diff, or it has closed: the diff no longer describes the model,
+    /// so the panel says so and Pass is False until a solve with a new diff. Read live, so the panel shows it at once.
     /// </summary>
     public bool Stale => Run is { } run && (run.BOutOfDate || run.BDocumentClosed);
 
     /// <summary>
-    /// The staleness Ok is judged by: as of the start of the current (or last) solution, so the verdict doesn't depend
+    /// The staleness Pass is judged by: as of the start of the current (or last) solution, so the verdict doesn't depend
     /// on which components run first. An edit made during the solution counts from the next one, which it schedules.
     /// </summary>
     private bool StaleAtStart(DiffRun run) =>
@@ -171,21 +167,21 @@ public sealed class ModelDiffComponent : DittoComponent
     private string? status;
     private int revision;
 
-    /// <summary>The verdict line; "No result" while Result is empty, whatever was reviewed before.</summary>
-    public Verdict Verdict => Run is null ? ReviewChecklist.NoResult : Checklist.Verdict(Stale);
+    /// <summary>The verdict line; "No result" while A is empty, whatever was diffed before.</summary>
+    public Verdict Verdict => Run is null ? PanelState.NoResult : State.Verdict(Stale);
 
     /// <summary>The open document that B is, live, or null when B is a file. Select in Rhino works only then.</summary>
     public RhinoDoc? BDocument => Run?.BDocument;
 
     /// <summary>
-    /// Changes whenever what the panel shows changes: a solve, a tick, a chip, the tab, the focus, a note. A click on a
+    /// Changes whenever what the panel shows changes: a solve, a chip, the tab, the focus, a note. A click on a
     /// part painted under another revision is ignored, so it can never act on a row that has since moved.
     /// </summary>
-    public int PanelRevision => unchecked(Checklist.Revision * 397 + revision);
+    public int PanelRevision => unchecked(State.Revision * 397 + revision);
 
     /// <summary>What the panel paints: everything it reads from this component, in one place.</summary>
     public ReviewPanel.View View => new(
-        Review, Checklist, Verdict,
+        Review, State, Verdict,
         Run is { } run ? $"{Source(run.Result.A.Source)} → {(run.B.DocumentSerialNumber is null ? Source(run.Result.B.Source) : "this document")}" : "",
         BDocument is not null, Status, PanelRevision) { Compact = Compact };
 
@@ -208,13 +204,13 @@ public sealed class ModelDiffComponent : DittoComponent
     }
 
     /// <summary>
-    /// Drops the last result: its verdict, Ok and preview. The ticks stay in <see cref="Checklist"/>, for when a result
-    /// comes back.
+    /// Drops the last result: its verdict, Pass and preview. The chips, tab and focus stay in <see cref="State"/>, for
+    /// when a result comes back.
     /// </summary>
     private void Forget()
     {
         Run = null;
-        lastOk = false;
+        lastPass = false;
         focusItems = [];
         ghostLines = [];
         ghostThin = [];
@@ -248,15 +244,17 @@ public sealed class ModelDiffComponent : DittoComponent
     protected override void SolveInstance(IGH_DataAccess da)
     {
         // One Model Diff, one diff. Further items (or branches) on A or B get no output, and nothing of theirs reaches the
-        // checklist, the watch or Ok.
+        // panel, the watch or Pass.
         if (da.Iteration > 0)
         {
-            // No output at all for the others: not a null per item, which would pad Changes and Ok.
+            // No output at all for the others: not a null per item, which would pad Changes and Pass.
             da.DisableGapLogic();
             return;
         }
         Forget();
-        da.SetData(3, false);
+        var gate = new LayerPatterns(Texts(da, 4));
+        // With a Gate, a diff that fails is no pass: False until a diff says otherwise. Without one, no data.
+        if (gate.Text.Count > 0) da.SetData(3, false);
         foreach (var (index, name) in new[] { (0, "A"), (1, "B") })
             if (Params.Input[index].VolatileDataCount is int count and > 1)
                 AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, $"Model Diff compares one A with one B; {name} has {count} items. Using the first.");
@@ -278,7 +276,6 @@ public sealed class ModelDiffComponent : DittoComponent
             return;
         }
         var scope = new LayerPatterns(Texts(da, 3));
-        var gate = new LayerPatterns(Texts(da, 4));
         DiffRun run;
         try
         {
@@ -296,9 +293,7 @@ public sealed class ModelDiffComponent : DittoComponent
         if (units.Remark is { } remark) AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, remark);
 
         var review = Built(run, gate.Text);
-        if (!ReferenceEquals(Checklist.Review, review) && Checklist.Attach(review) is int cleared and > 0)
-            AddRuntimeMessage(GH_RuntimeMessageLevel.Remark,
-                $"{Describe.Plural(cleared, "ticked change")} cleared: {(cleared == 1 ? "it is" : "they are")} different now, or gone.");
+        if (!ReferenceEquals(State.Review, review)) State.Attach(review);
         Run = solved = run;
         Watch(run);
         if (!gate.MatchesAll && Gate.Unmatched(run, gate) is { Count: > 0 } unmatched)
@@ -307,18 +302,18 @@ public sealed class ModelDiffComponent : DittoComponent
             AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, "B's document was closed, so this diff is out of date. Diff the model again.");
 
         da.SetData(0, new ResultGoo(run));
-        da.SetData(1, new ResultGoo(Subset(run, Checklist.Picked)));
-        if (Checklist.Focused is { } focus)
+        da.SetData(1, new ResultGoo(Subset(run, State.Visible)));
+        if (State.Focused is { } focus)
         {
             da.SetDataList(2, focus.Objects.Select(p => p.B is Guid id
                 ? Geometry.ToGoo(run.B.GeometryOf(id), units.B)
                 : Geometry.ToGoo(run.A.GeometryOf(p.A!.Value), units.A)));
             BuildFocus(run, focus, doc);
         }
-        lastOk = Checklist.Verdict(StaleAtStart(run)).Ok;
-        da.SetData(3, lastOk);
-        if (review.Gate is { } verdict) da.SetData(4, verdict.Pass);
-        Message = lastOk ? "Ok" : null;
+        // Pass as of the start of this solution: a model edited since the diff is never a pass.
+        lastPass = State.Verdict(StaleAtStart(run)).Pass is true;
+        if (review.Gate is not null) da.SetData(3, lastPass);
+        Message = review.Gate is null ? null : lastPass ? "Pass" : "Fail";
     }
 
     /// <summary>
@@ -382,8 +377,8 @@ public sealed class ModelDiffComponent : DittoComponent
     }
 
     /// <summary>
-    /// A result with only the picked rows' change sets and table events (and the layer rows' references to them), over
-    /// the same snapshots. The whole result when every row is picked.
+    /// A result with only the given rows' change sets and table events (and the layer rows' references to them), over
+    /// the same snapshots. The whole result when every row is given.
     /// </summary>
     public static DiffRun Subset(DiffRun run, IReadOnlyList<ReviewRow> rows)
     {
@@ -425,28 +420,21 @@ public sealed class ModelDiffComponent : DittoComponent
     public IReadOnlyList<DiffScene.Item> FocusItems => focusItems;
 
     // ---- Actions from the panel. Each expires only this component, or only redraws the canvas. ----
-    // Ticks and resizing are recorded for undo and mark the file modified. Tab, chips, focus and scrolling are view
+    // Resizing and Compact are recorded for undo and mark the file modified. Tab, chips, focus and scrolling are view
     // state, like a GH Panel's scroll: saved with the next save, deliberately without making the file dirty.
-
-    public void ToggleTick(ReviewRow row)
-    {
-        RecordUndoEvent(Checklist.IsTicked(row) ? "Untick review row" : "Tick review row");
-        Checklist.Toggle(row);
-        Changed(expire: true);
-    }
 
     public void Focus(ReviewRow? row)
     {
-        if (ReferenceEquals(row, Checklist.Focused)) return;
-        Checklist.Focus(row);
+        if (ReferenceEquals(row, State.Focused)) return;
+        State.Focus(row);
         Status = null;
         Changed(expire: true);
     }
 
     public void Move(int delta)
     {
-        var before = Checklist.Focused;
-        if (!ReferenceEquals(before, Checklist.Move(delta)))
+        var before = State.Focused;
+        if (!ReferenceEquals(before, State.Move(delta)))
         {
             Status = null;
             Changed(expire: true);
@@ -455,14 +443,14 @@ public sealed class ModelDiffComponent : DittoComponent
 
     public void ToggleFilter(RowFilter filter)
     {
-        Checklist.ToggleFilter(filter);
-        // The chips decide what Changes passes on when nothing is ticked.
-        Changed(expire: Checklist.Ticked == 0);
+        State.ToggleFilter(filter);
+        // The chips decide what Changes passes on.
+        Changed(expire: true);
     }
 
     public void SetTab(ReviewTab tab)
     {
-        Checklist.Tab = tab;
+        State.Tab = tab;
         Changed(expire: false);
     }
 
@@ -478,7 +466,7 @@ public sealed class ModelDiffComponent : DittoComponent
         var doc = BDocument ?? OnPingDocument()?.RhinoDocument ?? RhinoDoc.ActiveDoc;
         if (!focusBox.IsValid || doc?.Views.ActiveView is not { } view)
         {
-            Status = Checklist.Focused is null ? null : "Nothing to zoom to: the focused row has no geometry to draw.";
+            Status = State.Focused is null ? null : "Nothing to zoom to: the focused row has no geometry to draw.";
             global::Grasshopper.Instances.InvalidateCanvas();
             return false;
         }
@@ -493,7 +481,7 @@ public sealed class ModelDiffComponent : DittoComponent
     /// <summary>Selects the focused row's objects in the document; only when B is the open document, since removed objects aren't in it.</summary>
     public int SelectInRhino()
     {
-        if (Run is null || Checklist.Focused is not { } row) return 0;
+        if (Run is null || State.Focused is not { } row) return 0;
         if (BDocument is not { } doc)
         {
             Status = "B is a file, so there is nothing in the document to select.";
@@ -536,8 +524,8 @@ public sealed class ModelDiffComponent : DittoComponent
     }
 
     /// <summary>
-    /// B's document changed or closed after the review: redraw the panel (it reads <see cref="Stale"/> live) and expire
-    /// this component, so Ok turns False on the next solution, whichever triggers it, even when the snapshot upstream is
+    /// B's document changed or closed after the diff: redraw the panel (it reads <see cref="Stale"/> live) and expire
+    /// this component, so Pass turns False on the next solution, whichever triggers it, even when the snapshot upstream is
     /// held back.
     /// </summary>
     private void OnDocumentChanged(RhinoDoc doc)
@@ -548,13 +536,13 @@ public sealed class ModelDiffComponent : DittoComponent
     }
 
     /// <summary>
-    /// When the last solve output a True Ok that no longer holds, expires this component and asks for a solution.
+    /// When the last solve output a True Pass that no longer holds, expires this component and asks for a solution.
     /// <para>
-    /// Evaluation order: Ok describes the model as it was when the solution that computed it started. Review never
+    /// Evaluation order: Pass describes the model as it was when the solution that computed it started. Model Diff never
     /// changes its outputs during a solution: a change heard while one runs (a component editing the model, say) is
     /// picked up by the next solution, which this schedules. Outside a solution it expires at once, so any solution
-    /// that follows, whatever triggers it, recomputes Ok. Pending callbacks are coalesced, and each one checks again
-    /// that this component is still in that document, still unlocked, and still shows a True Ok that no longer holds.
+    /// that follows, whatever triggers it, recomputes Pass. Pending callbacks are coalesced, and each one checks again
+    /// that this component is still in that document, still unlocked, and still shows a True Pass that no longer holds.
     /// </para>
     /// <para>
     /// The solution it asks for waits <see cref="SnapshotSource.RefreshDelay"/>, the live snapshot's debounce:
@@ -564,7 +552,7 @@ public sealed class ModelDiffComponent : DittoComponent
     /// </summary>
     private void ExpireIfStale()
     {
-        if (!lastOk || !Stale || Locked || OnPingDocument() is not { } doc) return;
+        if (!lastPass || !Stale || Locked || OnPingDocument() is not { } doc) return;
         if (!Solving(doc))
         {
             ExpireSolution(false);
@@ -577,7 +565,7 @@ public sealed class ModelDiffComponent : DittoComponent
         {
             expiryPending = false;
             if (!ReferenceEquals(OnPingDocument(), scheduled) || Solving(scheduled)) return;
-            if (lastOk && Stale && !Locked) ExpireSolution(false);
+            if (lastPass && Stale && !Locked) ExpireSolution(false);
         });
     }
 
@@ -592,16 +580,16 @@ public sealed class ModelDiffComponent : DittoComponent
     }
 
     /// <summary>
-    /// The top-level solution start, before any object is computed: capture the documents' state that Ok is judged
-    /// against in this solution, and preflight a cached True Ok. If the model it described has changed or closed since
+    /// The top-level solution start, before any object is computed: capture the documents' state that Pass is judged
+    /// against in this solution, and preflight a cached True Pass. If the model it described has changed or closed since
     /// (even unheard, a document disposed without a close event), expire this component and its downstream now, so this
-    /// very solution recomputes Ok before anything reads it. Never during a solution in progress.
+    /// very solution recomputes Pass before anything reads it. Never during a solution in progress.
     /// </summary>
     private void OnSolutionStart(object sender, GH_SolutionEventArgs e)
     {
         if (sender is not GH_Document doc || Solving(doc) || !ReferenceEquals(OnPingDocument(), doc)) return;
         start = DocumentChanges.Capture();
-        if (lastOk && !Locked && Run is { } run && StaleAtStart(run)) ExpireSolution(false);
+        if (lastPass && !Locked && Run is { } run && StaleAtStart(run)) ExpireSolution(false);
     }
 
     public override void RemovedFromDocument(GH_Document document)
@@ -674,12 +662,15 @@ public sealed class ModelDiffComponent : DittoComponent
         global::Grasshopper.Instances.InvalidateCanvas();
     }
 
-    // ---- Saved with the .gh file: ticks, chips, tab, focus, size and Compact. ----
+    // ---- Saved with the .gh file: chips, tab, focus, size and Compact. ----
 
     private const string Chunk = "DittoReview";
 
-    /// <summary>The saved state's format. 1 (never released) stored whole-row ticks, which are not carried over.</summary>
-    public const int SavedVersion = 2;
+    /// <summary>
+    /// The saved state's format. 1 and 2 (never released) also stored ticks; their tick items are ignored on read, and the
+    /// rest (size, tab, chips, focus, Compact) loads as before.
+    /// </summary>
+    public const int SavedVersion = 3;
 
     public override bool Write(GH_IWriter writer)
     {
@@ -687,17 +678,10 @@ public sealed class ModelDiffComponent : DittoComponent
         chunk.SetInt32("Version", SavedVersion);
         chunk.SetSingle("Width", PanelSize.Width);
         chunk.SetSingle("Height", PanelSize.Height);
-        chunk.SetInt32("Tab", (int)Checklist.Tab);
+        chunk.SetInt32("Tab", (int)State.Tab);
         chunk.SetBoolean("Compact", Compact);
-        chunk.SetString("Hidden", string.Join(",", Checklist.Hidden.Order()));
-        if (Checklist.FocusKey is { } focus) chunk.SetString("Focus", focus);
-        int i = 0;
-        foreach (var (key, print) in Checklist.Ticks.OrderBy(t => t.Key, StringComparer.Ordinal))
-        {
-            chunk.SetString("AckKey", i, key);
-            chunk.SetString("AckPrint", i, print);
-            i++;
-        }
+        chunk.SetString("Hidden", string.Join(",", State.Hidden.Order()));
+        if (State.FocusKey is { } focus) chunk.SetString("Focus", focus);
         return base.Write(writer);
     }
 
@@ -706,23 +690,23 @@ public sealed class ModelDiffComponent : DittoComponent
         var saved = SavedState.Read(reader.FindChunk(Chunk));
         PanelSize = saved.Size;
         Compact = saved.Compact;
-        Checklist.Restore(saved.Ticks, saved.Hidden, saved.Tab, saved.Focus);
+        State.Restore(saved.Hidden, saved.Tab, saved.Focus);
         Attributes?.ExpireLayout();
         return base.Read(reader);
     }
 }
 
 /// <summary>
-/// The Review component's saved state, read defensively: a missing, newer, older or corrupt chunk loads as defaults
-/// (or whatever of it is sound) and never throws. Items are read by their stored type, and only the items actually in
-/// the chunk are iterated, whatever count it claims.
+/// Model Diff's saved state, read defensively: a missing, newer, older or corrupt chunk loads as defaults (or whatever of
+/// it is sound) and never throws. Items are read by their stored type, and only the items actually in the chunk are
+/// iterated, whatever count it claims. Items this build doesn't know (an older format's ticks) are ignored.
 /// </summary>
-public sealed record SavedState(SizeF Size, ReviewTab Tab, IReadOnlyList<RowFilter> Hidden, string? Focus, IReadOnlyList<KeyValuePair<string, string>> Ticks)
+public sealed record SavedState(SizeF Size, ReviewTab Tab, IReadOnlyList<RowFilter> Hidden, string? Focus)
 {
     /// <summary>The small card instead of the full panel.</summary>
     public bool Compact { get; init; }
 
-    public static SavedState Defaults => new(ModelDiffComponent.DefaultSize, ReviewTab.Changes, [], null, []);
+    public static SavedState Defaults => new(ModelDiffComponent.DefaultSize, ReviewTab.Changes, [], null);
 
     public static SavedState Read(GH_IReader? chunk)
     {
@@ -731,7 +715,6 @@ public sealed record SavedState(SizeF Size, ReviewTab Tab, IReadOnlyList<RowFilt
         {
             var items = chunk.Items ?? [];
             GH_IO.Types.GH_Item? Find(string name) => items.FirstOrDefault(x => x is not null && x.Name == name && x.Index <= 0);
-            int version = Find("Version") is { Type: GH_IO.Types.GH_Types.gh_int32 } v ? v._int32 : 0;
             float Single(string name, float fallback) => Find(name) is { Type: GH_IO.Types.GH_Types.gh_single } x && float.IsFinite(x._single) ? x._single : fallback;
             string? Text(string name) => Find(name) is { Type: GH_IO.Types.GH_Types.gh_string } x ? x._string : null;
 
@@ -740,24 +723,8 @@ public sealed record SavedState(SizeF Size, ReviewTab Tab, IReadOnlyList<RowFilt
             var hidden = (Text("Hidden") ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries)
                 .Select(f => Enum.TryParse<RowFilter>(f, out var x) && Enum.IsDefined(x) ? x : (RowFilter?)null).OfType<RowFilter>().Distinct().ToList();
             string? focus = Text("Focus");
-
-            // Ticks only in the format this build writes: anything else would never match a member anyway.
-            var ticks = new List<KeyValuePair<string, string>>();
-            if (version == ModelDiffComponent.SavedVersion)
-            {
-                var keys = new Dictionary<int, string>();
-                var prints = new Dictionary<int, string>();
-                foreach (var item in items)
-                {
-                    if (item is not { Type: GH_IO.Types.GH_Types.gh_string } || item._string is not { Length: > 0 } text) continue;
-                    if (item.Name == "AckKey") keys[item.Index] = text;
-                    else if (item.Name == "AckPrint") prints[item.Index] = text;
-                }
-                foreach (var (index, key) in keys.OrderBy(k => k.Key))
-                    if (prints.TryGetValue(index, out var print)) ticks.Add(new(key, print));
-            }
             bool compact = Find("Compact") is { Type: GH_IO.Types.GH_Types.gh_bool } c && c._bool;
-            return new SavedState(size, tab, hidden, focus, ticks) { Compact = compact };
+            return new SavedState(size, tab, hidden, focus) { Compact = compact };
         }
         catch (Exception ex) when (ex is not OutOfMemoryException)
         {

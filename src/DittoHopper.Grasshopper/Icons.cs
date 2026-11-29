@@ -92,14 +92,13 @@ public static class Icons
                 Fill(g, Ink, 5, 12, 14, 4.5f, 1.2f);
                 Line(g, Modified, W * 1.2f, 5, 19.5f, 19, 19.5f);
                 break;
-            case ComponentIcon.ModelDiff: // The diff is the panel: rows with tick boxes, the first ticked, an amber row focused.
+            case ComponentIcon.ModelDiff: // The diff is the panel: rows with their status stripes, the amber one focused.
                 Outline(g, Ink, W, 3.5f, 3.5f, 17, 17, 2.5f);
-                foreach (var (y, ink) in new[] { (8f, Unchanged), (12f, Modified), (16f, Unchanged) })
+                foreach (var (y, stripe) in new[] { (8f, Added), (12f, Modified), (16f, Removed) })
                 {
-                    Outline(g, ink == Modified ? Modified : Ink, W * 0.7f, 6, y - 1.5f, 3, 3, 0.6f);
-                    Line(g, ink, W * (ink == Modified ? 1.1f : 0.8f), 11.5f, y, 17.5f, y);
+                    Line(g, stripe, W * 1.1f, 7, y - 1.4f, 7, y + 1.4f);
+                    Line(g, stripe == Modified ? Modified : Unchanged, W * (stripe == Modified ? 1.1f : 0.8f), 10, y, 17.5f, y);
                 }
-                Lines(g, Added, W * 0.9f, 6.3f, 7.9f, 7.3f, 9, 9.4f, 6.4f);
                 break;
             default:
                 throw new ArgumentOutOfRangeException(nameof(icon), icon, null);

@@ -17,8 +17,8 @@ using Xunit.Abstractions;
 namespace DittoHopper.Grasshopper.Tests;
 
 /// <summary>
-/// Model Diff with its review panel (formerly the Review component), solved headless: outputs, Ok, Pass, stale, ticks in
-/// the .gh file, the panel's hit regions, and the caching that keeps panel work from diffing again.
+/// Model Diff with its review panel (formerly the Review component), solved headless: outputs, Pass, stale, the panel's
+/// state in the .gh file, the panel's hit regions, and the caching that keeps panel work from diffing again.
 /// </summary>
 [Collection("Rhino")]
 [Trait("Category", "RhinoIntegration")]
@@ -29,13 +29,13 @@ public sealed class ModelDiffPanelTests(RhinoHost host, ITestOutputHelper output
     {
         public DiffRun Changes => ((ResultGoo)Assert.Single(Gh.Out(Diff, 1))).Value;
         public List<IGH_Goo> Focus => Gh.Out(Diff, 2);
-        public bool Ok => ((GH_Boolean)Assert.Single(Gh.Out(Diff, 3))).Value;
         public ReviewRow Row(string name) => Diff.Review!.Rows.Single(r => r.Name == name);
         /// <summary>Model Diff's whole Result.</summary>
         public IGH_Goo DiffOutput => Assert.Single(Gh.Out(Diff, 0));
         /// <summary>Snapshot B's output: what a Data Dam would hold back.</summary>
         public IGH_Goo BOutput => Assert.Single(Gh.Out(B, 0));
-        public bool? Pass => Gh.Out(Diff, 4).OfType<GH_Boolean>().SingleOrDefault()?.Value;
+        /// <summary>Pass: null when there is no data (no Gate).</summary>
+        public bool? Pass => Gh.Out(Diff, 3).OfType<GH_Boolean>().SingleOrDefault()?.Value;
     }
 
     /// <summary>B from <paramref name="b"/>: a .3dm path, or null for the active document, live.</summary>
@@ -62,7 +62,7 @@ public sealed class ModelDiffPanelTests(RhinoHost host, ITestOutputHelper output
     });
 
     [RhinoFact]
-    public void ModelDiffOutputsThePickedRowsTheFocusAndOk() => host.Run(() =>
+    public void ModelDiffOutputsTheVisibleRowsTheFocusAndPass() => host.Run(() =>
     {
         Gh.Load();
         var pair = Pair("review-outputs");
@@ -79,39 +79,34 @@ public sealed class ModelDiffPanelTests(RhinoHost host, ITestOutputHelper output
         Assert.Equal(["Needs a look", "In scope · Walls"], review.Groups.Select(g => g.Label));
         Assert.Equal("C-01", Assert.Single(review.Groups[0].Rows).Name);
 
-        // Nothing ticked: Changes passes on every visible row, which is every row.
+        // Every chip on: Changes passes on every visible row, which is every row.
         Assert.Same(d.Diff.Run, d.Changes);
         Assert.Empty(d.Focus);
-        Assert.False(d.Ok);
-        Assert.Equal("Ok = false · 1 to check", d.Diff.Verdict.OkText);
         Assert.Equal(VerdictTone.Pass, d.Diff.Verdict.Tone);
+        Assert.Equal("1 needs a look", d.Diff.Verdict.Note);
+        Assert.Equal("Pass", d.Diff.Message);
 
-        // Ticking solves Model Diff again, but never diffs again: the same run, the same match.
+        // Focus solves Model Diff again, but never diffs again: the same run, the same match. B's geometry, in the
+        // document's units; the preview draws it bold and A as a ghost.
         var before = d.Diff.Run;
         int matches = d.Diff.MatchRuns, flags = d.Diff.FlagRuns;
-        d.Diff.ToggleTick(d.Row("C-01"));
-        Assert.Same(before, d.Diff.Run);
-        Assert.Equal((matches, flags), (d.Diff.MatchRuns, d.Diff.FlagRuns));
-        Assert.True(d.Ok);
-        Assert.Equal(["C-01"], d.Changes.Result.ChangeSets.Select(s => review.Rows.Single(r => r.Set?.Id == s.Id).Name));
-        Assert.Equal("Ok", d.Diff.Message);
-
-        // Focus: B's geometry, in the document's units; the preview draws it bold and A as a ghost.
         d.Diff.Focus(d.Row("W-01"));
         Assert.Same(before, d.Diff.Run);
+        Assert.Equal((matches, flags), (d.Diff.MatchRuns, d.Diff.FlagRuns));
+        Assert.Equal(true, d.Pass);
         var wall = ((GH_Brep)Assert.Single(d.Focus)).Value.GetBoundingBox(true);
         Assert.Equal(500 * MillimetresToDoc(), wall.Min.X, 3);
         Assert.Equal([DiffScene.Status.Modified, DiffScene.Status.Previous], d.Diff.FocusItems.Select(i => i.Status).Order());
         Assert.True(d.Diff.ClippingBox.IsValid);
         Assert.True(d.Diff.IsPreviewCapable);
 
-        // A failing gate makes Ok false however much is ticked.
+        // A failing gate.
         Gh.Set(d.Diff.Params.Input[4], new GH_String("Structure::*"));
         Gh.Solve(d.Doc);
-        Assert.False(d.Ok);
+        Assert.Equal(false, d.Pass);
         Assert.Equal(VerdictTone.Fail, d.Diff.Verdict.Tone);
-        Assert.Equal("Ok = false · gate", d.Diff.Verdict.OkText);
-        Assert.True(d.Diff.Checklist.IsTicked(d.Row("C-01"))); // a new gate keeps the ticks
+        Assert.Equal("Fail", d.Diff.Message);
+        Assert.Equal("W-01", d.Diff.State.Focused!.Name); // a new gate keeps the focus
 
         // B is a file: nothing to select.
         Assert.Equal(0, d.Diff.SelectInRhino());
@@ -119,7 +114,7 @@ public sealed class ModelDiffPanelTests(RhinoHost host, ITestOutputHelper output
     });
 
     [RhinoFact]
-    public void ChangesFallsBackToTheVisibleRowsWhenNothingIsTicked() => host.Run(() =>
+    public void ChangesIsTheRowsTheChipsShow() => host.Run(() =>
     {
         Gh.Load();
         var pair = Pair("review-visible");
@@ -142,20 +137,23 @@ public sealed class ModelDiffPanelTests(RhinoHost host, ITestOutputHelper output
         Gh.Solve(d.Doc);
         Assert.Equal(["L-01 · added · Walls"], Gh.Texts(filter, 1));
 
-        // A tick is an explicit pick: the wall is passed on though the chip hides it, and the line no longer is.
-        d.Diff.ToggleTick(d.Row("W-01"));
-        Assert.Equal(PropertyKind.Transform, Assert.Single(d.Changes.Result.ChangeSets).Change!.Property);
-        Assert.StartsWith("W-01 · moved 500 mm in X", Assert.Single(Gh.Texts(filter, 1)));
-        d.Diff.ToggleTick(d.Row("W-01"));
-        Assert.Equal(ChangeKind.Added, Assert.Single(d.Changes.Result.ChangeSets).Kind);
+        // Added off too, Modified on: the wall and the column, and Diff Filter follows.
+        d.Diff.ToggleFilter(RowFilter.Added);
+        d.Diff.ToggleFilter(RowFilter.Modified);
+        Assert.Equal(["C-01", "W-01"], d.Changes.Result.ChangeSets.Select(s => d.Diff.Review!.Rows.Single(r => r.Set?.Id == s.Id).Name).Order());
+        Assert.Equal(2, Gh.Texts(filter, 1).Count);
+
+        // Every chip on again: the whole diff.
+        d.Diff.ToggleFilter(RowFilter.Added);
+        Assert.Same(d.Diff.Run, d.Changes);
     });
 
     /// <summary>
-    /// B is the open document: once it changes after the review, the review is stale (no PASS, Ok false) even while the
+    /// B is the open document: once it changes after the diff, the diff is stale (no PASS, Pass false) even while the
     /// snapshot upstream is held back, until a solve with a new diff.
     /// </summary>
     [RhinoFact]
-    public void AStaleDiffIsNeverOk() => host.Run(() =>
+    public void AStaleDiffIsNeverAPass() => host.Run(() =>
     {
         Gh.Load();
         var pair = FixturePair.Create("review-stale", BuildModel, _ => { });
@@ -170,7 +168,7 @@ public sealed class ModelDiffPanelTests(RhinoHost host, ITestOutputHelper output
             Assert.Equal("Live", d.B.Message);
             Assert.Same(rhino, d.Diff.BDocument);
             Assert.False(d.Diff.Stale);
-            Assert.True(d.Ok);
+            Assert.Equal(true, d.Pass);
             Assert.Equal(VerdictTone.Pass, d.Diff.Verdict.Tone);
 
             // Select in Rhino works on live B.
@@ -180,15 +178,15 @@ public sealed class ModelDiffPanelTests(RhinoHost host, ITestOutputHelper output
 
             // B's snapshot is held back (as a Data Dam would), then the column moves: Model Diff alone solves again.
             Hold(d, d.BOutput);
-            Assert.True(d.Ok);
+            Assert.Equal(true, d.Pass);
             Move(rhino, "column", 100);
             Assert.True(d.Diff.Stale);
             Assert.Equal(VerdictTone.Stale, d.Diff.Verdict.Tone);
-            Assert.Equal("Model changed since this review", d.Diff.Verdict.Text);
+            Assert.Equal("Model changed since this diff", d.Diff.Verdict.Text);
+            Assert.Equal(false, d.Diff.Verdict.Pass);
             d.Diff.ExpireSolution(false);
             Gh.Solve(d.Doc);
-            Assert.False(d.Ok);
-            Assert.Equal("Ok = false · stale", d.Diff.Verdict.OkText);
+            Assert.Equal(false, d.Pass);
 
             // The next diff describes the model again: the gate now sees the column.
             d.Diff.Params.Input[1].RemoveAllSources();
@@ -196,7 +194,7 @@ public sealed class ModelDiffPanelTests(RhinoHost host, ITestOutputHelper output
             d.B.ExpireSolution(false);
             Gh.Solve(d.Doc);
             Assert.False(d.Diff.Stale);
-            Assert.False(d.Ok);
+            Assert.Equal(false, d.Pass);
             Assert.Equal(VerdictTone.Fail, d.Diff.Verdict.Tone);
             Assert.StartsWith("Gate Structure::*: 1 object on Structure::Columns: moved 100 mm in X", d.Diff.Verdict.Text);
         }
@@ -207,9 +205,9 @@ public sealed class ModelDiffPanelTests(RhinoHost host, ITestOutputHelper output
         }
     });
 
-    /// <summary>Ticks, chips, tab, focus and size are saved in the .gh file and come back on open; a changed change comes back unticked.</summary>
+    /// <summary>Chips, tab, focus and size are saved in the .gh file and come back on open.</summary>
     [RhinoFact]
-    public void TicksAndSizeSurviveSavingTheDefinition() => host.Run(() =>
+    public void ChipsFocusAndSizeSurviveSavingTheDefinition() => host.Run(() =>
     {
         Gh.Load();
         Gh.Register();
@@ -218,13 +216,11 @@ public sealed class ModelDiffPanelTests(RhinoHost host, ITestOutputHelper output
         string folder = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), "dittohopper-tests", Guid.NewGuid().ToString("N"))).FullName;
         try
         {
-            d.Diff.ToggleTick(d.Row("C-01"));
-            d.Diff.ToggleTick(d.Row("W-01"));
             d.Diff.Focus(d.Row("L-01"));
             d.Diff.ToggleFilter(RowFilter.Events);
             d.Diff.SetTab(ReviewTab.Unchanged);
             d.Diff.PanelSize = new SizeF(610, 700);
-            Assert.True(d.Ok);
+            Assert.Equal(true, d.Pass);
 
             // One component through a binary chunk, as GH copies and undoes it.
             var chunk = new GH_LooseChunk("review");
@@ -236,11 +232,9 @@ public sealed class ModelDiffPanelTests(RhinoHost host, ITestOutputHelper output
             copy.CreateAttributes();
             Assert.True(copy.Read(read));
             Assert.Equal(new SizeF(610, 700), copy.PanelSize);
-            Assert.Equal(2, copy.Checklist.Ticks.Count);
-            Assert.Equal(d.Diff.Checklist.Ticks.OrderBy(t => t.Key), copy.Checklist.Ticks.OrderBy(t => t.Key));
-            Assert.Equal([RowFilter.Events], copy.Checklist.Hidden);
-            Assert.Equal(ReviewTab.Unchanged, copy.Checklist.Tab);
-            Assert.Equal(d.Diff.Checklist.FocusKey, copy.Checklist.FocusKey);
+            Assert.Equal([RowFilter.Events], copy.State.Hidden);
+            Assert.Equal(ReviewTab.Unchanged, copy.State.Tab);
+            Assert.Equal(d.Diff.State.FocusKey, copy.State.FocusKey);
 
             // The whole definition through a .gh file, opened and solved again.
             string path = Path.Combine(folder, "review.gh");
@@ -255,11 +249,11 @@ public sealed class ModelDiffPanelTests(RhinoHost host, ITestOutputHelper output
             Gh.Solve(reopened);
             var again = reopened.Objects.OfType<ModelDiffComponent>().Single();
             Assert.Equal(new SizeF(610, 700), again.PanelSize);
-            Assert.Equal(2, again.Checklist.Ticked);
-            Assert.Equal("L-01", again.Checklist.Focused!.Name);
+            Assert.Equal("L-01", again.State.Focused!.Name);
+            Assert.Equal([RowFilter.Events], again.State.Hidden);
             Assert.True(((GH_Boolean)Assert.Single(Gh.Out(again, 3))).Value);
 
-            // The column moves further in a new revision of B (the same objects, by GUID): its tick clears, the wall's stays.
+            // A new revision of B (the column moves further): the focus stays on its row, and the gate still passes.
             string revised = Path.Combine(folder, "B2.3dm");
             using (var b2 = File3dm.Read(pair.B))
             {
@@ -269,11 +263,9 @@ public sealed class ModelDiffPanelTests(RhinoHost host, ITestOutputHelper output
             var snapB = reopened.Objects.OfType<SnapshotComponent>().Single(s => Gh.Out(s, 0).OfType<SnapshotGoo>().Single().Value.Model.Info.Source == "B.3dm");
             Gh.Set(snapB.Params.Input[0], new GH_String(revised));
             Gh.Solve(reopened);
-            Assert.Equal(1, again.Checklist.Ticked);
-            Assert.True(again.Checklist.IsTicked(again.Review!.Rows.Single(r => r.Name == "W-01")));
-            Assert.False(again.Checklist.IsTicked(again.Review.Rows.Single(r => r.Name == "C-01")));
-            Assert.Contains(again.RuntimeMessages(GH_RuntimeMessageLevel.Remark), m => m.StartsWith("1 ticked change cleared", StringComparison.Ordinal));
-            Assert.False(((GH_Boolean)Assert.Single(Gh.Out(again, 3))).Value);
+            Assert.StartsWith("Moved 0.08 mm", again.Review!.Rows.Single(r => r.Name == "C-01").Description);
+            Assert.Equal("L-01", again.State.Focused!.Name);
+            Assert.True(((GH_Boolean)Assert.Single(Gh.Out(again, 3))).Value);
         }
         finally
         {
@@ -282,8 +274,8 @@ public sealed class ModelDiffPanelTests(RhinoHost host, ITestOutputHelper output
     });
 
     /// <summary>
-    /// The panel's hit regions are in canvas units, the same at any zoom; a click on a row's tick box ticks it, on the
-    /// row focuses it, on a chip toggles it; zoomed out, clicks fall through to the canvas.
+    /// The panel's hit regions are in canvas units, the same at any zoom; a click on a row focuses it, on a chip toggles
+    /// it; zoomed out, clicks fall through to the canvas. A row has no tick box: its stripe starts at the left padding.
     /// </summary>
     [RhinoFact]
     public void ThePanelsHitRegionsHoldAtAnyZoomAndClicksAct() => host.Run(() =>
@@ -341,22 +333,20 @@ public sealed class ModelDiffPanelTests(RhinoHost host, ITestOutputHelper output
         PointF Centre(RectangleF r) => new(r.X + r.Width / 2, r.Y + r.Height / 2);
         var nudge = d.Row("C-01");
         int index = d.Diff.Review.Rows.ToList().IndexOf(nudge);
-        var tick = at1.Single(h => h.Part == ReviewPanel.Part.Tick && h.Index == index);
-        Assert.Equal(GH_ObjectResponse.Handled, attributes.RespondToMouseDown(canvas, Click(Centre(tick.Rect))));
-        Assert.True(d.Diff.Checklist.IsTicked(d.Row("C-01")));
-        at1 = Paint(1);
         var row = at1.Single(h => h.Part == ReviewPanel.Part.Row && h.Index == index);
-        Assert.Equal(GH_ObjectResponse.Handled, attributes.RespondToMouseDown(canvas, Click(new PointF(row.Rect.X + row.Rect.Width * 0.6f, row.Rect.Y + 6))));
-        Assert.Equal("C-01", d.Diff.Checklist.Focused!.Name);
+        Assert.Equal(body.Left, row.Rect.Left, 1); // the whole row is the row: nothing else at its left edge
+        Assert.Equal(ReviewPanel.Part.Row, attributes.Panel.HitAt(new PointF(row.Rect.X + 12, row.Rect.Y + 8)).Part);
+        Assert.Equal(GH_ObjectResponse.Handled, attributes.RespondToMouseDown(canvas, Click(new PointF(row.Rect.X + 12, row.Rect.Y + 8))));
+        Assert.Equal("C-01", d.Diff.State.Focused!.Name);
         at1 = Paint(1);
         var chip = at1.Single(h => h.Part == ReviewPanel.Part.Chip && h.Index == (int)RowFilter.Added);
         attributes.RespondToMouseDown(canvas, Click(Centre(chip.Rect)));
-        Assert.True(d.Diff.Checklist.IsHidden(RowFilter.Added));
+        Assert.True(d.Diff.State.IsHidden(RowFilter.Added));
 
         // Zoomed out: the panel is a summary and the click is the canvas's.
         canvas.Viewport.Zoom = 0.4f;
         attributes.RespondToMouseDown(canvas, Click(Centre(chip.Rect)));
-        Assert.True(d.Diff.Checklist.IsHidden(RowFilter.Added));
+        Assert.True(d.Diff.State.IsHidden(RowFilter.Added));
         Paint(0.4f);
         Assert.True(attributes.Panel.Summary);
     });
@@ -380,15 +370,15 @@ public sealed class ModelDiffPanelTests(RhinoHost host, ITestOutputHelper output
     /// <summary>A solution that expires nothing itself: whatever it recomputes was expired by something else.</summary>
     private static void Unrelated(GH_Document doc) => doc.NewSolution(false, GH_SolutionMode.Silent);
 
-    private static bool? OkOut(Definition d) => Gh.Out(d.Diff, 3).OfType<GH_Boolean>().SingleOrDefault()?.Value;
+    private static bool? PassOut(Definition d) => Gh.Out(d.Diff, 3).OfType<GH_Boolean>().SingleOrDefault()?.Value;
 
     /// <summary>
-    /// A True Ok from a held result turns False by itself when live B changes, closes, or changed while the definition
+    /// A True Pass from a held result turns False by itself when live B changes, closes, or changed while the definition
     /// was unloaded: Model Diff expires itself, so the next solution, whatever triggers it, recomputes it. No test step
     /// expires Model Diff.
     /// </summary>
     [RhinoFact]
-    public void AHeldOkTurnsFalseByItselfWhenLiveBChangesClosesOrChangedWhileUnloaded() => host.Run(() =>
+    public void AHeldPassTurnsFalseByItselfWhenLiveBChangesClosesOrChangedWhileUnloaded() => host.Run(() =>
     {
         Gh.Load();
         var pair = FixturePair.Create("review-held-ok", BuildModel, _ => { });
@@ -403,10 +393,10 @@ public sealed class ModelDiffPanelTests(RhinoHost host, ITestOutputHelper output
             var d = Solve(pair.A, null, gate: "Structure::*");
             using var doc = d.Doc;
             Hold(d, d.BOutput);
-            Assert.Equal(true, OkOut(d));
+            Assert.Equal(true, PassOut(d));
             Move(rhino, "column", 100); // counted as DocumentChanges' handlers count it
             Unrelated(d.Doc);
-            Assert.Equal(false, OkOut(d));
+            Assert.Equal(false, PassOut(d));
             Assert.Equal(VerdictTone.Stale, d.Diff.Verdict.Tone);
         }
         finally
@@ -423,10 +413,10 @@ public sealed class ModelDiffPanelTests(RhinoHost host, ITestOutputHelper output
             var d = Solve(pair.A, null, gate: "Structure::*");
             using var doc = d.Doc;
             Hold(d, d.BOutput);
-            Assert.Equal(true, OkOut(d));
+            Assert.Equal(true, PassOut(d));
             DocumentChanges.NoteClosed(rhino);
             Unrelated(d.Doc);
-            Assert.Equal(false, OkOut(d));
+            Assert.Equal(false, PassOut(d));
             Assert.True(d.Diff.Stale);
             Assert.Null(d.Diff.BDocument);
         }
@@ -444,12 +434,12 @@ public sealed class ModelDiffPanelTests(RhinoHost host, ITestOutputHelper output
             var d = Solve(pair.A, null, gate: "Structure::*");
             using var doc = d.Doc;
             Hold(d, d.BOutput);
-            Assert.Equal(true, OkOut(d));
+            Assert.Equal(true, PassOut(d));
             d.Doc.Context = GH_DocumentContext.Unloaded;
             Move(rhino, "column", 100);
             d.Doc.Context = GH_DocumentContext.Loaded;
             Unrelated(d.Doc);
-            Assert.Equal(false, OkOut(d));
+            Assert.Equal(false, PassOut(d));
         }
         finally
         {
@@ -476,7 +466,6 @@ public sealed class ModelDiffPanelTests(RhinoHost host, ITestOutputHelper output
         Assert.Same(((SnapshotGoo)firstB).Value, d.Diff.Run!.B);
         // Raw counts, nulls included: one entry each, not one per input item.
         Assert.Single(d.Diff.Params.Output[0].VolatileData.AllData(false));
-        Assert.Single(d.Diff.Params.Output[4].VolatileData.AllData(false));
         Assert.Single(d.Diff.Params.Output[1].VolatileData.AllData(false));
         Assert.Single(d.Diff.Params.Output[3].VolatileData.AllData(false));
         Assert.Empty(d.Diff.Params.Output[2].VolatileData.AllData(false)); // nothing focused
@@ -509,28 +498,30 @@ public sealed class ModelDiffPanelTests(RhinoHost host, ITestOutputHelper output
             attributes.Panel.Paint(g, attributes.Body, d.Diff.View, ref scroll, null, 1);
         }
         Paint();
-        var first = attributes.Panel.Hits.First(h => h.Part == ReviewPanel.Part.Tick);
+        var first = attributes.Panel.Hits.First(h => h.Part == ReviewPanel.Part.Row);
         output.WriteLine($"painted: {first.Row!.Name}");
 
-        // A different result arrives before the panel repaints: the rows under the old tick boxes have moved.
+        // A different result arrives before the panel repaints: the rows under the old hit regions have moved.
         Gh.Set(d.A.Params.Input[0], new GH_String(swapped.A));
         Gh.Set(d.B.Params.Input[0], new GH_String(swapped.B));
         Gh.Solve(d.Doc);
         using var canvas = new GH_Canvas();
         var at = new PointF(first.Rect.X + first.Rect.Width / 2, first.Rect.Y + first.Rect.Height / 2);
         Assert.Equal(GH_ObjectResponse.Handled, attributes.RespondToMouseDown(canvas, new GH_CanvasMouseEvent(System.Drawing.Point.Round(at), at, MouseButtons.Left, 1, 0)));
-        Assert.Equal(0, d.Diff.Checklist.Ticked);
+        Assert.Null(d.Diff.State.Focused);
 
-        // Once repainted, the same spot ticks the row now shown there.
+        // Once repainted, the same spot focuses the row now shown there.
         Paint();
         var now = attributes.Panel.HitAt(at);
-        Assert.Equal(ReviewPanel.Part.Tick, now.Part);
+        Assert.Equal(ReviewPanel.Part.Row, now.Part);
         attributes.RespondToMouseDown(canvas, new GH_CanvasMouseEvent(System.Drawing.Point.Round(at), at, MouseButtons.Left, 1, 0));
-        Assert.True(d.Diff.Checklist.IsTicked(now.Row!));
-        Assert.Equal(1, d.Diff.Checklist.Ticked);
+        Assert.Same(now.Row, d.Diff.State.Focused);
     });
 
-    /// <summary>A corrupt, hostile or foreign saved state loads as defaults (or what of it is sound) and never throws.</summary>
+    /// <summary>
+    /// A corrupt, hostile or foreign saved state loads as defaults (or what of it is sound) and never throws. An older
+    /// format's ticks are ignored, and the rest of it loads.
+    /// </summary>
     [RhinoFact]
     public void MalformedSavedStateLoadsWithDefaults() => host.Run(() =>
     {
@@ -553,42 +544,70 @@ public sealed class ModelDiffPanelTests(RhinoHost host, ITestOutputHelper output
         copy.CreateAttributes();
         Assert.True(copy.Read(root));
         Assert.Equal(ModelDiffComponent.DefaultSize, copy.PanelSize);
-        Assert.Equal(ReviewTab.Changes, copy.Checklist.Tab);
-        Assert.Equal([RowFilter.Added], copy.Checklist.Hidden);
-        Assert.Null(copy.Checklist.FocusKey);
-        Assert.Empty(copy.Checklist.Ticks);
+        Assert.Equal(ReviewTab.Changes, copy.State.Tab);
+        Assert.Equal([RowFilter.Added], copy.State.Hidden);
+        Assert.Null(copy.State.FocusKey);
 
-        // The right version, but an ack without its print, a huge size and a wrong-typed width.
+        // A huge size and a wrong-typed width.
         var odd = new GH_LooseChunk("odd");
         odd.SetInt32("Version", ModelDiffComponent.SavedVersion);
         odd.SetString("Width", "wide");
         odd.SetSingle("Height", 1e9f);
-        odd.SetString("AckKey", 0, "a");
-        odd.SetString("AckPrint", 0, "p");
-        odd.SetString("AckKey", 5, "orphan");
-        odd.SetString("AckPrint", 9, "orphan print");
         var state = SavedState.Read(odd);
-        Assert.Equal([new KeyValuePair<string, string>("a", "p")], state.Ticks);
         copy.PanelSize = state.Size;
         Assert.Equal(ModelDiffComponent.DefaultSize.Width, copy.PanelSize.Width);
         Assert.Equal(ModelDiffComponent.MaximumSide, copy.PanelSize.Height);
         Assert.Equal(SavedState.Defaults.Size, SavedState.Read(null).Size);
+
+        // Format 2, as 0.2.0-beta.2 builds before this one wrote it: ticks as AckKey/AckPrint pairs. They are ignored; the
+        // size, tab, chips, focus and Compact load.
+        static void Version2(GH_IWriter w)
+        {
+            w.SetInt32("Version", 2);
+            w.SetSingle("Width", 500);
+            w.SetSingle("Height", 600);
+            w.SetInt32("Tab", (int)ReviewTab.Unchanged);
+            w.SetBoolean("Compact", true);
+            w.SetString("Hidden", "Events");
+            w.SetString("Focus", "row-0123");
+            w.SetString("AckKey", 0, "member-1");
+            w.SetString("AckPrint", 0, "print-1");
+            w.SetString("AckKey", 1, "member-2");
+        }
+        var older = new GH_LooseChunk("v2");
+        Version2(older);
+        var v2 = SavedState.Read(older);
+        Assert.Equal(new SizeF(500, 600), v2.Size);
+        Assert.Equal(ReviewTab.Unchanged, v2.Tab);
+        Assert.Equal([RowFilter.Events], v2.Hidden);
+        Assert.Equal("row-0123", v2.Focus);
+        Assert.True(v2.Compact);
+        var fromV2 = new ModelDiffComponent();
+        fromV2.CreateAttributes();
+        var holder = new GH_LooseChunk("holder");
+        Assert.True(fromV2.Write(holder));
+        holder.RemoveChunk("DittoReview");
+        Version2(holder.CreateChunk("DittoReview"));
+        Assert.True(fromV2.Read(holder));
+        Assert.Equal(new SizeF(500, 600), fromV2.PanelSize);
+        Assert.True(fromV2.Compact);
+        Assert.Equal(ReviewTab.Unchanged, fromV2.State.Tab);
     });
 
     /// <summary>
-    /// When A goes empty, the verdict, outputs and preview of the last diff go too; the ticks stay and come back
-    /// with it. The preview also stays off while the component's preview is off.
+    /// When A goes empty, the verdict, outputs and preview of the last diff go too; the chips and focus stay and come
+    /// back with it. The preview also stays off while the component's preview is off.
     /// </summary>
     [RhinoFact]
-    public void AnEmptyAClearsTheVerdictAndPreviewButKeepsTheTicks() => host.Run(() =>
+    public void AnEmptyAClearsTheVerdictAndPreviewButKeepsTheFocus() => host.Run(() =>
     {
         Gh.Load();
         var pair = Pair("review-empty");
         var d = Solve(pair.A, pair.B, scope: "Walls", gate: "Structure::Slabs");
         using var doc = d.Doc;
-        d.Diff.ToggleTick(d.Row("C-01"));
         d.Diff.Focus(d.Row("W-01"));
-        Assert.True(d.Ok);
+        d.Diff.ToggleFilter(RowFilter.Added);
+        Assert.Equal(true, d.Pass);
         Assert.True(d.Diff.ClippingBox.IsValid);
 
         // The preview toggle: nothing to draw, nothing in the clipping box.
@@ -608,13 +627,14 @@ public sealed class ModelDiffPanelTests(RhinoHost host, ITestOutputHelper output
         Assert.Empty(d.Diff.FocusItems);
         Assert.False(d.Diff.ClippingBox.IsValid);
         Assert.Equal("No result", d.Diff.Verdict.Text);
-        Assert.False(d.Diff.Verdict.Ok);
-        Assert.NotEmpty(d.Diff.Checklist.Ticks);
+        Assert.Null(d.Diff.Verdict.Pass);
+        Assert.NotNull(d.Diff.State.FocusKey);
 
         Gh.Wire(source, d.Diff.Params.Input[0]);
         Gh.Solve(d.Doc);
-        Assert.True(d.Diff.Checklist.IsTicked(d.Row("C-01")));
-        Assert.True(d.Ok);
+        Assert.Equal("W-01", d.Diff.State.Focused!.Name);
+        Assert.True(d.Diff.State.IsHidden(RowFilter.Added));
+        Assert.Equal(true, d.Pass);
     });
 
     /// <summary>
@@ -672,9 +692,9 @@ public sealed class ModelDiffPanelTests(RhinoHost host, ITestOutputHelper output
         typeof(GH_Document).GetField(name, System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.GetValue(doc);
 
     /// <summary>
-    /// Ok describes the model as of the start of the solution that computed it. An edit made during a solution doesn't
+    /// Pass describes the model as of the start of the solution that computed it. An edit made during a solution doesn't
     /// expire Model Diff in it: its outputs hold, and the next solution (which the edit schedules, no sooner than the live
-    /// Snapshot's debounce) recomputes Ok. Several edits in one solution schedule one check.
+    /// Snapshot's debounce) recomputes Pass. Several edits in one solution schedule one check.
     /// </summary>
     [RhinoFact]
     public void AnEditDuringASolutionIsPickedUpByTheNextOne() => host.Run(() =>
@@ -689,7 +709,7 @@ public sealed class ModelDiffPanelTests(RhinoHost host, ITestOutputHelper output
             var d = Solve(pair.A, null, gate: "Structure::*");
             using var doc = d.Doc;
             Hold(d, d.BOutput);
-            Assert.Equal(true, OkOut(d));
+            Assert.Equal(true, PassOut(d));
             var editor = new EditDuringSolve { Rhino = rhino, Edits = 3, Review = d.Diff };
             editor.CreateAttributes();
             d.Doc.AddObject(editor, false);
@@ -698,16 +718,16 @@ public sealed class ModelDiffPanelTests(RhinoHost host, ITestOutputHelper output
             Unrelated(d.Doc); // the editor solves (it was just added) and moves the column three times mid-solve
             Assert.True(editor.SawReviewSolving);
             Assert.True(d.Diff.Stale);
-            Assert.Equal(true, OkOut(d)); // as of the start of that solution: nothing changed mid-solve
+            Assert.Equal(true, PassOut(d)); // as of the start of that solution: nothing changed mid-solve
             Assert.Equal(GH_SolutionPhase.Computed, d.Diff.Phase);
             int pending = ((System.Collections.IList)Field(d.Doc, "m_scheduleDelegates")!).Count - before;
-            Assert.InRange(pending, 1, 2); // Review's one check (coalesced), and possibly the live Snapshot's refresh
+            Assert.InRange(pending, 1, 2); // Model Diff's one check (coalesced), and possibly the live Snapshot's refresh
             Assert.True((int)Field(d.Doc, "m_scheduleDelay")! >= SnapshotSource.RefreshDelay);
 
-            // The next solution runs the scheduled check first: Ok is recomputed against the edited model.
+            // The next solution runs the scheduled check first: Pass is recomputed against the edited model.
             editor.Edits = 0;
             Unrelated(d.Doc);
-            Assert.Equal(false, OkOut(d));
+            Assert.Equal(false, PassOut(d));
         }
         finally
         {
@@ -733,7 +753,7 @@ public sealed class ModelDiffPanelTests(RhinoHost host, ITestOutputHelper output
         {
             var d = Solve(pair.A, null, gate: "Structure::*");
             using var doc = d.Doc;
-            Assert.Equal(true, OkOut(d));
+            Assert.Equal(true, PassOut(d));
             int matches = d.Diff.MatchRuns;
             Move(rhino, "column", 100);
             Assert.True((int)Field(d.Doc, "m_scheduleDelay")! >= SnapshotSource.RefreshDelay,
@@ -788,7 +808,7 @@ public sealed class ModelDiffPanelTests(RhinoHost host, ITestOutputHelper output
     private static GH_TooltipDisplayEventArgs Tooltip() =>
         (GH_TooltipDisplayEventArgs)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(GH_TooltipDisplayEventArgs));
 
-    /// <summary>A Boolean parameter downstream of Model Diff's Ok: what a consumer reads in each solution.</summary>
+    /// <summary>A Boolean parameter downstream of Model Diff's Pass: what a consumer reads in each solution.</summary>
     private static global::Grasshopper.Kernel.Parameters.Param_Boolean Reader(Definition d)
     {
         var reader = new global::Grasshopper.Kernel.Parameters.Param_Boolean();
@@ -807,7 +827,7 @@ public sealed class ModelDiffPanelTests(RhinoHost host, ITestOutputHelper output
     /// top-level solution start expires Model Diff and its downstream first.
     /// </summary>
     [RhinoFact]
-    public void AMissedCloseCannotLeaveACachedOkTrueForANewSolution() => host.Run(() =>
+    public void AMissedCloseCannotLeaveACachedPassTrueForANewSolution() => host.Run(() =>
     {
         Gh.Load();
         var pair = FixturePair.Create("review-missed-close", BuildModel, _ => { });
@@ -832,7 +852,7 @@ public sealed class ModelDiffPanelTests(RhinoHost host, ITestOutputHelper output
 
             Unrelated(d.Doc);
             Assert.Equal(false, Read(reader));
-            Assert.Equal(false, OkOut(d));
+            Assert.Equal(false, PassOut(d));
         }
         finally
         {
@@ -860,12 +880,12 @@ public sealed class ModelDiffPanelTests(RhinoHost host, ITestOutputHelper output
     }
 
     /// <summary>
-    /// Sol's repro: a component wired into Model Diff's Gate moves a column before Model Diff runs. Ok reflects the model as of
+    /// Sol's repro: a component wired into Model Diff's Gate moves a column before Model Diff runs. Pass reflects the model as of
     /// the start of the solution, whatever runs first: the downstream reader still reads True in that solution, and False
     /// in the follow-up the edit schedules.
     /// </summary>
     [RhinoFact]
-    public void OkReflectsTheModelAtTheStartOfTheSolutionWhateverRunsFirst() => host.Run(() =>
+    public void PassReflectsTheModelAtTheStartOfTheSolutionWhateverRunsFirst() => host.Run(() =>
     {
         Gh.Load();
         var pair = FixturePair.Create("review-order", BuildModel, _ => { });
@@ -888,7 +908,7 @@ public sealed class ModelDiffPanelTests(RhinoHost host, ITestOutputHelper output
 
             editor.Edits = 1;
             editor.ExpireSolution(false);
-            Unrelated(d.Doc); // the editor moves the column, then Review solves in the same solution
+            Unrelated(d.Doc); // the editor moves the column, then Model Diff solves in the same solution
             Assert.True(d.Diff.Stale);
             Assert.Equal(true, Read(reader)); // as of the start of this solution
 
@@ -976,17 +996,17 @@ public sealed class ModelDiffPanelTests(RhinoHost host, ITestOutputHelper output
         attributes.SetupTooltip(onName, tip);
         output.WriteLine($"tooltip on the name: {tip.Title} · {tip.Text}");
         Assert.Contains("The model before", tip.Title + " " + tip.Text); // A's own description
-        var ok = d.Diff.Params.Output[3].Attributes;
-        var onOk = new PointF(ok.Bounds.Right - 4, ok.OutputGrip.Y - 4);
-        Assert.Same(attributes, d.Doc.FindAttribute(onOk, false));
-        var okTip = Tooltip();
-        attributes.SetupTooltip(onOk, okTip);
-        Assert.Contains("Ok", okTip.Title + " " + okTip.Text);
+        var pass = d.Diff.Params.Output[3].Attributes;
+        var onPass = new PointF(pass.Bounds.Right - 4, pass.OutputGrip.Y - 4);
+        Assert.Same(attributes, d.Doc.FindAttribute(onPass, false));
+        var passTip = Tooltip();
+        attributes.SetupTooltip(onPass, passTip);
+        Assert.Contains("Pass", passTip.Title + " " + passTip.Text);
     });
 
     /// <summary>
     /// The diff is matched only for other snapshots or settings, flagged again only for another Scope, and reviewed again
-    /// only for another Gate: ticks, focus, chips, tabs and Compact never diff. Counts the actual computations.
+    /// only for another Gate: focus, chips, tabs and Compact never diff. Counts the actual computations.
     /// </summary>
     [RhinoFact]
     public void PanelWorkNeverDiffsAgainAndScopeOnlyReflags() => host.Run(() =>
@@ -1000,7 +1020,6 @@ public sealed class ModelDiffPanelTests(RhinoHost host, ITestOutputHelper output
         Log("first solve");
         Assert.Equal((1, 1, 1), Counts());
 
-        d.Diff.ToggleTick(d.Row("C-01"));
         d.Diff.Focus(d.Row("W-01"));
         d.Diff.ToggleFilter(RowFilter.Added);
         d.Diff.SetTab(ReviewTab.Unchanged);
@@ -1008,7 +1027,7 @@ public sealed class ModelDiffPanelTests(RhinoHost host, ITestOutputHelper output
         d.Diff.SetCompact(false);
         d.Diff.Move(+1);
         Gh.Solve(d.Doc);
-        Log("ticks, focus, chips, tab, Compact, ▼");
+        Log("focus, chips, tab, Compact, ▼");
         Assert.Equal((1, 1, 1), Counts());
 
         Gh.Set(d.Diff.Params.Input[4], new GH_String("Walls"));

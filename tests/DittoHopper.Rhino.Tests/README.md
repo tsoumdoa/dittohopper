@@ -40,20 +40,20 @@ try { dotnet test tests/DittoHopper.Grasshopper.Tests -c Debug }
 finally { Remove-Item Env:DITTOHOPPER_RHINO_TESTS -ErrorAction SilentlyContinue }
 ```
 
-`ModelDiffPanelTests` solves Model Diff (the review panel) on generated pairs: its groups and outputs, Changes falling back
-to the visible rows when nothing is ticked (and Diff Filter taking it), Ok with a gate, ticks and needs-a-look rows,
-Ok turning False on a stale review of the open document while the result is held back, ticks, chips, tab, focus and
-size through a saved and reopened `.gh` file (a changed change comes back unticked), the panel's hit regions at
-several zooms, and the review fixes: a held True Ok turning False by itself when live B changes, closes or changed
-while the definition was unloaded (no test step expires the Review); one result per Review; a click on a row painted
-before a new result being ignored; malformed saved state loading as defaults; an empty Result clearing the verdict and
-preview but keeping the ticks; a two-line Gate or Scope item not matching the cached two-item list; an edit made
-during a solution leaving that solution's outputs alone and being picked up by the next; the stale check waiting the
-live Snapshot's debounce; the document watch ending with the result (also with the solver off) and staying off while unloaded; a missed close
-or an edit before Review in the same solution never changing what a downstream reader gets in that solution; and only
-the card (and the names' own boxes) picking the component; the diff computed again only for new snapshots or settings
-(a Scope only re-flags, a Gate only re-checks, panel work never diffs: counted); a path in A with B empty diffing the
-open document live; and Compact. Headless documents raise no `RhinoDoc` events, so those tests count a change themselves
+`ModelDiffPanelTests` solves Model Diff (the review panel) on generated pairs: its groups and outputs, Changes as the
+rows the chips show (and Diff Filter taking it), Pass with a gate and the needs-a-look note, Pass turning False on a
+stale diff of the open document while the result is held back, chips, tab, focus and size through a saved and reopened
+`.gh` file, the panel's hit regions at several zooms, and the review fixes: a held True Pass turning False by itself
+when live B changes, closes or changed while the definition was unloaded (no test step expires Model Diff); one diff
+per component; a click on a row painted before a new result being ignored; malformed saved state loading as defaults,
+and format 2's ticks ignored; an empty A clearing the verdict and preview but keeping the chips and focus; a two-line
+Gate or Scope item not matching the cached two-item list; an edit made during a solution leaving that solution's
+outputs alone and being picked up by the next; the stale check waiting the live Snapshot's debounce; the document
+watch ending with A (also with the solver off) and staying off while unloaded; a missed close or an edit before Model
+Diff in the same solution never changing what a downstream reader gets in that solution; only the card (and the
+names' own boxes) picking the component; the diff computed again only for new snapshots or settings (a Scope only
+re-flags, a Gate only re-checks, panel work never diffs: counted); a path in A with B empty diffing the open document
+live; and Compact. Headless documents raise no `RhinoDoc` events, so those tests count a change themselves
 (`DocumentChanges.Note`); the screenshot run checks the real events.
 
 `PanelPerformanceTests` always runs: it paints a 5,000-row review without Rhino and bounds the cost of a warm repaint

@@ -6,22 +6,22 @@ using DittoHopper.Core;
 namespace DittoHopper.Grasshopper;
 
 /// <summary>
-/// Lays out and paints the Review component's body with GDI+, in canvas units, as docs/mocks/v2-gh-panel.html shows
-/// it: header and verdict, summary, filter chips, tabs, the grouped rows with the focused row's card, and the ticked
-/// progress. Each paint records its clickable parts (<see cref="Hits"/>), in canvas units, so hit tests work at any
-/// canvas zoom. Below <see cref="DetailZoom"/> only the verdict, the counts and the progress are drawn. Every word comes
-/// from Core's <see cref="Review"/> and <see cref="ReviewChecklist"/>.
+/// Lays out and paints Model Diff's body with GDI+, in canvas units, as docs/mocks/v2-gh-panel.html shows it: header
+/// and verdict, summary, filter chips, tabs, the grouped rows with the focused row's card, and the counts with ▲ ▼. Each
+/// paint records its clickable parts (<see cref="Hits"/>), in canvas units, so hit tests work at any canvas zoom. Below
+/// <see cref="DetailZoom"/> (and in Compact) only the verdict and the counts are drawn. Every word comes from Core's
+/// <see cref="Review"/> and <see cref="PanelState"/>.
 /// </summary>
 public sealed class ReviewPanel
 {
-    /// <summary>Below this canvas zoom the panel draws only its verdict, counts and progress.</summary>
+    /// <summary>Below this canvas zoom the panel draws only its verdict and counts.</summary>
     public const float DetailZoom = 0.6f;
 
-    public enum Part { None, Chip, Tab, Tick, Row, Zoom, Select, TickButton, Prev, Next, Thumb, Track, Grip, Verdict, Message }
+    public enum Part { None, Chip, Tab, Row, Zoom, Select, Prev, Next, Thumb, Track, Grip, Verdict, Message }
 
     /// <summary>
     /// A clickable part: a chip's <see cref="RowFilter"/> or a tab's <see cref="ReviewTab"/> as <see cref="Index"/>; for a
-    /// row, its tick box or its card's buttons, the row as painted. A row hit is only acted on while
+    /// row or its card's buttons, the row as painted. A row hit is only acted on while
     /// <see cref="PaintedRevision"/> is still the component's revision.
     /// </summary>
     public readonly record struct Hit(Part Part, RectangleF Rect, int Index, ReviewRow? Row = null);
@@ -30,7 +30,7 @@ public sealed class ReviewPanel
     /// <param name="Source">"A.3dm → this document"; empty without a result.</param>
     /// <param name="CanSelect">B is the open document, so Select in Rhino can act.</param>
     /// <param name="Revision">The component's <see cref="ModelDiffComponent.PanelRevision"/>.</param>
-    public sealed record View(Review? Review, ReviewChecklist Checklist, Verdict Verdict, string Source, bool CanSelect, string? Status, int Revision)
+    public sealed record View(Review? Review, PanelState State, Verdict Verdict, string Source, bool CanSelect, string? Status, int Revision)
     {
         /// <summary>The component's state for the card's border and message strip.</summary>
         public Frame Frame { get; init; }
@@ -54,15 +54,15 @@ public sealed class ReviewPanel
     public static readonly Color Modified = Rgb(0xe8, 0xa3, 0x3d), Added = Rgb(0x2e, 0x9e, 0x5b), Removed = Rgb(0xd0, 0x45, 0x3a);
     public static readonly Color Event = Rgb(0x4b, 0x7b, 0xd8), Unchanged = Rgb(0x9c, 0xa3, 0xaf), Look = Rgb(0xb4, 0x53, 0x09);
     private static readonly Color Body = Rgb(0x37, 0x41, 0x51), Desc = Rgb(0x4b, 0x55, 0x63), Hover = Rgb(0xf1, 0xf3, 0xf5), Focused = Rgb(0xff, 0xf4, 0xdf);
-    private static readonly Color TickBorder = Rgb(0x9a, 0xa0, 0xa8), FlagBack = Rgb(0xfd, 0xec, 0xd3), FlagInk = Rgb(0x8a, 0x4b, 0x08);
+    private static readonly Color FlagBack = Rgb(0xfd, 0xec, 0xd3), FlagInk = Rgb(0x8a, 0x4b, 0x08);
     private static readonly Color CardBorder = Rgb(0xf0, 0xd9, 0xae), CardBack = Rgb(0xff, 0xfa, 0xf0), From = Rgb(0x9b, 0x2c, 0x2c), To = Rgb(0x1d, 0x6b, 0x3f);
     private static readonly Color ButtonBorder = Rgb(0xd8, 0xc5, 0x9e), Soft = Rgb(0xee, 0xf0, 0xf3), Track = Rgb(0xe5, 0xe7, 0xeb), Thumb = Rgb(0xc4, 0xc8, 0xce);
 
     private static readonly Font Title = Make(12, FontStyle.Bold), Text11 = Make(11), Small = Make(10), Tiny = Make(9.5f), Caps = Make(9.5f, FontStyle.Bold);
     private static readonly Font Name = Make(11.5f, FontStyle.Bold), DescFont = Make(10.5f), Strike = Make(10.5f, FontStyle.Strikeout);
-    private static readonly Font BadgeFont = Make(9.5f, FontStyle.Bold), TabOn = Make(11, FontStyle.Bold), Big = Make(40, FontStyle.Bold), Mid = Make(26), Mid2 = Make(21);
+    private static readonly Font BadgeFont = Make(9.5f, FontStyle.Bold), TabOn = Make(11, FontStyle.Bold), Big = Make(40, FontStyle.Bold), Mid = Make(26);
     // The Compact card's summary: the same lines, sized to a small card read at an ordinary zoom.
-    private static readonly Font SmallBig = Make(22, FontStyle.Bold), SmallMid = Make(13.5f), SmallMid2 = Make(11);
+    private static readonly Font SmallBig = Make(22, FontStyle.Bold), SmallMid = Make(13.5f);
     private static readonly StringFormat Typo = MakeFormat();
     private static Bitmap? logo;
 
@@ -174,13 +174,13 @@ public sealed class ReviewPanel
     private void PaintSummary(Graphics g, RectangleF body, View c)
     {
         var v = c.Verdict;
-        var list = c.Checklist;
+        var list = c.State;
         // Zoomed out: large type, so it reads at a glance. Compact: the same lines at the card's own size.
         float k = c.Compact ? 0.55f : 1;
-        var (big, mid, mid2) = c.Compact ? (SmallBig, SmallMid, SmallMid2) : (Big, Mid, Mid2);
+        var (big, mid) = c.Compact ? (SmallBig, SmallMid) : (Big, Mid);
         float x = body.X + 24 * k + (c.Compact ? 4 : 0), w = body.Width - 2 * (x - body.X);
-        // The block is about 170 units tall (scaled): centred, so it reads wherever the eye lands.
-        float y = body.Y + Math.Max(24 * k, (body.Height - 170 * k) / 2);
+        // The block is about 96 units tall (scaled): centred, so it reads wherever the eye lands.
+        float y = body.Y + Math.Max(24 * k, (body.Height - 96 * k) / 2);
         string badge = c.Review is null ? "No result" : v.Badge;
         var badgeColor = ToneColor(v.Tone);
         Fill(g, badgeColor, new RectangleF(x, y + 6 * k, 12 * k, 40 * k), 3 * k);
@@ -189,22 +189,14 @@ public sealed class ReviewPanel
         if (c.Review?.Gate is { } gate && v.Tone is VerdictTone.Pass or VerdictTone.Fail)
             Clip(g, gate.Layers, mid, Muted, x + 38 * k + bw, y + 14 * k, w - bw - 38 * k);
         y += 62 * k;
-        if (c.Review is not null)
-        {
-            Clip(g, list.Counts, mid, Ink, x, y, w);
-            y += 38 * k;
-            Clip(g, list.Progress + " · " + v.OkText, mid2, Muted, x, y, w);
-            y += 36 * k;
-            Bar(g, new RectangleF(x, y, w, 12 * k), list.Total == 0 ? 0 : (float)list.Ticked / list.Total);
-        }
-        else Clip(g, "Connect a model to A", mid, Muted, x, y, w);
+        Clip(g, c.Review is not null ? list.Counts : "Connect a model to A", mid, c.Review is not null ? Ink : Muted, x, y, w);
         if (!c.Compact) Grip(g, body);
     }
 
     private void PaintFull(Graphics g, RectangleF body, View c, ref float scroll, ReviewRow? hover)
     {
         var review = c.Review;
-        var list = c.Checklist;
+        var list = c.State;
         float x = body.X, w = body.Width, right = body.Right;
         float y = body.Y + 8;
 
@@ -221,13 +213,13 @@ public sealed class ReviewPanel
         if (c.Source.Length > 0) ClipRight(g, c.Source, Small, Muted, right - 10, y + 2, right - 10 - titleRight);
         y += 22;
 
-        // The verdict: the badge, the gate and its first reason (or why the review is stale), and Ok.
+        // The verdict: the badge, the gate and its first reason (or why the diff is stale), and how many need a look.
         var v = c.Verdict;
-        float okWidth = Width(g, v.OkText, Small);
+        float noteWidth = v.Note.Length == 0 ? 0 : Width(g, v.Note, Small);
         float bwidth = Badge(g, v.Badge, ToneColor(v.Tone), x + 10, y);
         Hits.Add(new Hit(Part.Verdict, new RectangleF(x + 10, y - 2, w - 20, 18), 0));
-        Clip(g, v.Text, Text11, v.Tone == VerdictTone.Stale ? Look : Ink, x + 18 + bwidth, y, right - 10 - okWidth - 12 - (x + 18 + bwidth));
-        Draw(g, v.OkText, Small, v.Ok ? Added : Muted, right - 10 - okWidth, y + 1);
+        Clip(g, v.Text, Text11, v.Tone == VerdictTone.Stale ? Look : Ink, x + 18 + bwidth, y, right - 10 - noteWidth - (noteWidth > 0 ? 12 : 0) - (x + 18 + bwidth));
+        if (noteWidth > 0) Draw(g, v.Note, Small, Look, right - 10 - noteWidth, y + 1);
         y += 21;
 
         // The summary sentence.
@@ -288,7 +280,7 @@ public sealed class ReviewPanel
         y += 24;
         Rule(g, x, right, y);
 
-        // Footer: progress and ▲ ▼.
+        // Footer: the counts and ▲ ▼.
         float footer = body.Bottom - 26;
         Rule(g, x, right, footer);
         PaintFooter(g, x, right, footer, review is null ? null : list);
@@ -340,12 +332,9 @@ public sealed class ReviewPanel
         Grip(g, body);
     }
 
-    private void PaintFooter(Graphics g, float x, float right, float y, ReviewChecklist? list)
+    private void PaintFooter(Graphics g, float x, float right, float y, PanelState? list)
     {
-        string progress = list?.Progress ?? "No result";
-        Draw(g, progress, Small, Muted, x + 10, y + 7);
-        float px = x + 10 + Width(g, progress, Small) + 10;
-        // Prev ▲ ▼ Next, right-aligned, clear of the grip.
+        // Prev ▲ ▼ Next, right-aligned, clear of the grip; the counts in what is left.
         float nx = right - 18;
         string next = "Next";
         nx -= Width(g, next, Small);
@@ -360,8 +349,7 @@ public sealed class ReviewPanel
             Button(g, rect, glyph, Line, Color.White, Ink, Tiny);
             Hits.Add(new Hit(part, RectangleF.Inflate(rect, 2, 3), 0));
         }
-        float barRight = up.X - 4 - pw - 10;
-        if (barRight - px > 20) Bar(g, new RectangleF(px, y + 11, barRight - px, 5), list is null || list.Total == 0 ? 0 : (float)list.Ticked / list.Total);
+        Clip(g, list?.Counts ?? "No result", Small, Muted, x + 10, y + 7, up.X - 4 - pw - 10 - (x + 10));
     }
 
     private static int FirstVisible(List<Item> items, float scroll)
@@ -388,7 +376,7 @@ public sealed class ReviewPanel
     private List<Item> ChangesItems(Graphics g, View c, float width)
     {
         var items = new List<Item>();
-        var list = c.Checklist;
+        var list = c.State;
         var review = c.Review;
         float y = 2;
         if (review is null) return items;
@@ -429,7 +417,6 @@ public sealed class ReviewPanel
                 float rowTop = y;
                 var item = new Item { Top = rowTop, Height = h, Draw = (gg, x, yy, hover) => PaintRow(gg, c, review, row, x, yy, width, h, isFocused, ReferenceEquals(row, hover)) };
                 item.Hits.Add(new Hit(Part.Row, new RectangleF(0, rowTop, width, h), i, row));
-                item.Hits.Add(new Hit(Part.Tick, new RectangleF(3, rowTop, 26, h), i, row));
                 items.Add(item);
                 y += h;
                 shown++;
@@ -466,33 +453,21 @@ public sealed class ReviewPanel
     {
         if (focused) Fill(g, Focused, new RectangleF(x, y, width, h), 0);
         else if (hover) Fill(g, Hover, new RectangleF(x, y, width, h), 0);
-        bool ticked = c.Checklist.IsTicked(row);
-        var box = new RectangleF(x + 10, y + 6, 13, 13);
-        if (ticked)
-        {
-            Fill(g, Body, box, 3);
-            using var pen = new Pen(Color.White, 1.6f) { StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round };
-            g.DrawLines(pen, [new PointF(box.X + 3, box.Y + 6.8f), new PointF(box.X + 5.6f, box.Y + 9.4f), new PointF(box.X + 10, box.Y + 3.8f)]);
-        }
-        else
-        {
-            using var path = Round(box, 3);
-            using var fill = new SolidBrush(Color.White);
-            using var pen = new Pen(TickBorder, 1.3f);
-            g.FillPath(fill, path);
-            g.DrawPath(pen, path);
-        }
-        Fill(g, ColorOf(row.Status), new RectangleF(x + 32, y + 5, 4, h - 10), 2);
+        // The status stripe at the left padding, then the row's text.
+        Fill(g, ColorOf(row.Status), new RectangleF(x + 10, y + 5, 4, h - 10), 2);
         LayoutRow(g, g, review, row, x, y, width);
     }
+
+    /// <summary>Where a row's text starts, past its status stripe.</summary>
+    private const float RowText = 22;
 
     /// <summary>A row's name, description (two lines at most), flags and layer. Draws when <paramref name="draw"/> is given; returns the height.</summary>
     private static float LayoutRow(Graphics measure, Graphics? draw, Review review, ReviewRow row, float x, float y, float width)
     {
         string where = row.Layer;
         float layer = Math.Min(Width(measure, where, Tiny), width * 0.3f);
-        float content = width - 44 - layer - 18;
-        float left = x + 44, top = y;
+        float content = width - RowText - layer - 18;
+        float left = x + RowText, top = y;
         y += 5;
         if (draw is not null)
         {
@@ -527,10 +502,9 @@ public sealed class ReviewPanel
     {
         var review = c.Review!;
         var card = review.Card(row);
-        float left = 33, cardWidth = width - left - 10, inner = cardWidth - 16;
+        float left = RowText - 12, cardWidth = width - left - 10, inner = cardWidth - 16;
         float top = y;
         var hits = new List<Hit>();
-        bool ticked = c.Checklist.IsTicked(row);
         bool canSelect = c.CanSelect;
         string? status = c.Status;
 
@@ -551,7 +525,7 @@ public sealed class ReviewPanel
             if (status is not null) cy = Wrapped(m, status, Tiny, Look, px, cy + 2, inner, maxLines: 3, draw: d is not null);
             cy += 5;
             float bx = px;
-            foreach (var (text, part, enabled) in new[] { ("Zoom to", Part.Zoom, true), ("Select in Rhino", Part.Select, canSelect), (ticked ? "Untick" : "Tick", Part.TickButton, true) })
+            foreach (var (text, part, enabled) in new[] { ("Zoom to", Part.Zoom, true), ("Select in Rhino", Part.Select, canSelect) })
             {
                 float bw = Width(m, text, Small) + 14;
                 var rect = new RectangleF(bx, cy, bw, 17);
@@ -781,12 +755,6 @@ public sealed class ReviewPanel
         using (var path = Round(r, 3)) using (var fill = new SolidBrush(back)) using (var pen = new Pen(border, 1)) { g.FillPath(fill, path); g.DrawPath(pen, path); }
         float tw = Width(g, text, font);
         Draw(g, text, font, ink, r.X + (r.Width - tw) / 2, r.Y + (r.Height - font.GetHeight(g)) / 2);
-    }
-
-    private static void Bar(Graphics g, RectangleF r, float fraction)
-    {
-        Fill(g, Track, r, r.Height / 2);
-        if (fraction > 0) Fill(g, Body, new RectangleF(r.X, r.Y, Math.Max(r.Height, r.Width * Math.Clamp(fraction, 0, 1)), r.Height), r.Height / 2);
     }
 
     /// <summary>The resize grip: three diagonal strokes in the body's bottom-right corner.</summary>

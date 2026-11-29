@@ -72,7 +72,7 @@ public sealed class ComponentTests(RhinoHost host, ITestOutputHelper output)
         DiffFilterComponent Filter, DiffPreviewComponent Preview, ModelDiffComponent Whole)
     {
         public ResultGoo Result => (ResultGoo)Assert.Single(Gh.Out(Diff, 0));
-        public static bool Pass(ModelDiffComponent gate) => ((GH_Boolean)Assert.Single(Gh.Out(gate, 4))).Value;
+        public static bool Pass(ModelDiffComponent gate) => ((GH_Boolean)Assert.Single(Gh.Out(gate, 3))).Value;
         public static IReadOnlyList<string> Why(ModelDiffComponent gate) => gate.Review!.Gate!.Why;
         public Dictionary<DiffScene.Status, int> Statuses =>
             Preview.Items.GroupBy(i => i.Status).ToDictionary(g => g.Key, g => g.Count());
@@ -181,7 +181,7 @@ public sealed class ComponentTests(RhinoHost host, ITestOutputHelper output)
         ((GH_PersistentParam<GH_String>)d.Diff.Params.Input[4]).PersistentData.Clear();
         d.Diff.Params.Input[4].ExpireSolution(false);
         Gh.Solve(d.Doc);
-        Assert.Empty(Gh.Out(d.Diff, 4));
+        Assert.Empty(Gh.Out(d.Diff, 3));
         Assert.Equal("NO GATE", d.Diff.Verdict.Badge);
         SetGate(d, "Structure::*");
 

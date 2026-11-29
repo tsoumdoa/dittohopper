@@ -65,9 +65,7 @@ public sealed class ScreenshotTests(RhinoHost host, ITestOutputHelper output)
         foreach (var row in diff.Review!.Rows) output.WriteLine($"[{row.Group}] {row.Name} · {row.Description} · {string.Join(", ", row.Flags)}");
         ReviewRow Row(string name) => diff.Review!.Rows.Single(r => r.Name == name);
 
-        // As in the mock: two rows ticked, the first row that needs a look focused.
-        diff.ToggleTick(Row("FP-S04"));
-        diff.ToggleTick(diff.Review!.Rows.First(r => r.Status == ReviewStatus.Event));
+        // As in the mock: the first row that needs a look focused.
         diff.Focus(diff.Review.Groups[0].Rows.First(r => r.Name == "Grid-C"));
         Place(path, 40, 70);
         Place(diff, 330, 40);
