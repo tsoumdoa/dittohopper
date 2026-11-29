@@ -51,6 +51,8 @@ public sealed class SnapshotComponent : DittoComponent
 
     protected override void BeforeSolveInstance()
     {
+        fromFollowUp = followUpExpired;
+        followUpExpired = false;
         source.Begin();
         Message = null;
         base.BeforeSolveInstance();
@@ -98,24 +100,25 @@ public sealed class SnapshotComponent : DittoComponent
     {
         source.End();
         // The file changed during this solution before it was read: the next solution, whose start includes the change,
-        // reads it again (and expires what is downstream). Once per change: tied to the versions read, never asked again
-        // for the same ones. What this solution passed on may reflect the newer file (Grasshopper's file semantics).
-        if (source.StaleRead && OnPingDocument() is { } doc && !followUp && source.ReadKey != followUpCause)
+        // reads it again (and expires what is downstream). Never from a solve its own follow-up started: follow-ups don't
+        // chain; a change during the follow-up is caught by the folder watcher or the solution-start check. What this
+        // solution passed on may reflect the newer file (Grasshopper's file semantics).
+        if (source.StaleRead && !fromFollowUp && OnPingDocument() is { } doc && !followUp)
         {
             followUp = true;
-            followUpCause = source.ReadKey;
             FollowUps++;
             doc.ScheduleSolution(SnapshotSource.RefreshDelay, scheduled =>
             {
                 followUp = false;
-                if (ReferenceEquals(OnPingDocument(), scheduled) && !Locked) ExpireSolution(false);
+                if (!ReferenceEquals(OnPingDocument(), scheduled) || Locked) return;
+                followUpExpired = true;
+                ExpireSolution(false);
             });
         }
         base.AfterSolveInstance();
     }
 
-    private bool followUp;
-    private string? followUpCause;
+    private bool followUp, followUpExpired, fromFollowUp;
 
     /// <summary>How many follow-up solutions this component asked for: for tests of the bound.</summary>
     internal int FollowUps { get; private set; }
@@ -132,8 +135,7 @@ public sealed class SnapshotComponent : DittoComponent
 
     protected override void DocumentMoved()
     {
-        followUp = false;
-        followUpCause = null;
+        followUp = followUpExpired = fromFollowUp = false;
         source.Moved();
     }
 

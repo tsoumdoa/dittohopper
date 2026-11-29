@@ -63,7 +63,9 @@ being stale, folder watchers shared and released (and retired by an error), and 
 document becomes the open one; and round 6's: a pasted Model Diff (through `MergeDocument`) judging its first
 solution as of its start, an undone delete and an opened file keeping the start record, and a deleted file read again when
 it comes back; and round 7's: a Snapshot re-reading a file changed during its solution in one follow-up, Sol's Data
-Dam setup settling, one follow-up per cause, and unrelated solutions with nothing changing scheduling nothing. `DocumentChangesTests` checks that a
+Dam setup settling, follow-ups never chaining (also with a path's casing alternating on every solve), an edit during a follow-up caught by
+the document watch, switching documents away and back and a restored file timestamp each settling, and unrelated
+solutions with nothing changing scheduling nothing. `DocumentChangesTests` checks that a
 document that is gone is forgotten. Headless documents raise no `RhinoDoc` events, so those tests count a change themselves
 (`DocumentChanges.Note`); the screenshot run checks the real events.
 

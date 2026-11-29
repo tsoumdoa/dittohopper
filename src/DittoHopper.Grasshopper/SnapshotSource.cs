@@ -71,16 +71,10 @@ public sealed class SnapshotSource(GH_Component owner) : FileWatch.IConsumer
 
     /// <summary>
     /// This solve read a file whose version differs from the one it had at the solution's start (it changed during the
-    /// solution): what it read isn't the model as of the start, so the owner treats its result as stale.
+    /// solution): what it read isn't the model as of the start. Both owners ask for a follow-up solution that reads it
+    /// again; Model Diff also treats its result as stale. Snapshot passes the newer file on (file semantics).
     /// </summary>
     public bool StaleRead { get; private set; }
-
-    /// <summary>
-    /// The files this solve read and their versions, as one key: what a follow-up for a file changed during the solution
-    /// is tied to, so the same change never asks for a second one.
-    /// </summary>
-    public string ReadKey => string.Join("|", files.OrderBy(f => f.Key, StringComparer.OrdinalIgnoreCase)
-        .Select(f => $"{f.Key}:{f.Value?.Length}:{f.Value?.WrittenTicks}"));
 
     /// <summary>True while it watches the files the last solve read.</summary>
     public bool WatchingFiles => tracking;

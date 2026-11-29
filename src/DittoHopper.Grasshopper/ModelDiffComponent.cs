@@ -174,11 +174,11 @@ public sealed class ModelDiffComponent : DittoComponent
     private bool liveB;
 
     /// <summary>
-    /// What the last follow-up was asked for: B's document and change count, whether the solution had a start record,
-    /// and the files read with their versions. A follow-up is never asked for twice for the same cause, so with nothing
-    /// changing outside, follow-ups stop.
+    /// Follow-ups never chain: <see cref="followUpExpired"/> is set when this component's own follow-up expires it, and
+    /// <see cref="fromFollowUp"/> holds it for the solve that follows, which then asks for no further follow-up. Any
+    /// other solve (an input change, a refresh, a document event, the user) clears it.
     /// </summary>
-    private string? followUpCause;
+    private bool followUpExpired, fromFollowUp;
 
     /// <summary>The last solve's diff was already stale against its own solution's start (an edit during the solution).</summary>
     private bool staleAtSolve;
@@ -257,6 +257,8 @@ public sealed class ModelDiffComponent : DittoComponent
     {
         Message = null;
         solved = null;
+        fromFollowUp = followUpExpired;
+        followUpExpired = false;
         sources.Begin();
         base.BeforeSolveInstance();
     }
@@ -357,10 +359,10 @@ public sealed class ModelDiffComponent : DittoComponent
         staleAtSolve = StaleAtStart(run) || sources.StaleRead;
         lastPass = State.Verdict(staleAtSolve).Pass is true;
         // A live B read after an edit made during this solution, a direct file read after it changed during it, or a
-        // solution with no start record: the next solution, with a start that includes the change, reads it again. One
-        // follow-up per cause; the same cause (nothing changed outside since) never asks again.
-        if (staleAtSolve && (liveB || sources.StaleRead) && OnPingDocument() is { } owner)
-            FollowUp(owner, $"{(InRecordedSolution ? "start" : "unrecorded")}:{run.B.DocumentSerialNumber}:{run.B.DocumentVersion}:{sources.ReadKey}");
+        // solution with no start record: the next solution, with a start that includes the change, reads it again. Never
+        // from a solve its own follow-up started: follow-ups don't chain. A change during the follow-up is caught by the
+        // event-driven paths (the document watch, the folder watcher's refresh, the solution-start check).
+        if (staleAtSolve && (liveB || sources.StaleRead) && OnPingDocument() is { } owner) FollowUp(owner);
         if (review.Gate is not null) da.SetData(3, lastPass);
         Message = review.Gate is null ? null : lastPass ? "Pass" : "Fail";
     }
@@ -647,19 +649,20 @@ public sealed class ModelDiffComponent : DittoComponent
     internal int FollowUps { get; private set; }
 
     /// <summary>
-    /// A solution after this one, to diff again once the solution start includes the change: at most one for each
-    /// <paramref name="cause"/>.
+    /// A solution after this one, to diff again once the solution start includes the change. Not from a solve that this
+    /// component's own follow-up started: at most one follow-up in a row.
     /// </summary>
-    private void FollowUp(GH_Document doc, string cause)
+    private void FollowUp(GH_Document doc)
     {
-        if (followUpPending || cause == followUpCause) return;
-        followUpCause = cause;
+        if (followUpPending || fromFollowUp) return;
         FollowUps++;
         followUpPending = true;
         doc.ScheduleSolution(SnapshotSource.RefreshDelay, scheduled =>
         {
             followUpPending = false;
-            if (ReferenceEquals(OnPingDocument(), scheduled) && !Locked && InContext(scheduled)) ExpireSolution(false);
+            if (!ReferenceEquals(OnPingDocument(), scheduled) || Locked || !InContext(scheduled)) return;
+            followUpExpired = true;
+            ExpireSolution(false);
         });
     }
 
@@ -690,7 +693,7 @@ public sealed class ModelDiffComponent : DittoComponent
         start = null;
         startOpen = null;
         expiryPending = followUpPending = false;
-        followUpCause = null;
+        followUpExpired = fromFollowUp = false;
         sources.Moved();
         Watch(Run);
     }

@@ -877,6 +877,8 @@ public sealed class ModelDiffPanelTests(RhinoHost host, ITestOutputHelper output
         public RhinoDoc? Other;
         /// <summary>Count the edit as a subscribed event would: only once tracking has started.</summary>
         public bool AsEvent;
+        /// <summary>Make this the active document while it solves (once).</summary>
+        public RhinoDoc? SwitchTo;
         public GateEditor() : base("Gate editor", "GateEdit", "Test only.", "Test", "Test") { }
         public override Guid ComponentGuid => new("6f7b2a10-27d4-4a0e-8c45-0e2b0d6a3c21");
         protected override void RegisterInputParams(GH_InputParamManager p) { }
@@ -885,6 +887,11 @@ public sealed class ModelDiffPanelTests(RhinoHost host, ITestOutputHelper output
         protected override void SolveInstance(IGH_DataAccess da)
         {
             if (Rhino is not null) for (int i = 0; i < Edits; i++) Move(Rhino, Truth, Dx, asEvent: AsEvent);
+            if (SwitchTo is not null)
+            {
+                RhinoDoc.ActiveDoc = SwitchTo;
+                SwitchTo = null;
+            }
             if (DisposeIt && Rhino is not null)
             {
                 RhinoDoc.ActiveDoc = Other;
@@ -1558,6 +1565,8 @@ public sealed class ModelDiffPanelTests(RhinoHost host, ITestOutputHelper output
     private sealed class FileWriter : GH_Component
     {
         public string? Target, Source;
+        /// <summary>The last write time to give the written file (a restored timestamp), if any.</summary>
+        public DateTime? WrittenUtc;
         public FileWriter() : base("File writer", "Write", "Test only.", "Test", "Test") { }
         public override Guid ComponentGuid => new("2a6c1f0e-8a4d-4c1b-9b7e-5d3f0a1c2e44");
         protected override void RegisterInputParams(GH_InputParamManager p) { }
@@ -1568,6 +1577,7 @@ public sealed class ModelDiffPanelTests(RhinoHost host, ITestOutputHelper output
             if (Source is not null && Target is not null)
             {
                 File.Copy(Source, Target, overwrite: true);
+                if (WrittenUtc is { } t) File.SetLastWriteTimeUtc(Target, t);
                 Source = null;
             }
             da.SetData(0, Target);
@@ -1938,21 +1948,22 @@ public sealed class ModelDiffPanelTests(RhinoHost host, ITestOutputHelper output
     });
 
     /// <summary>
-    /// Bounded follow-ups: a Model Diff (B live) that never hears its solutions start (a context that doesn't announce
-    /// them) fails closed and asks for a follow-up. It must ask once for that cause, not again in every solution after,
-    /// while nothing changes outside.
+    /// Follow-ups never chain. Sol's round 8 repro: a Model Diff (B live) that never hears its solutions start fails
+    /// closed and asks for a follow-up; then the same A path comes in with its casing alternating on every solve. Its
+    /// own follow-up's solve never asks for another, so follow-ups never come from two solves in a row, and once nothing
+    /// changes outside it settles: nothing pending, and it stays STALE (no start record), as intended.
     /// </summary>
     [RhinoFact]
-    public void AFollowUpIsAskedForOncePerCause() => host.Run(() =>
+    public void FollowUpsNeverChain() => host.Run(() =>
     {
         Gh.Load();
-        var pair = FixturePair.Create("r7-cause", BuildModel, _ => { });
+        var pair = FixturePair.Create("r8-chain", BuildModel, _ => { });
         var rhino = RhinoDoc.OpenHeadless(pair.A);
         var previous = RhinoDoc.ActiveDoc;
         RhinoDoc.ActiveDoc = rhino;
         try
         {
-            var (doc, diff, _) = Minimal(pair.A, gate: "Structure::*");
+            var (doc, diff, path) = Minimal(pair.A, gate: "Structure::*");
             using var _doc = doc;
             Gh.Solve(doc);
             Assert.Equal(true, PassOf(diff));
@@ -1966,14 +1977,211 @@ public sealed class ModelDiffPanelTests(RhinoHost host, ITestOutputHelper output
             Assert.Equal(false, PassOf(diff)); // no start record: fails closed
             Assert.Equal(1, diff.FollowUps);
 
+            // The same path, its casing alternating on every solve.
+            var asked = new List<int>();
+            for (int i = 0; i < 8; i++)
+            {
+                int before = diff.FollowUps;
+                path.PersistentData.Clear();
+                path.PersistentData.Append(new GH_String(i % 2 == 0 ? pair.A.ToUpperInvariant() : pair.A.ToLowerInvariant()));
+                path.ExpireSolution(false);
+                Unrelated(doc);
+                asked.Add(diff.FollowUps - before);
+            }
+            output.WriteLine($"follow-ups per solve: {string.Join(" ", asked)}");
+            for (int i = 1; i < asked.Count; i++)
+                Assert.False(asked[i - 1] > 0 && asked[i] > 0, $"follow-ups from solves {i - 1} and {i} in a row");
+
+            // Nothing changes outside any more: it settles.
+            int settled = diff.FollowUps;
             for (int i = 0; i < 6; i++) Unrelated(doc);
-            Assert.Equal(1, diff.FollowUps);
+            Assert.True(diff.FollowUps - settled <= 1, $"{diff.FollowUps - settled} follow-ups after the input stopped changing");
             Assert.Equal(0, Pending(doc));
+            Assert.True(diff.Stale);
+            Assert.Equal(false, PassOf(diff));
         }
         finally
         {
             RhinoDoc.ActiveDoc = previous;
             rhino.Dispose();
+        }
+    });
+
+    /// <summary>Edits B's document when it solves: a component downstream of Model Diff that writes to the model.</summary>
+    private sealed class DownstreamEditor : GH_Component
+    {
+        public RhinoDoc? Rhino;
+        public int Edits;
+        public DownstreamEditor() : base("Downstream editor", "Down", "Test only.", "Test", "Test") { }
+        public override Guid ComponentGuid => new("8b1f2c3d-4e5f-4a6b-9c7d-0e1f2a3b4c5d");
+        protected override void RegisterInputParams(GH_InputParamManager p)
+        {
+            p.AddBooleanParameter("Pass", "Pass", "Test only.", GH_ParamAccess.item);
+            p[0].Optional = true;
+        }
+        protected override void RegisterOutputParams(GH_OutputParamManager p) { }
+
+        protected override void SolveInstance(IGH_DataAccess da)
+        {
+            if (Rhino is not null) for (int i = 0; i < Edits; i++) Move(Rhino, "wall", 500);
+            Edits = 0;
+        }
+    }
+
+    /// <summary>
+    /// A change made during the follow-up solution: the follow-up's solve asks for no further follow-up, and the
+    /// document watch's refresh (once edits pause) brings the verdict up to date. No third solution is asked for.
+    /// </summary>
+    [RhinoFact]
+    public void AnEditDuringTheFollowUpIsCaughtByTheDocumentWatch() => host.Run(() =>
+    {
+        Gh.Load();
+        var pair = FixturePair.Create("r8-edit-in-follow-up", BuildModel, _ => { });
+        var rhino = RhinoDoc.OpenHeadless(pair.A);
+        var previous = RhinoDoc.ActiveDoc;
+        RhinoDoc.ActiveDoc = rhino;
+        long now = 0;
+        SnapshotSource.Clock = () => now;
+        try
+        {
+            Move(rhino, "wall", 500);
+            var (doc, diff, _) = Minimal(pair.A);
+            using var _doc = doc;
+            var editor = Editor(doc, diff, rhino);
+            editor.Truth = "wall";
+            editor.Dx = -500;
+            editor.Gate = "Walls";
+            var downstream = new DownstreamEditor { Rhino = rhino };
+            downstream.CreateAttributes();
+            doc.AddObject(downstream, false);
+            Gh.Wire(diff.Params.Output[3], downstream.Params.Input[0]);
+            Gh.Solve(doc);
+            Assert.Equal(false, PassOf(diff)); // the wall moved
+
+            editor.Edits = 1;
+            editor.ExpireSolution(false);
+            Unrelated(doc); // the wall moved back during the solution, before B was read
+            Assert.True(diff.Stale);
+            Assert.Equal(1, diff.FollowUps);
+
+            editor.Edits = 0;
+            downstream.Edits = 1; // moves the wall again during the follow-up solution, after Model Diff
+            now += 1000;
+            Unrelated(doc); // the follow-up
+            Assert.Equal(1, diff.FollowUps); // its solve asks for no further follow-up
+            Assert.True(diff.Stale); // the panel sees the edit at once
+
+            now += 1000;
+            Unrelated(doc); // the document watch's refresh, once edits paused
+            for (int i = 0; i < 3; i++) { now += 1000; Unrelated(doc); }
+            Assert.False(diff.Stale);
+            Assert.Equal(false, PassOf(diff)); // the wall is moved again: the right verdict
+            Assert.Equal(1, diff.FollowUps);
+            Assert.Equal(0, Pending(doc));
+        }
+        finally
+        {
+            SnapshotSource.Clock = () => Environment.TickCount64;
+            RhinoDoc.ActiveDoc = previous;
+            rhino.Dispose();
+        }
+    });
+
+    /// <summary>
+    /// Sol's round 8 nit: switching the open document away and back during solutions, so B's document and change count
+    /// repeat. Each switch is a new change from outside: its follow-up is asked for, and every time, once nothing changes,
+    /// the verdict is the right one and not STALE.
+    /// </summary>
+    [RhinoFact]
+    public void SwitchingTheOpenDocumentAwayAndBackSettlesEachTime() => host.Run(() =>
+    {
+        Gh.Load();
+        var pair = FixturePair.Create("r8-switch-back", BuildModel, _ => { });
+        var rhino = RhinoDoc.OpenHeadless(pair.A);
+        var other = RhinoDoc.CreateHeadless(null);
+        var previous = RhinoDoc.ActiveDoc;
+        RhinoDoc.ActiveDoc = rhino;
+        try
+        {
+            var (doc, diff, _) = Minimal(pair.A);
+            using var _doc = doc;
+            var editor = Editor(doc, diff, rhino);
+            Gh.Solve(doc);
+            Assert.Equal(true, PassOf(diff));
+
+            foreach (var target in new[] { other, rhino, other, rhino })
+            {
+                editor.SwitchTo = target; // during the solution, before Model Diff reads B
+                editor.ExpireSolution(false);
+                Unrelated(doc);
+                Assert.True(diff.Stale);
+                Unrelated(doc); // the follow-up
+                Assert.False(diff.Stale);
+                Assert.Equal(ReferenceEquals(target, rhino), PassOf(diff)); // the empty document fails Structure::*
+            }
+            Unrelated(doc);
+            Assert.Equal(0, Pending(doc));
+        }
+        finally
+        {
+            RhinoDoc.ActiveDoc = previous;
+            other.Dispose();
+            rhino.Dispose();
+        }
+    });
+
+    /// <summary>
+    /// Sol's round 8 nit: a file in A rewritten during solutions, with a timestamp restored to one it had before, so a
+    /// file version repeats. Each rewrite is a new change from outside: its follow-up is asked for, and every time the
+    /// verdict ends right and not STALE.
+    /// </summary>
+    [RhinoFact]
+    public void AFileRewrittenWithARestoredTimestampSettlesEachTime() => host.Run(() =>
+    {
+        Gh.Load();
+        var pair = FixturePair.Create("r8-restored", BuildModel, _ => { });
+        var five = FixturePair.Create("r8-restored-5", BuildModel, b => Model.Transform(b, "column", Transform.Translation(0, 0, 5)));
+        string folder = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), "dittohopper-tests", Guid.NewGuid().ToString("N"))).FullName;
+        long now = 0;
+        SnapshotSource.Clock = () => now;
+        try
+        {
+            string a = Path.Combine(folder, "A.3dm");
+            File.Copy(pair.B, a);
+            var pairTime = new DateTime(2024, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+            var fiveTime = new DateTime(2025, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+            File.SetLastWriteTimeUtc(a, pairTime);
+            using var doc = new GH_Document { Enabled = true };
+            var writer = new FileWriter { Target = a };
+            writer.CreateAttributes();
+            doc.AddObject(writer, false);
+            var diff = Gh.Add<ModelDiffComponent>(doc);
+            Gh.Wire(writer.Params.Output[0], diff.Params.Input[0]);
+            Gh.Set<IGH_Goo>(diff.Params.Input[1], new GH_String(five.B));
+            Gh.Set(diff.Params.Input[4], new GH_String("Structure::*"));
+            Gh.Solve(doc);
+            Assert.Equal(false, PassOf(diff));
+
+            void Step() { now += 1000; Unrelated(doc); }
+            foreach (var (source, time, pass) in new[] { (five.B, fiveTime, true), (pair.B, pairTime, false), (five.B, fiveTime, true), (pair.B, pairTime, false) })
+            {
+                writer.Source = source; // during the solution, before Model Diff reads it
+                writer.WrittenUtc = time;
+                writer.ExpireSolution(false);
+                Step();
+                Assert.True(diff.Stale);
+                Step(); // the follow-up
+                Step(); // and whatever the folder watcher's refresh expired
+                Assert.False(diff.Stale);
+                Assert.Equal(pass, PassOf(diff));
+            }
+            Step();
+            Assert.Equal(0, Pending(doc));
+        }
+        finally
+        {
+            SnapshotSource.Clock = () => Environment.TickCount64;
+            Directory.Delete(folder, true);
         }
     });
 
