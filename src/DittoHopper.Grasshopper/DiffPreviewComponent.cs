@@ -9,7 +9,7 @@ namespace DittoHopper.Grasshopper;
 /// <summary>
 /// Draws a diff in the viewport in the status colours, both sides converted to the viewport document's units
 /// (A's units when there is no document). The items and the drawing are <see cref="DiffScene"/>'s, shared with the
-/// Rhino plug-in's review viewport.
+/// Review component.
 /// </summary>
 public sealed class DiffPreviewComponent : DittoComponent
 {

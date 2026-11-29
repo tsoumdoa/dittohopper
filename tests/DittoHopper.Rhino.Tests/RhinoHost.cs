@@ -81,14 +81,6 @@ public sealed class RhinoHost : IDisposable
     /// </summary>
     public static string? ScreenshotFolder => Environment.GetEnvironmentVariable("DITTOHOPPER_SCREENSHOTS") is { Length: > 0 } s ? s : null;
 
-    private static readonly List<Action> AfterShutdown = [];
-
-    /// <summary>Runs <paramref name="cleanup"/> once RhinoCore has shut down, when Rhino has written its settings.</summary>
-    public static void OnShutdown(Action cleanup)
-    {
-        lock (AfterShutdown) AfterShutdown.Add(cleanup);
-    }
-
     private void HostLoop(ManualResetEventSlim ready)
     {
         var window = ScreenshotFolder is null ? global::Rhino.Runtime.InProcess.WindowStyle.NoWindow : global::Rhino.Runtime.InProcess.WindowStyle.Hidden;
@@ -117,7 +109,6 @@ public sealed class RhinoHost : IDisposable
         _queue.CompleteAdding();
         _thread?.Join();
         _queue.Dispose();
-        lock (AfterShutdown) foreach (var cleanup in AfterShutdown) cleanup();
         FixturePair.DeleteRunDirectory();
     }
 

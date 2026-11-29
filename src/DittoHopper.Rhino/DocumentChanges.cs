@@ -6,8 +6,8 @@ namespace DittoHopper.Rhino;
 
 /// <summary>
 /// Counts the changes to each open document that a snapshot of it would see, so a live snapshot can tell later whether
-/// its document has moved on (<see cref="RhinoSnapshot.DocumentVersion"/>). Started by the first live snapshot and
-/// shared by both plug-ins, since they load this assembly once. Use on Rhino's UI thread.
+/// its document has moved on (<see cref="RhinoSnapshot.DocumentVersion"/>). Started by the first live snapshot. Use on
+/// Rhino's UI thread.
 /// <para>
 /// The events are exactly what <see cref="RhinoSnapshot.FromDocument"/> reads: the object table (lights included) and
 /// object attributes; the layer (and current layer), material, linetype, group, hatch pattern, dimension style and

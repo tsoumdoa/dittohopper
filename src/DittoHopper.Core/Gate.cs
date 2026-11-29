@@ -4,7 +4,7 @@ namespace DittoHopper.Core;
 public sealed record GateResult(string Layers, bool Pass, IReadOnlyList<string> Why);
 
 /// <summary>
-/// The QA gate behind Assert Unchanged and the review panel's Gate field: it passes when nothing on the given layers
+/// The QA gate behind Assert Unchanged and the Review component's Gate input: it passes when nothing on the given layers
 /// changed. Every pattern must match a layer in A or B, so a typo fails it.
 /// </summary>
 public static class Gate

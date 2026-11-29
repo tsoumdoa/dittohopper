@@ -8,7 +8,7 @@ public enum ReviewGroupKind { NeedsLook, TableEvents, InScope, Changes }
 
 public enum ChipKind { NeedsLook, Modified, Added, Removed, Events, Unchanged }
 
-/// <summary>One count on the HUD card and the strip: "2 need a look", "4 modified".</summary>
+/// <summary>One count on the panel's filter chips and in its one-line summary: "2 need a look", "4 modified".</summary>
 public sealed record ReviewChip(ChipKind Kind, int Count, string Text);
 
 /// <summary>
@@ -29,10 +29,6 @@ public sealed record ReviewRow
     /// <summary>How the objects were matched: "key", "fuzzy 0.81 · needs review", "id"; "—" when only one side has them.</summary>
     public required string Badge { get; init; }
     public IReadOnlyList<ObjectPair> Objects { get; init; } = [];
-    /// <summary>The viewport tag: "C-08 · moved 0.04 mm in X · Tiny nudge".</summary>
-    public required string Tag { get; init; }
-    /// <summary>A tiny nudge: too small to see, so the viewport rings it.</summary>
-    public bool Ring { get; init; }
     public ChangeSet? Set { get; init; }
     public TableEvent? Event { get; init; }
 }
@@ -66,7 +62,7 @@ public sealed record ReviewCard(
 public sealed record UnchangedLayer(string Path, int Identical, int Objects, int ThroughTables, string Names);
 
 /// <summary>
-/// The one presentation of a diff that the review panel, the viewport HUD and the Grasshopper text share: the summary,
+/// The one presentation of a diff that the Review component's panel and the Grasshopper text share: the summary,
 /// the count chips, the Changes tab's groups and rows, each row's object card, the Unchanged tab and an optional gate.
 /// Plain data, built once per result; every text comes from <see cref="Describe"/>, <see cref="DiffSummary"/> and
 /// <see cref="Detectors"/>.
@@ -94,7 +90,7 @@ public sealed class Review
     /// <summary>The gate on the layers given to <see cref="Build"/>, or null without one.</summary>
     public GateResult? Gate { get; private init; }
 
-    /// <summary>The HUD's one-line strip: the chips, then the gate.</summary>
+    /// <summary>The review in one line: the chips, then the gate.</summary>
     public string Strip =>
         string.Join(" · ", Chips.Select(c => c.Text)) + (Gate is { } g ? $" · Gate {g.Layers} {(g.Pass ? "passes" : "fails")}" : "");
 
@@ -158,7 +154,6 @@ public sealed class Review
             Flags = [.. e.Flags.Select(Detectors.Label)],
             Badge = EventBadge(run.Result, e),
             Objects = objects,
-            Tag = $"{e.Label} · {Lower(description)}" + (e.Flags.Count > 0 ? " · " + Detectors.Label(e.Flags[0]) : ""),
             Event = e,
         };
     }
@@ -198,8 +193,6 @@ public sealed class Review
             Flags = flags,
             Badge = SetBadge(run, s),
             Objects = s.Objects,
-            Tag = $"{name} · {Lower(change)}" + (flags.Count > 0 ? " · " + flags[0] : ""),
-            Ring = s.Flags.Contains(Detectors.TinyNudge),
             Set = s,
         };
     }
@@ -363,6 +356,4 @@ public sealed class Review
     }
 
     private static string Capital(string s) => s.Length == 0 ? s : char.ToUpperInvariant(s[0]) + s[1..];
-
-    private static string Lower(string s) => s.Length > 1 && char.IsUpper(s[0]) && !char.IsUpper(s[1]) ? char.ToLowerInvariant(s[0]) + s[1..] : s;
 }

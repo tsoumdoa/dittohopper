@@ -7,7 +7,7 @@ namespace DittoHopper.Rhino;
 
 /// <summary>
 /// A diff as things to draw in the status colours, both sides converted to the viewport document's units (A's when
-/// there is no document): what Diff Preview and the review panel's viewport draw.
+/// there is no document): what Diff Preview and the Review component's preview draw.
 /// Ownership: items point at the snapshots' geometry and are drawn through a model transform
 /// (units, block placement); the only geometry created here is a Brep per extrusion. Nothing is disposed: dropping the
 /// items lets the GC release it.

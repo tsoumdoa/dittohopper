@@ -2,7 +2,7 @@ using Xunit;
 
 namespace DittoHopper.Core.Tests;
 
-/// <summary>The shared presentation model behind the review panel, the HUD and the Grasshopper text.</summary>
+/// <summary>The shared presentation model behind the Review component's panel and the Grasshopper text.</summary>
 public class ReviewModelTests
 {
     private static readonly string[] Compared =
@@ -89,11 +89,9 @@ public class ReviewModelTests
         Assert.Equal("Layer Grid → Default", grid.Description);
         Assert.Equal(["Default layer", "Outside scope"], grid.Flags);
         Assert.Equal("key", grid.Badge); // names are unique on both sides: matching pass 1
-        Assert.Equal("Grid-C · layer Grid → Default · Default layer", grid.Tag);
-        Assert.False(grid.Ring);
 
         var nudge = review.Rows.Single(r => r.Name == "C-08");
-        Assert.True(nudge.Ring);
+        Assert.Contains("Tiny nudge", nudge.Flags);
         Assert.StartsWith("Moved 0.05 mm in X", nudge.Description);
         Assert.EndsWith(" · Structure::Columns", nudge.Description);
 
