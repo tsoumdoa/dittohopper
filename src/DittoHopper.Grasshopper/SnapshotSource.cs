@@ -231,6 +231,7 @@ public sealed class SnapshotSource(GH_Component owner) : FileWatch.IConsumer
         try
         {
             string path = WritePaths.Clean(source);
+            if (PathIdentity.Invalid(path) is { } invalid) throw new InvalidOperationException(invalid + ".");
             if (Path.IsPathRooted(path) && !Path.IsPathFullyQualified(path))
                 throw new InvalidOperationException($"'{path}' is only partly qualified (a drive without a folder, or a folder without a drive): give a full path, or one relative to this Grasshopper file.");
             if (!Path.IsPathRooted(path))

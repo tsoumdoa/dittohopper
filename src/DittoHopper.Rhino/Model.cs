@@ -116,11 +116,21 @@ public sealed class ObjectEntry
 
 }
 
-/// <summary>A block definition and its members. A linked definition (<see cref="SourceArchive"/>) keeps its name, not its content.</summary>
+/// <summary>
+/// A block definition and its members. A linked definition (<see cref="SourceArchive"/>) keeps its name, not its content.
+/// <see cref="Definition"/> is a private copy of the definition as read (its user text and other data), for the writer
+/// to carry and to check that it carried; null when it was made in code.
+/// </summary>
 internal sealed record BlockEntry(Guid Id, string Name, string Description, string Url, string UrlDescription, string? SourceArchive,
     IReadOnlyList<ObjectEntry> Members)
 {
     public bool Linked => !string.IsNullOrEmpty(SourceArchive);
+
+    /// <summary>The definition's user text, carried by the writer.</summary>
+    public IReadOnlyList<KeyValuePair<string, string>> UserText { get; init; } = [];
+
+    /// <summary>A private copy of the definition as read; null when it was made in code.</summary>
+    public InstanceDefinitionGeometry? Definition { get; init; }
 }
 
 /// <summary>
@@ -157,11 +167,11 @@ public sealed class Model
         Report = [.. b.Report];
         Skipped = [.. b.Skipped];
         snapshot = new Lazy<RhinoSnapshot>(() => ModelSnapshots.Of(this));
-        built = new Lazy<(Fingerprint Fingerprint, IReadOnlyList<string> Losses)>(() => ModelFingerprint.Of(this));
+        foreach (int v in ModelWriter.Versions) built[v] = new Lazy<ModelFingerprint.Built>(() => ModelFingerprint.Of(this, v));
     }
 
     private readonly Lazy<RhinoSnapshot> snapshot;
-    private readonly Lazy<(Fingerprint Fingerprint, IReadOnlyList<string> Losses)> built;
+    private readonly Dictionary<int, Lazy<ModelFingerprint.Built>> built = [];
 
     /// <summary>{Name}: the file name without extension for a file, the document's name, or empty.</summary>
     public string Name { get; }
@@ -198,14 +208,26 @@ public sealed class Model
     /// <summary>What was left out when it was read (worksession references, objects without geometry).</summary>
     public IReadOnlyList<string> Skipped { get; }
 
-    /// <summary>What a write of this Model can't carry: warnings Write Model shows on each file it affects.</summary>
-    public IReadOnlyList<string> Losses => built.Value.Losses;
+    /// <summary>What a write of this Model (version 8) can't carry: warnings Write Model shows on each file it affects.</summary>
+    public IReadOnlyList<string> Losses => LossesFor(8);
+
+    /// <summary>What a write of this Model in <paramref name="version"/> can't carry.</summary>
+    public IReadOnlyList<string> LossesFor(int version) => Built(version).Losses;
+
+    /// <summary>
+    /// The exact fingerprint of the file a write of this Model in <paramref name="version"/> puts on disk, as read back:
+    /// Write Model skips a file only when the file on disk, read as it is, has this fingerprint.
+    /// </summary>
+    public Fingerprint FingerprintFor(int version) => Built(version).Fingerprint;
+
+    private ModelFingerprint.Built Built(int version) =>
+        built.TryGetValue(version, out var b) ? b.Value : throw new ArgumentOutOfRangeException(nameof(version), $"Version must be 8 or 7, not {version}.");
 
     /// <summary>The snapshot the diff core takes: derived once, lazily, and shared, so never dispose it.</summary>
     public RhinoSnapshot Snapshot => snapshot.Value;
 
     /// <summary>The exact content fingerprint (<see cref="ModelFingerprint"/>): equal fingerprints mean nothing to write.</summary>
-    public Fingerprint Fingerprint => built.Value.Fingerprint;
+    public Fingerprint Fingerprint => FingerprintFor(8);
 
     /// <summary>The live document this Model is a copy of, when it is one.</summary>
     public ModelOrigin? LiveSource => Sources.FirstOrDefault(s => s.Document is not null);

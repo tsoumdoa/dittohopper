@@ -81,7 +81,6 @@ public sealed class AuthoringTests
                 Assert.True(PathIdentity.Same(file, alias), $"{what}: {alias}");
                 Assert.Throws<TemplateException>(() => WritePaths.Resolve([file, alias], two, null));
             }
-            Collide(@"\\?\" + file, "a \\\\?\\ prefix");
             Collide(file.ToUpperInvariant(), "another casing");
             Collide(Path.Combine(root, ".", "sub", "..", "target.3dm"), "dot segments");
             string shortName = Short(root);
@@ -100,13 +99,43 @@ public sealed class AuthoringTests
                 Collide(Path.Combine(link, "target.3dm"), "a symbolic link to its folder");
                 Directory.Delete(link);
             }
-            // A file that doesn't exist yet resolves through the folder that does.
-            Assert.True(PathIdentity.Same(Path.Combine(root, "new.3dm"), @"\\?\" + Path.Combine(root, "new.3dm")));
+            // A file that doesn't exist yet: the folder that does, and its name without case.
+            Assert.True(PathIdentity.Same(Path.Combine(root, "new.3dm"), Path.Combine(Short(root), "NEW.3dm")));
+            Assert.False(PathIdentity.Same(Path.Combine(root, "new.3dm"), Path.Combine(root, "new2.3dm")));
+            // Sol's repro: a local path and a share of the same disk (\\localhost\C$\…) are one file, existing or not.
+            string unc = @"\\localhost\" + file[0] + "$" + file[2..];
+            if (File.Exists(unc))
+            {
+                Collide(unc, "an administrative share of the same disk");
+                Assert.True(PathIdentity.Same(Path.Combine(root, "new.3dm"), Path.Combine(Path.GetDirectoryName(unc)!, "new.3dm")));
+            }
         }
         finally
         {
             Directory.Delete(root, true);
         }
+    }
+
+    /// <summary>
+    /// Sol's review, item 3: paths Windows would quietly rewrite are rejected, not interpreted: extended and device paths,
+    /// and names ending in a dot or a space (Windows drops those, so they'd name another file).
+    /// </summary>
+    [Theory]
+    [InlineData(@"\\?\C:\out\a.3dm"), InlineData(@"\\.\C:\out\a.3dm"), InlineData(@"\\?\UNC\server\share\a.3dm"), InlineData("//?/C:/out/a.3dm"),
+     InlineData(@"C:\out\a.3dm."), InlineData(@"C:\out\a .\b.3dm"), InlineData(@"C:\out.\a.3dm"), InlineData(@"C:\out \a.3dm"), InlineData("out. /a.3dm")]
+    public void PathsWindowsWouldRewriteAreRejected(string path)
+    {
+        // (Blanks around the whole path are trimmed as input text, as a Panel adds them: "C:\a.3dm " is C:\a.3dm.)
+        Assert.NotNull(PathIdentity.Invalid(path));
+        Assert.Throws<TemplateException>(() => WritePaths.Resolve([path], [new TemplateValues(null, "x", 0)], Gh));
+    }
+
+    [Fact]
+    public void OrdinaryDotSegmentsAreFine()
+    {
+        Assert.Null(PathIdentity.Invalid(@"..\issue\a.3dm"));
+        Assert.Null(PathIdentity.Invalid(@".\a.3dm"));
+        Assert.Null(PathIdentity.Invalid(@"\\server\share\a.3dm"));
     }
 
     private static string Short(string path)
@@ -129,33 +158,72 @@ public sealed class AuthoringTests
         return [.. b];
     }
 
-    /// <summary>An object with user data, as opennurbs writes it, with a copy count and CRCs of our choosing.</summary>
-    private static byte[] Object(int copyCount, uint crc, string userText)
+    private static byte[] Crc(byte[] body, uint crc) => [.. body, .. BitConverter.GetBytes(crc)];
+
+    /// <summary>
+    /// An object with user data, as opennurbs writes it: a class chunk holding its class id, its data, and one piece of
+    /// user data (a version byte, a header chunk with the copy count and a CRC derived from it, then the user data's own
+    /// chunk). <paramref name="payload"/> is the user data's own bytes, kept opaque.
+    /// </summary>
+    private static byte[] Object(int copyCount, string userText, byte[]? payload = null, byte[]? data = null)
     {
-        byte[] Crc(byte[] body) => [.. body, .. BitConverter.GetBytes(crc)];
         var header = Crc([.. Guid.Parse("11111111-1111-1111-1111-111111111111").ToByteArray(), .. Guid.Parse("22222222-2222-2222-2222-222222222222").ToByteArray(),
-            .. BitConverter.GetBytes(copyCount), .. new byte[128]]);
-        var userData = Chunk(ArchiveNormaliser.UserData, [0x22, .. Chunk(ArchiveNormaliser.UserDataHeader, header), .. Chunk(0x40008000, Crc(Encoding.UTF8.GetBytes(userText)))]);
-        return Chunk(ArchiveNormaliser.ClassChunk, [.. Chunk(ArchiveNormaliser.ClassId, Crc(new byte[16])), .. Chunk(ArchiveNormaliser.ClassData, Crc([1, 2, 3])), .. userData]);
+            .. BitConverter.GetBytes(copyCount), .. new byte[128]], 0xC0000000u + (uint)copyCount);
+        var own = payload ?? Encoding.UTF8.GetBytes(userText);
+        var userData = Chunk(ArchiveNormaliser.UserData, [0x22, .. Chunk(ArchiveNormaliser.UserDataHeader, header), .. Chunk(0x40008000, Crc(own, (uint)own.Length))]);
+        return Chunk(ArchiveNormaliser.ClassChunk, [.. Chunk(ArchiveNormaliser.ClassId, Crc(new byte[16], 7)), .. Chunk(ArchiveNormaliser.ClassData, Crc(data ?? [1, 2, 3], 9)), .. userData]);
     }
 
+    /// <summary>Sol's review, item 7: only the copy count (positive or zero) and the header CRC derived from it are normalised.</summary>
     [Fact]
-    public void TheNormaliserZeroesOnlyCopyCountsAndCrcs()
+    public void TheNormaliserTouchesOnlyCopyCountsKeepingZeroApart()
     {
-        var a = ArchiveNormaliser.Normalise(Object(3, 0xAAAAAAAA, "Mark=W-01"));
-        var b = ArchiveNormaliser.Normalise(Object(5, 0xBBBBBBBB, "Mark=W-01"));
-        var c = ArchiveNormaliser.Normalise(Object(3, 0xAAAAAAAA, "Mark=W-02"));
-        Assert.Equal(a, b); // the copy count and the CRCs don't count
-        Assert.NotEqual(a, c); // the user data does
-        Assert.Equal(Object(3, 0xAAAAAAAA, "x").Length, ArchiveNormaliser.Normalise(Object(3, 0xAAAAAAAA, "x")).Length);
-        // Bytes that aren't chunks are kept as they are.
+        var a = ArchiveNormaliser.Normalise(Object(3, "Mark=W-01"));
+        Assert.Equal(a, ArchiveNormaliser.Normalise(Object(5, "Mark=W-01"))); // copied 3 or 5 times: the same
+        Assert.NotEqual(a, ArchiveNormaliser.Normalise(Object(0, "Mark=W-01"))); // never copied: not the same
+        Assert.NotEqual(a, ArchiveNormaliser.Normalise(Object(3, "Mark=W-02"))); // the user data counts
+        Assert.Equal(Object(3, "x").Length, ArchiveNormaliser.Normalise(Object(3, "x")).Length);
+        // Bytes that aren't chunks, and a length that runs past the end (or overflows), are kept as they are.
         byte[] raw = [1, 2, 3, 4, 5];
         Assert.Equal(raw, ArchiveNormaliser.Normalise(raw));
-        // Volatile ids are zeroed wherever they occur, and only they.
-        var id = Guid.NewGuid();
-        byte[] withId = [9, .. id.ToByteArray(), 9];
-        Assert.Equal([9, .. new byte[16], 9], ArchiveNormaliser.ZeroIds(withId, [id]));
-        Assert.Equal(withId, ArchiveNormaliser.ZeroIds(withId, [Guid.NewGuid()]));
+        byte[] huge = [.. BitConverter.GetBytes(ArchiveNormaliser.ClassChunk), .. BitConverter.GetBytes(long.MaxValue), 1, 2];
+        Assert.Equal(huge, ArchiveNormaliser.Normalise(huge));
+        byte[] near = [.. BitConverter.GetBytes(ArchiveNormaliser.ClassChunk), .. BitConverter.GetBytes((long)int.MaxValue + 5), 1, 2];
+        Assert.Equal(near, ArchiveNormaliser.Normalise(near));
+    }
+
+    /// <summary>
+    /// Sol's review, item 7: user data payloads, and an object's own data, are opaque. Bytes in them that look like a
+    /// nested object with user data and a CRC are kept byte for byte, so two payloads that differ only there differ.
+    /// </summary>
+    [Fact]
+    public void OpaquePayloadsThatLookLikeANestedClassAreKept()
+    {
+        byte[] LookAlike(uint crc, int copies) => Chunk(ArchiveNormaliser.ClassChunk, [.. Chunk(ArchiveNormaliser.ClassId, Crc(new byte[16], crc)),
+            .. Chunk(ArchiveNormaliser.ClassData, Crc([4, 5, 6], crc)),
+            .. Chunk(ArchiveNormaliser.UserData, [0x22, .. Chunk(ArchiveNormaliser.UserDataHeader, Crc([.. new byte[32], .. BitConverter.GetBytes(copies), .. new byte[8]], crc))])]);
+        // In a user data payload.
+        Assert.NotEqual(ArchiveNormaliser.Normalise(Object(1, "", payload: LookAlike(0xAAAAAAAA, 3))), ArchiveNormaliser.Normalise(Object(1, "", payload: LookAlike(0xBBBBBBBB, 3))));
+        Assert.NotEqual(ArchiveNormaliser.Normalise(Object(1, "", payload: LookAlike(1, 3))), ArchiveNormaliser.Normalise(Object(1, "", payload: LookAlike(1, 5))));
+        // In an object's own data, whole or among other bytes.
+        Assert.NotEqual(ArchiveNormaliser.Normalise(Object(1, "x", data: LookAlike(0xAAAAAAAA, 3))), ArchiveNormaliser.Normalise(Object(1, "x", data: LookAlike(0xBBBBBBBB, 3))));
+        Assert.NotEqual(ArchiveNormaliser.Normalise(Object(1, "x", data: [7, .. LookAlike(1, 3)])), ArchiveNormaliser.Normalise(Object(1, "x", data: [7, .. LookAlike(1, 5)])));
+    }
+
+    /// <summary>Sol's review, item 7: member ids are cleared only in the definition's member list, never elsewhere.</summary>
+    [Fact]
+    public void MemberIdsAreClearedOnlyInTheMemberList()
+    {
+        var (m1, m2) = (Guid.NewGuid(), Guid.NewGuid());
+        byte[] Definition(Guid a, Guid b, Guid elsewhere) => Object(1, "x", data: Chunk(0x40008000,
+            Crc([.. BitConverter.GetBytes(2), .. a.ToByteArray(), .. b.ToByteArray(), 9, .. elsewhere.ToByteArray()], 1)));
+        var (n1, n2) = (Guid.NewGuid(), Guid.NewGuid());
+        // Another write gives the members new ids: the same once the list is cleared.
+        Assert.Equal(ArchiveNormaliser.Normalise(Definition(m1, m2, Guid.Empty), [m1, m2]), ArchiveNormaliser.Normalise(Definition(n1, n2, Guid.Empty), [n1, n2]));
+        // A member id outside the list is content.
+        Assert.NotEqual(ArchiveNormaliser.Normalise(Definition(m1, m2, m1), [m1, m2]), ArchiveNormaliser.Normalise(Definition(n1, n2, n1), [n1, n2]));
+        // Not the list (another count, another order): kept as it is.
+        Assert.NotEqual(ArchiveNormaliser.Normalise(Definition(m1, m2, Guid.Empty), [m2, m1]), ArchiveNormaliser.Normalise(Definition(n1, n2, Guid.Empty), [n2, n1]));
     }
 
     // ---- Paths ----
@@ -290,6 +358,39 @@ public sealed class AuthoringTests
         Assert.NotEqual(new Fingerprint().Add("object", "1", H("x")).Value, new Fingerprint().Add("object", "1", H("x")).Add("object", "1", H("x")).Value);
         Assert.Equal(["2"], Fingerprint.Differing(a, new Fingerprint().Add("object", "1", H("x")).Add("object", "2", H("w")), "object"));
         Assert.Equal(2, a.Count("object"));
+        Assert.Equal(["layer"], Fingerprint.DifferingSections(a, new Fingerprint().Add("object", "1", H("x")).Add("object", "2", H("y")).Add("layer", "L", H("q"))));
+        var built = new Fingerprint.Builder().Add("object", "2", H("y")).Add("layer", "L", H("z")).Add("object", "1", H("x")).Build();
+        Assert.Equal(a.Value, built.Value);
+    }
+
+    /// <summary>Sol's review, item 10: a fingerprint handed out never changes; adding to it makes another.</summary>
+    [Fact]
+    public void AFingerprintCantBeChanged()
+    {
+        UInt128 H(string s) => new ExactHash("t").Add(s).Finish();
+        var a = new Fingerprint().Add("object", "1", H("x"));
+        string before = a.Value;
+        var b = a.Add("object", "2", H("y"));
+        Assert.Equal(before, a.Value);
+        Assert.Equal(1, a.Count("object"));
+        Assert.NotEqual(before, b.Value);
+        Assert.DoesNotContain(typeof(Fingerprint).GetMethods(), m => m.ReturnType == typeof(void) && m.DeclaringType == typeof(Fingerprint) && !m.IsStatic);
+    }
+
+    /// <summary>Sol's review, item 11: a quiet change says what differs, never "1 object differs" when none does.</summary>
+    [Fact]
+    public void AQuietChangeSaysWhatDiffers()
+    {
+        FilePlan Quiet(int objects, params string[] sections) => FilePlan.Decide(Facts(V1, "d1") with
+        {
+            Review = new ReviewCounts(0, 0, 0, 0, 10), DifferingObjects = objects, DifferingSections = sections,
+        }, 8);
+        var settings = Quiet(0, "settings");
+        Assert.Equal(FileStatus.Quiet, settings.Status);
+        Assert.Contains("settings changed", settings.Summary);
+        Assert.DoesNotContain("object", settings.Summary);
+        Assert.Contains("tables changed (layers, materials)", Quiet(0, "layer", "material").Summary);
+        Assert.Contains("2 objects differ", Quiet(2, "object").Summary);
     }
 
     [Fact]

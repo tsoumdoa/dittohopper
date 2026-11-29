@@ -345,7 +345,7 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
             if (f.Plan.Status == FileStatus.Error) AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, $"{name}: {f.Plan.Summary}");
             if (f.Plan.Facts.GateFailure is { } why && f.Plan.Status != FileStatus.NoChange)
                 AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, $"{name} fails the gate, so nothing is written: {why}");
-            foreach (var loss in f.Model.Losses) AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, $"{name}: {loss}.");
+            foreach (var loss in f.Model.LossesFor(version)) AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, $"{name}: {loss}.");
             if (f.ReadUpstream && Auto.On) AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, $"{name} is read upstream, so it is never written automatically: press Write.");
             if (verify.Contains(f.Path) && f.Plan.Status != FileStatus.NoChange && f.Plan.Status != FileStatus.Error && !subdOnly.Contains(f.Path))
                 AddRuntimeMessage(GH_RuntimeMessageLevel.Warning,
@@ -443,21 +443,35 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
         }
         // Open in Rhino or locked by another Rhino: never written. A file another program holds is caught at write time.
         error ??= ModelWrite.Refusal(path, held: false);
+        // The candidate: the file this write would put on disk, in the chosen version, as read back.
+        var candidate = model.FingerprintFor(version);
         var facts = new FileFacts
         {
             Path = path,
-            ModelFingerprint = model.Fingerprint.Value,
+            ModelFingerprint = candidate.Value,
             ModelObjects = model.Objects.Count,
             Disk = disk.Files.TryGetValue(path, out var dv) ? dv : FileVersion.Of(path),
             Error = error,
             CreatesFolder = !Directory.Exists(System.IO.Path.GetDirectoryName(path)),
+            WriteVersion = version,
         };
         DiffRun? run = null;
         Review? review = null;
+        Fingerprint? onDiskPrint = null;
         if (onDisk is not null && error is null)
         {
-            facts = facts with { DiskFingerprint = onDisk.Fingerprint.Value, DiskArchiveVersion = Archive(path, facts.Disk) };
-            if (facts.DiskFingerprint != facts.ModelFingerprint)
+            // The file on disk as it is, never rebuilt through the writer: it is skipped only when it already holds exactly
+            // what the write would put there, so data the writer would drop from it shows as a difference.
+            try
+            {
+                onDiskPrint = DiskPrint(path, facts.Disk);
+            }
+            catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException)
+            {
+                facts = facts with { Error = "can't read the file on disk: " + ex.Message };
+            }
+            facts = facts with { DiskFingerprint = onDiskPrint?.Value, DiskArchiveVersion = Archive(path, facts.Disk) };
+            if (facts.Error is null && facts.DiskFingerprint != facts.ModelFingerprint)
             {
                 try
                 {
@@ -465,7 +479,8 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
                     facts = facts with
                     {
                         Review = new ReviewCounts(run.Added.Count, run.Removed.Count, run.Modified.Count, run.Result.TableEvents.Count, run.Result.UnchangedObjects),
-                        DifferingObjects = Fingerprint.Differing(onDisk.Fingerprint, model.Fingerprint, ModelFingerprint.Objects).Count,
+                        DifferingObjects = onDiskPrint is null ? 0 : Fingerprint.Differing(onDiskPrint, candidate, ModelFingerprint.Objects).Count,
+                        DifferingSections = onDiskPrint is null ? null : Fingerprint.DifferingSections(onDiskPrint, candidate),
                         GateFailure = review.Gate is { Pass: false } g ? g.Why.FirstOrDefault() ?? $"{g.Layers} changed" : null,
                     };
                 }
@@ -483,16 +498,32 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
             // What the file on disk has that this write would remove: listed before Write is pressed.
             foreach (var lost in onDisk.Carried.Lost) notes.Add($"warning: the file on disk: {lost}; this write removes it");
             notes.Add("not checked: named views and view layouts in the file on disk (RhinoCommon's file reader doesn't list them); this write doesn't keep them");
-            if (ModelFingerprint.OnlySubD(onDisk, model))
+            if (onDiskPrint is not null && ModelFingerprint.OnlySubD(onDisk, onDiskPrint, model, candidate))
             {
                 subdOnly.Add(path);
                 notes.Add("its SubD objects can't be confirmed unchanged (their data holds a counter that changes with every write and read), so it is rewritten");
             }
         }
-        foreach (var loss in model.Losses) notes.Add("warning: " + loss);
+        foreach (var loss in model.LossesFor(version)) notes.Add("warning: " + loss);
+        foreach (var interrupted in ModelWrite.Interrupted(path)) notes.Add("warning: " + interrupted);
         if (model.OutOfDate) notes.Add("the Model's document changed since this review");
         if (upstream && Auto.On) notes.Add("read upstream: written only when you press Write");
         return new FileEntry(index, model, path, plan, run, review, notes, upstream);
+    }
+
+    // Per path: the file on disk's own fingerprint, for the version it was taken of.
+    private readonly Dictionary<string, (FileVersion Version, Fingerprint Print)> diskPrints = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>The fingerprint of the file on disk as it is (cached per version); null when it changed while being read.</summary>
+    private Fingerprint? DiskPrint(string path, FileVersion? v)
+    {
+        if (v is not { } version) return null;
+        if (diskPrints.TryGetValue(path, out var p) && p.Version == version) return p.Print;
+        byte[] bytes = File.ReadAllBytes(path);
+        if (FileVersion.Of(path) != version) return null; // changed meanwhile: the next solution reviews it again
+        var print = ModelFingerprint.OfBytes(bytes);
+        diskPrints[path] = (version, print);
+        return print;
     }
 
     private int? Archive(string path, FileVersion? v)
@@ -587,11 +618,49 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
         if (decision.Write.Count > 0) Post(PlanKey, [.. decision.Write], Cause.Auto);
     }
 
+    /// <summary>
+    /// A write asked for, bound to what authorised it: the definition and this component, the review generation (any
+    /// expiry, input change, edit or removal since moves it), the plan seen, and the live document a blank-path Open Model
+    /// read with the active-document switch count then. It runs only if all of them still hold.
+    /// </summary>
+    private sealed record WriteRequest(GH_Document Document, long Generation, string Key, IReadOnlyList<string>? Only, Cause Cause,
+        IReadOnlyList<uint> LiveDocuments, long ActiveEpoch);
+
+    /// <summary>Moves on every expiry, input change, edit, removal and unload: a write asked for before it is dropped.</summary>
+    private long generation;
+
+    public override void ExpireSolution(bool recompute)
+    {
+        generation++;
+        base.ExpireSolution(recompute);
+    }
+
     /// <summary>Posts a write of the plan <paramref name="key"/> (only <paramref name="only"/>'s paths, when given) to the UI queue.</summary>
     private void Post(string key, IReadOnlyList<string>? only, Cause cause)
     {
+        if (OnPingDocument() is not { } doc) return;
         PostedWrites++;
-        UiQueue.Post(() => Commit(key, only, cause));
+        var live = Files.Select(f => f.Model.LiveSource?.Document).OfType<uint>().Distinct().ToList();
+        var request = new WriteRequest(doc, generation, key, only, cause, live, UiQueue.ActiveDocumentEpoch);
+        UiQueue.Post(() => Commit(request), why =>
+        {
+            Say($"The write was dropped: {why}. Check the review and press Write again.");
+            AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, $"A write was dropped: {why}.");
+        });
+    }
+
+    /// <summary>Why a request no longer stands, or null.</summary>
+    private string? Invalid(WriteRequest r)
+    {
+        if (!ReferenceEquals(OnPingDocument(), r.Document) || r.Document.Context is GH_DocumentContext.Unloaded or GH_DocumentContext.Close)
+            return "its definition was closed, or the component removed";
+        if (r.Generation != generation) return "the definition changed after it was asked for";
+        if (r.Cause == Cause.Auto && !Auto.On) return "Write on every change was turned off";
+        if (r.LiveDocuments.Count > 0 && (r.ActiveEpoch != UiQueue.ActiveDocumentEpoch
+            || r.LiveDocuments.Any(sn => RhinoDoc.FromRuntimeSerialNumber(sn) is null)
+            || r.LiveDocuments.Any(sn => RhinoDoc.ActiveDoc?.RuntimeSerialNumber != sn)))
+            return "the open Rhino document it was reviewed against isn't the active one any more";
+        return null;
     }
 
     /// <summary>How many writes were posted (run or not): for tests.</summary>
@@ -613,8 +682,14 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
     /// and asks for one solution after the file debounce; that solution's plan should say no change for every file
     /// written. Run and auto-writes count towards the five-a-minute limit per file.
     /// </summary>
-    private void Commit(string key, IReadOnlyList<string>? only, Cause cause)
+    private void Commit(WriteRequest request)
     {
+        if (Invalid(request) is { } stale)
+        {
+            if (ReferenceEquals(OnPingDocument(), request.Document)) Say($"The write was dropped: {stale}. Check the review and press Write again.");
+            return;
+        }
+        var (key, only, cause) = (request.Key, request.Only, request.Cause);
         if (OnPingDocument() is not { } doc || Locked || doc.SolutionState == GH_ProcessStep.Process) return; // never during a solution
         if (key != PlanKey)
         {
@@ -656,7 +731,7 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
             ExpireSolution(false);
             return;
         }
-        var results = ModelWrite.WriteAll([.. targets.Select(t => new WriteJob(t.Model, t.Path, t.Plan.Facts.Disk))], backup, version, allOrNothing: hasGate,
+        var results = ModelWrite.WriteAll([.. targets.Select(t => new WriteJob(t.Model, t.Path, t.Plan.Facts.Disk))], backup, version,
             planned: Files.Select(f => f.Path));
         WriteRuns++;
         string at = DateTime.Now.ToString("HH:mm:ss", System.Globalization.CultureInfo.InvariantCulture);
@@ -816,6 +891,7 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
 
     public override void RemovedFromDocument(GH_Document document)
     {
+        generation++;
         disk.Removed();
         diffs.Clear();
         base.RemovedFromDocument(document);
@@ -823,6 +899,7 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
 
     public override void DocumentContextChanged(GH_Document document, GH_DocumentContext context)
     {
+        if (context is GH_DocumentContext.Unloaded or GH_DocumentContext.Close) generation++;
         disk.ContextChanged(context);
         base.DocumentContextChanged(document, context);
     }
@@ -840,6 +917,7 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
     {
         if (on == Auto.On) return;
         RecordUndoEvent(on ? "Write on every change" : "Write only when asked");
+        generation++; // an edit: a write asked for before it is dropped, even with the solver off
         Auto.On = on;
         autoWarning = null;
         revision++;

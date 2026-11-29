@@ -62,7 +62,11 @@ public static class ModelReader
         {
             string? archive = string.IsNullOrEmpty(d.SourceArchive) ? null : d.SourceArchive;
             var parts = archive is not null ? [] : d.GetObjectIds().Where(members.ContainsKey).Select(id => members[id]).ToList();
-            b.Blocks.Add(new BlockEntry(d.Id, d.Name ?? "", d.Description ?? "", d.Url ?? "", d.UrlDescription ?? "", archive, parts));
+            b.Blocks.Add(new BlockEntry(d.Id, d.Name ?? "", d.Description ?? "", d.Url ?? "", d.UrlDescription ?? "", archive, parts)
+            {
+                UserText = Strings(d.GetUserStrings()),
+                Definition = Private(d),
+            });
         }
         b.Carried = CarriedTables.From(file);
         return b.Build();
@@ -109,7 +113,10 @@ public static class ModelReader
             var parts = linked ? [] : d.GetObjects().Where(o => o.Geometry is not null)
                 .Select(o => new ObjectEntry(o.Id, o.Geometry.Duplicate(), o.Attributes.Duplicate(), owned: true)).ToList();
             b.Blocks.Add(new BlockEntry(d.Id, d.Name ?? "", d.Description ?? "", d.Url ?? "", d.UrlDescription ?? "",
-                linked ? (string.IsNullOrEmpty(d.SourceArchive) ? "(linked)" : d.SourceArchive) : null, parts));
+                linked ? (string.IsNullOrEmpty(d.SourceArchive) ? "(linked)" : d.SourceArchive) : null, parts)
+            {
+                UserText = Strings(d.GetUserStrings()),
+            });
         }
         var all = new ObjectEnumeratorSettings
         {
@@ -153,6 +160,10 @@ public static class ModelReader
     }
 
     /// <summary>The entry as a copy of its own, detached from the file or document it came from.</summary>
+    /// <summary>User text as key/value pairs, in key order.</summary>
+    internal static IReadOnlyList<KeyValuePair<string, string>> Strings(System.Collections.Specialized.NameValueCollection? strings) =>
+        strings is null ? [] : [.. strings.AllKeys.OfType<string>().Order(StringComparer.Ordinal).Select(k => new KeyValuePair<string, string>(k, strings[k] ?? ""))];
+
     private static T Private<T>(T component) where T : ModelComponent
     {
         component.EnsurePrivateCopy();

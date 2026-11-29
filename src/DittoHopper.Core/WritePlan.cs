@@ -53,6 +53,10 @@ public sealed record FileFacts
     public int? DiskArchiveVersion { get; init; }
     /// <summary>The folder doesn't exist yet: it is created on write.</summary>
     public bool CreatesFolder { get; init; }
+    /// <summary>The fingerprint sections that differ (settings, layer, material…), to say what a quiet change is.</summary>
+    public IReadOnlyList<string>? DifferingSections { get; init; }
+    /// <summary>The .3dm version the write would write.</summary>
+    public int? WriteVersion { get; init; }
 }
 
 /// <summary>One file's plan: its status and the words its row shows.</summary>
@@ -82,10 +86,27 @@ public sealed record FilePlan(FileFacts Facts, FileStatus Status, string Summary
             return new FilePlan(f, FileStatus.NoChange, "no change · skipped", notes);
         if (f.GateFailure is { } gate) notes.Insert(0, "fails the gate: " + gate);
         if (f.Review is { Changes: 0 } quiet)
-            return new FilePlan(f, FileStatus.Quiet,
-                $"no reviewable change; {Describe.Plural(Math.Max(1, f.DifferingObjects), "object")} " +
-                $"{(f.DifferingObjects == 1 ? "differs" : "differ")} below tolerance or in ignored properties", notes);
+            return new FilePlan(f, FileStatus.Quiet, "no reviewable change; " + Quietly(f), notes);
         return new FilePlan(f, FileStatus.Changed, f.Review?.ToString() ?? "changed", notes);
+    }
+
+    /// <summary>What differs when the review sees no change: objects below tolerance, settings, tables, the version.</summary>
+    private static string Quietly(FileFacts f)
+    {
+        var parts = new List<string>();
+        if (f.DifferingObjects > 0)
+            parts.Add($"{Describe.Plural(f.DifferingObjects, "object")} {(f.DifferingObjects == 1 ? "differs" : "differ")} below tolerance or in ignored properties");
+        var sections = f.DifferingSections ?? [];
+        if (sections.Contains("settings") || sections.Contains("cplane")) parts.Add("settings changed");
+        var tables = sections.Select(s => s switch
+        {
+            "layer" => "layers", "material" => "materials", "linetype" => "linetypes", "dimstyle" => "dimension styles",
+            "group" => "groups", "hatch-pattern" => "hatch patterns", "block" => "block definitions", "text" => "document user text",
+            _ => null,
+        }).OfType<string>().ToList();
+        if (tables.Count > 0) parts.Add($"tables changed ({string.Join(", ", tables)})");
+        if (f.DiskArchiveVersion is int v && f.WriteVersion is int w && v != w) parts.Add($"the file is version {v}, the write is version {w}");
+        return parts.Count > 0 ? string.Join("; ", parts) : "the file differs in data the review doesn't compare";
     }
 }
 

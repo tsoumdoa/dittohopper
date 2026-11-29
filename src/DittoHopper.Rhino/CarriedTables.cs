@@ -193,9 +193,11 @@ public sealed class CarriedTables
 
     /// <summary>
     /// Writes the carried tables into a file being built. <paramref name="light"/> says whether the Model still holds a
-    /// carried light (by id) and gives its new layer index; null leaves it out.
+    /// carried light (by id) and gives its layer's index in the new file; null leaves it out. A light keeps its id and
+    /// attributes, on that layer.
     /// </summary>
-    internal void WriteTo(File3dm file, Func<Guid, int, int?> light, List<string> losses)
+    internal void WriteTo(File3dm file, Func<Guid, int?> light, List<string> losses,
+        IDictionary<Guid, (GeometryBase Geometry, ObjectAttributes Attributes)>? written = null)
     {
         if (archive is null) return;
         using var carrier = File3dm.FromByteArray(archive) ?? throw new InvalidDataException("The carried tables could not be read back.");
@@ -208,14 +210,21 @@ public sealed class CarriedTables
         foreach (var o in carrier.Objects)
         {
             if (o.Geometry is not Light) continue;
-            if (light(o.Id, o.Attributes.LayerIndex) is not int layer) continue;
-            if (layer != o.Attributes.LayerIndex)
+            if (light(o.Id) is not int layer) continue;
+            file.Objects.Add(o);
+            // (FindId doesn't see a light just added: look it up by enumerating.)
+            if (file.Objects.FirstOrDefault(x => x.Id == o.Id) is not { } added)
             {
-                // A light's attributes come with it from the carrier and can't be changed here.
-                losses.Add($"a light ({o.Id}) is on a layer this write renumbers, and its layer can't be changed: it is left out");
+                losses.Add($"a light ({o.Id}) can't be written: it is left out");
                 continue;
             }
-            file.Objects.Add(o);
+            if (added.Attributes.LayerIndex != layer) added.Attributes.LayerIndex = layer;
+            if (written is not null)
+            {
+                var a = o.Attributes.Duplicate();
+                a.LayerIndex = layer;
+                written[o.Id] = (o.Geometry.Duplicate(), a);
+            }
         }
     }
 }

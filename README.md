@@ -179,10 +179,14 @@ nothing; v3c adds Add to Model, for writing Grasshopper geometry to a file inste
 
 DittoHopper works fully offline. It sends nothing anywhere, has no telemetry, and reads only the
 models you give it (the `.3dm` files you name, or the open document), and writes only the paths you
-give Write Model. It never reads who you are. A file Write Model writes carries no author name (no
-revision history is written) and no local path (the file is made in memory, then saved). The panel's
-state is saved only inside your `.gh` file. A test checks the shipped assemblies for
-network access on every commit that touches code.
+give Write Model. It never reads who you are. Write Model adds no author name (it writes no revision
+history) and no local path (the file is made in memory, then saved) to the files it writes. What the
+model itself carries from its source files is written as it is: notes, the model URL, user text, layer
+and object names and the rest of the content. Next to a target, a write keeps a small journal
+(`~name.dittohopper-journal-….json`) only while it runs; one is left only when a write was
+interrupted or left a file behind, so the next review can say where each file is. The panel's state is saved only inside
+your `.gh` file. A test checks the shipped assemblies for network access on every commit that touches
+code.
 
 ## Build
 

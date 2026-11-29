@@ -69,22 +69,92 @@ public static class ModelFingerprint
 
     private static readonly SerializationOptions Options = new() { WriteUserData = true, WriteRenderMeshes = false, WriteAnalysisMeshes = false };
 
-    /// <summary>The fingerprint of the file a write of <paramref name="m"/> builds, and what that build couldn't carry.</summary>
-    internal static (Fingerprint Fingerprint, IReadOnlyList<string> Losses) Of(Model m)
+    /// <summary>A Model's fingerprint for one .3dm version, and what a write in that version can't carry.</summary>
+    internal sealed record Built(Fingerprint Fingerprint, IReadOnlyList<string> Losses);
+
+    /// <summary>
+    /// The fingerprint of the file a write of <paramref name="m"/> in <paramref name="version"/> puts on disk, as any reader
+    /// reads it back, and what that write can't carry: the build's own losses, plus everything the file as read back holds
+    /// differently from the Model (<see cref="Audit"/>).
+    /// </summary>
+    internal static Built Of(Model m, int version)
     {
         var losses = new List<string>(m.Carried.Lost);
+        var written = new Dictionary<Guid, (GeometryBase Geometry, ObjectAttributes Attributes)>();
         byte[] bytes;
-        using (var built = ModelWriter.Build(m, losses)) bytes = CarriedTables.Bytes(built, ModelWriter.Options(8));
+        using (var built = ModelWriter.Build(m, losses, written)) bytes = CarriedTables.Bytes(built, ModelWriter.Options(version));
         // What a write persists, read back as any reader would read the file: a table entry in a file being built can't
         // always be read (a block definition whose id was set is looked up by its old one).
         using var file = File3dm.FromByteArray(bytes) ?? throw new InvalidDataException("The built model could not be read back.");
-        return (Of(file), losses);
+        Audit(m, file, written, losses);
+        return new Built(Of(file, bytes), losses);
     }
 
-    /// <summary>The fingerprint of a file as read (from disk, or from bytes).</summary>
-    public static Fingerprint Of(File3dm f)
+    /// <summary>
+    /// The fingerprint of a .3dm file's bytes as any reader reads them, its .3dm version included: Write Model's
+    /// fingerprint of the file on disk, taken as it is (never rebuilt through the writer, so whatever the writer would
+    /// drop from it shows as a difference).
+    /// </summary>
+    public static Fingerprint OfBytes(byte[] bytes)
     {
-        var fp = new Fingerprint();
+        using var file = File3dm.FromByteArray(bytes) ?? throw new InvalidDataException("It is not a .3dm file Rhino can read.");
+        return Of(file, bytes);
+    }
+
+    /// <summary>The fingerprint of the file at <paramref name="path"/> as it is on disk (<see cref="OfBytes"/>).</summary>
+    public static Fingerprint OfFile(string path) => OfBytes(File.ReadAllBytes(path));
+
+    private static Fingerprint Of(File3dm f, byte[] bytes) =>
+        Entries(f).Add("settings", "archive", new ExactHash("archive").Add(ArchiveVersion(bytes)).Finish()).Build();
+
+    /// <summary>The .3dm version in a file's header ("3D Geometry File Format" and the version, right-aligned in 8 characters).</summary>
+    internal static long ArchiveVersion(byte[] bytes) =>
+        bytes.Length >= 32 && long.TryParse(System.Text.Encoding.ASCII.GetString(bytes, 24, 8).Trim(), out long v) ? v : -1;
+
+    /// <summary>
+    /// Checks the file a write builds, as read back, against what it was meant to hold: each object's geometry and
+    /// attributes (block members included) and each block definition must serialise as the Model's, normalised as for the
+    /// fingerprint. What differs is listed as a loss by kind, so Write never says "no change" for data it would drop.
+    /// Text (its own loss) and SubD (whose data holds a runtime serial) aren't compared.
+    /// </summary>
+    private static void Audit(Model m, File3dm back, IReadOnlyDictionary<Guid, (GeometryBase Geometry, ObjectAttributes Attributes)> written, List<string> losses)
+    {
+        var kinds = new SortedDictionary<string, int>(StringComparer.Ordinal);
+        int attributes = 0;
+        foreach (var (id, (g, a)) in written)
+        {
+            if (g is TextEntity or SubD || back.Objects.FindId(id) is not { } o) continue; // left out: the build said so
+            var meant = g.Duplicate();
+            Settle(meant);
+            Settle(o.Geometry);
+            if (!Normalised(meant).AsSpan().SequenceEqual(Normalised(o.Geometry)))
+                kinds[g.GetType().Name] = kinds.GetValueOrDefault(g.GetType().Name) + 1;
+            // A block member's own id is reassigned by the write: its attributes are compared without it.
+            bool member = o.Attributes.IsInstanceDefinitionObject;
+            if (!Normalised(member ? Anonymous(a) : a).AsSpan().SequenceEqual(Normalised(member ? Anonymous(o.Attributes) : o.Attributes))) attributes++;
+        }
+        foreach (var (kind, n) in kinds)
+            losses.Add($"{Describe.Plural(n, kind + " object")} can't be written exactly: RhinoCommon's file writer drops some of {(n == 1 ? "its" : "their")} data (user data, say)");
+        if (attributes > 0)
+            losses.Add($"{Describe.Plural(attributes, "object")} can't keep all {(attributes == 1 ? "its" : "their")} attributes: RhinoCommon's file writer drops some (user data, say)");
+        var blocks = new List<string>();
+        foreach (var b in m.Blocks)
+        {
+            if (b.Linked || b.Definition is not { } meant) continue;
+            var d = back.AllInstanceDefinitions.FirstOrDefault(x => x.Id == b.Id);
+            if (d is null) continue;
+            if (!Normalised(meant, meant.GetObjectIds()).AsSpan().SequenceEqual(Normalised(d, d.GetObjectIds()))) blocks.Add($"'{b.Name}'");
+        }
+        if (blocks.Count > 0)
+            losses.Add($"block definition{(blocks.Count == 1 ? "" : "s")} {string.Join(", ", blocks)} can't be written exactly: RhinoCommon's file writer drops some of {(blocks.Count == 1 ? "its" : "their")} data (its units or user data, say)");
+    }
+
+    /// <summary>The fingerprint of a file as read (from disk, or from bytes), without its .3dm version.</summary>
+    public static Fingerprint Of(File3dm f) => Entries(f).Build();
+
+    private static Fingerprint.Builder Entries(File3dm f)
+    {
+        var fp = new Fingerprint.Builder();
         fp.Add("settings", "settings", Properties(new ExactHash("settings"), f.Settings).Finish());
         if (f.Settings.RenderSettings is { } rs) fp.Add("settings", "render", Json(rs, "render"));
         fp.Add("settings", "notes", Properties(new ExactHash("notes"), f.Notes).Finish());
@@ -105,34 +175,42 @@ public static class ModelFingerprint
         foreach (var o in f.Objects)
         {
             if (o.Attributes.IsInstanceDefinitionObject) members[o.Id] = o;
-            else fp.Add(Objects, o.Id.ToString(), Entry(o.Geometry, o.Attributes, []));
+            else fp.Add(Objects, o.Id.ToString(), Entry(o.Geometry, o.Attributes));
         }
         foreach (var d in f.AllInstanceDefinitions)
         {
             // Member ids are reassigned by every write (AllInstanceDefinitions.Add): they don't count; the members do.
             var ids = d.GetObjectIds();
             var h = new ExactHash("block").Add(Normalised(d, ids));
-            foreach (var member in ids.Where(members.ContainsKey).Select(id => Entry(members[id].Geometry, members[id].Attributes, ids)).Order())
+            foreach (var member in ids.Where(members.ContainsKey).Select(id => Entry(members[id].Geometry, Anonymous(members[id].Attributes))).Order())
                 h.Add(member);
             fp.Add("block", d.Id.ToString(), h.Finish());
         }
         return fp;
     }
 
-    private static UInt128 Entry(GeometryBase g, ObjectAttributes a, IReadOnlyCollection<Guid> volatileIds)
+    private static UInt128 Entry(GeometryBase g, ObjectAttributes a)
     {
         Settle(g);
-        return new ExactHash("entry").Add(g.GetType().Name).Add(Normalised(g, volatileIds)).Add(Normalised(a, volatileIds)).Finish();
+        return new ExactHash("entry").Add(g.GetType().Name).Add(Normalised(g)).Add(Normalised(a)).Finish();
     }
 
-    private static UInt128 Json(global::Rhino.Runtime.CommonObject o, string tag) => new ExactHash(tag).Add(Normalised(o, [])).Finish();
+    /// <summary>
+    /// A block member's attributes without its own id, which every write reassigns (<c>AllInstanceDefinitions.Add</c>):
+    /// members count by content. Set through the API on a copy, not found in the bytes.
+    /// </summary>
+    private static ObjectAttributes Anonymous(ObjectAttributes a)
+    {
+        var copy = a.Duplicate();
+        copy.ObjectId = Guid.Empty;
+        return copy;
+    }
+
+    private static UInt128 Json(global::Rhino.Runtime.CommonObject o, string tag) => new ExactHash(tag).Add(Normalised(o)).Finish();
 
     /// <summary>An object's opennurbs serialization, normalised (<see cref="ArchiveNormaliser"/>), with volatile ids zeroed.</summary>
-    internal static byte[] Normalised(global::Rhino.Runtime.CommonObject o, IReadOnlyCollection<Guid> volatileIds)
-    {
-        var bytes = ArchiveNormaliser.Normalise(Data(o.ToJSON(Options)));
-        return volatileIds.Count == 0 ? bytes : ArchiveNormaliser.ZeroIds(bytes, volatileIds);
-    }
+    internal static byte[] Normalised(global::Rhino.Runtime.CommonObject o, IReadOnlyList<Guid>? members = null) =>
+        ArchiveNormaliser.Normalise(Data(o.ToJSON(Options)), members);
 
     /// <summary>The serialised bytes of a <c>ToJSON</c> result (the opennurbs build number beside them is left out).</summary>
     internal static byte[] Data(string json)
@@ -149,19 +227,18 @@ public static class ModelFingerprint
     /// serial that changes with every write and read: the one difference the normalising can't remove, so such a file is
     /// rewritten every time. False when anything else differs.
     /// </summary>
-    public static bool OnlySubD(Model a, Model b)
+    public static bool OnlySubD(Model a, Fingerprint fa, Model b, Fingerprint fb)
     {
-        string[] sections = ["settings", "cplane", "text", "layer", "material", "linetype", "dimstyle", "group", "hatch-pattern", "block"];
-        if (sections.Any(s => Fingerprint.Differing(a.Fingerprint, b.Fingerprint, s).Count > 0)) return false;
+        if (Fingerprint.DifferingSections(fa, fb).Any(s => s != Objects)) return false;
         var subd = a.Objects.Where(o => o.Shared is SubD).Select(o => o.Id.ToString()).ToHashSet();
         subd.IntersectWith(b.Objects.Where(o => o.Shared is SubD).Select(o => o.Id.ToString()));
-        var differing = Fingerprint.Differing(a.Fingerprint, b.Fingerprint, Objects);
+        var differing = Fingerprint.Differing(fa, fb, Objects);
         return differing.Count > 0 && differing.All(subd.Contains);
     }
 
     /// <summary>Two objects serialise alike (normalised): used to check that render settings copied whole.</summary>
     internal static bool Same(global::Rhino.Runtime.CommonObject a, global::Rhino.Runtime.CommonObject b) =>
-        Normalised(a, []).AsSpan().SequenceEqual(Normalised(b, []));
+        Normalised(a).AsSpan().SequenceEqual(Normalised(b));
 
     /// <summary>
     /// Geometry caches some derived values (bounding boxes, whether a Brep is solid) the first time they are asked for,
@@ -205,7 +282,7 @@ public static class ModelFingerprint
                 case Guid g: h.Add(g); break;
                 case Enum e: h.Add(Convert.ToInt64(e, System.Globalization.CultureInfo.InvariantCulture)); break;
                 case System.Drawing.Color c: h.Add((long)c.ToArgb()); break;
-                case global::Rhino.Runtime.CommonObject co: h.Add(Normalised(co, [])); break;
+                case global::Rhino.Runtime.CommonObject co: h.Add(Normalised(co)); break;
                 case IConvertible c when v.GetType().IsPrimitive: h.Add(Convert.ToInt64(c, System.Globalization.CultureInfo.InvariantCulture)); break;
                 default:
                     if (v.GetType().IsValueType && depth < 3) Properties(h, v, depth + 1);

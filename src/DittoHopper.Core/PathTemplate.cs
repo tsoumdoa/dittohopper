@@ -108,10 +108,10 @@ public static class WritePaths
                 throw new TemplateException($"One path for {models.Count} models would write them all to one file: use a token, e.g. out/{{Name}}.3dm.");
             resolved.Add(Full(PathTemplate.Resolve(template, models[i]), ghFolder));
         }
-        // Compared as Windows names the file: two spellings of one file (a \\?\ prefix, an 8.3 name, a link) are one target.
-        var clash = resolved.Select((p, i) => (p, i)).GroupBy(x => x.p, PathIdentity.Comparer).FirstOrDefault(g => g.Count() > 1);
+        // Compared by file identity: two spellings of one file (an 8.3 name, a link, a share of the same disk) are one target.
+        var clash = resolved.Select((p, i) => (p, i)).GroupBy(x => PathIdentity.Of(x.p)).FirstOrDefault(g => g.Count() > 1);
         if (clash is not null)
-            throw new TemplateException($"Models {string.Join(" and ", clash.Select(x => x.i))} would both be written to {clash.Key}.");
+            throw new TemplateException($"Models {string.Join(" and ", clash.Select(x => x.i))} would both be written to {clash.First().p}.");
         return resolved;
     }
 
@@ -121,11 +121,13 @@ public static class WritePaths
     /// <summary>
     /// The target as Windows names it (<see cref="PathIdentity.Canonical"/>): a relative path against the .gh file's folder;
     /// a partly qualified one (<c>C:file.3dm</c>, relative to a drive's current folder, or <c>\file.3dm</c>, rooted without a
-    /// drive) is an error, since what it names depends on state outside the definition. Adds .3dm when there is no extension.
+    /// drive) is an error, since what it names depends on state outside the definition, and so is a path Windows would
+    /// quietly rewrite (<see cref="PathIdentity.Invalid"/>). Adds .3dm when there is no extension.
     /// </summary>
     public static string Full(string path, string? ghFolder)
     {
         path = Clean(path);
+        if (PathIdentity.Invalid(path) is { } invalid) throw new TemplateException(invalid + ".");
         if (Path.IsPathRooted(path) && !Path.IsPathFullyQualified(path))
             throw new TemplateException($"'{path}' is only partly qualified (a drive without a folder, or a folder without a drive): give a full path, or one relative to this Grasshopper file.");
         if (!Path.IsPathRooted(path))

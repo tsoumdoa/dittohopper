@@ -68,20 +68,44 @@ public sealed class ExactHash
 /// ignores too much to decide whether a file can be skipped). Entries are added per section (objects, layers, settings…)
 /// under a key (an id, a name); the fingerprint sorts them by section, then key, then hash, so the order in which a
 /// model lists its entries doesn't matter, but every entry and every section does. An entry that occurs twice counts
-/// twice. Read <see cref="Value"/> once everything is added.
+/// twice. Immutable: <see cref="Add"/> returns a new fingerprint (a <see cref="Builder"/> collects many entries), so a
+/// fingerprint handed out can never change, and its <see cref="Value"/> is computed once.
 /// </summary>
 public sealed class Fingerprint
 {
-    private readonly List<(string Section, string Key, UInt128 Hash)> entries = [];
+    private readonly (string Section, string Key, UInt128 Hash)[] entries;
+    private readonly Lazy<string> value;
 
-    public Fingerprint Add(string section, string key, UInt128 hash)
+    public Fingerprint() : this([]) { }
+
+    private Fingerprint((string Section, string Key, UInt128 Hash)[] entries)
     {
-        entries.Add((section, key, hash));
-        return this;
+        this.entries = entries;
+        value = new Lazy<string>(Compute);
+    }
+
+    /// <summary>A new fingerprint with one more entry; this one is unchanged.</summary>
+    public Fingerprint Add(string section, string key, UInt128 hash) => new([.. entries, (section, key, hash)]);
+
+    /// <summary>Collects entries, then builds one fingerprint.</summary>
+    public sealed class Builder
+    {
+        private readonly List<(string Section, string Key, UInt128 Hash)> entries = [];
+
+        public Builder Add(string section, string key, UInt128 hash)
+        {
+            entries.Add((section, key, hash));
+            return this;
+        }
+
+        public Fingerprint Build() => new([.. entries]);
     }
 
     /// <summary>How many entries a section holds.</summary>
     public int Count(string section) => entries.Count(e => e.Section == section);
+
+    /// <summary>The sections with entries, in order.</summary>
+    public IReadOnlyList<string> Sections => [.. entries.Select(e => e.Section).Distinct().Order(StringComparer.Ordinal)];
 
     /// <summary>The entry hashes of one section by key, for counting what differs between two fingerprints.</summary>
     public IReadOnlyDictionary<string, UInt128> Section(string section)
@@ -93,15 +117,14 @@ public sealed class Fingerprint
     }
 
     /// <summary>The fingerprint as 32 hex digits.</summary>
-    public string Value
+    public string Value => value.Value;
+
+    private string Compute()
     {
-        get
-        {
-            var h = new ExactHash("dittohopper-model-fingerprint-1").Add((long)entries.Count);
-            foreach (var e in entries.OrderBy(e => e.Section, StringComparer.Ordinal).ThenBy(e => e.Key, StringComparer.Ordinal).ThenBy(e => e.Hash))
-                h.Add(e.Section).Add(e.Key).Add(e.Hash);
-            return h.Finish().ToString("x32");
-        }
+        var h = new ExactHash("dittohopper-model-fingerprint-1").Add((long)entries.Length);
+        foreach (var e in entries.OrderBy(e => e.Section, StringComparer.Ordinal).ThenBy(e => e.Key, StringComparer.Ordinal).ThenBy(e => e.Hash))
+            h.Add(e.Section).Add(e.Key).Add(e.Hash);
+        return h.Finish().ToString("x32");
     }
 
     /// <summary>Keys whose entries differ (or exist on one side only) in one section of two fingerprints.</summary>
@@ -112,6 +135,10 @@ public sealed class Fingerprint
             .Where(k => !x.TryGetValue(k, out var hx) || !y.TryGetValue(k, out var hy) || hx != hy)
             .Order(StringComparer.Ordinal)];
     }
+
+    /// <summary>The sections in which two fingerprints differ, in order.</summary>
+    public static IReadOnlyList<string> DifferingSections(Fingerprint a, Fingerprint b) =>
+        [.. a.Sections.Union(b.Sections, StringComparer.Ordinal).Where(s => Differing(a, b, s).Count > 0).Order(StringComparer.Ordinal)];
 }
 
 /// <summary>

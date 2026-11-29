@@ -116,7 +116,7 @@ public sealed class WriteSafetyGhTests(RhinoHost host, ITestOutputHelper output)
         inner.Doc.NewSolution(false, GH_SolutionMode.Silent); // the plan changes before the queue runs
         Gh.Idle();
         Assert.False(File.Exists(other));
-        Assert.Contains("The review changed", inner.Write.Status);
+        Assert.Contains("The write was dropped: the definition changed", inner.Write.Status);
     });
 
     /// <summary>
@@ -280,27 +280,222 @@ public sealed class WriteSafetyGhTests(RhinoHost host, ITestOutputHelper output)
         Assert.Contains(notes, n => n.Contains("named views and view layouts") && n.Contains("not checked"));
     });
 
-    /// <summary>Sol's probe 3: two spellings of one file (here a \\?\ prefix) are one file for provenance and for Rhino's open documents.</summary>
+    /// <summary>
+    /// Round 2, blocker 3 (Sol's repro): a local path and the same file through a share of its disk (\\localhost\C$\…)
+    /// are one file, for the upstream-provenance guard and for Rhino's open documents. An extended path (\\?\) is an
+    /// error, not interpreted.
+    /// </summary>
     [RhinoFact]
     public void AnAliasOfAFileIsTheSameFile() => host.Run(() =>
     {
         Gh.Load();
         string folder = Folder("alias");
         string a = Small(folder, "a.3dm");
-        using var d = Build(folder, a, @"\\?\" + a);
+        string unc = @"\\localhost\" + a[0] + "$" + a[2..];
+        Assert.True(File.Exists(unc), "the administrative share of this disk isn't reachable here");
+        using var d = Build(folder, a, unc);
         Assert.True(d.Write.Files[0].ReadUpstream);
         d.Write.SetAuto(true);
         Gh.Solve(d.Doc);
         Assert.Contains(d.Write.RuntimeMessages(GH_RuntimeMessageLevel.Remark), m => m.Contains("read upstream"));
+        Assert.Equal(0, d.Write.FilesWritten);
         var rhino = RhinoDoc.OpenHeadless(a);
         try
         {
             d.Write.SetAuto(false);
-            Gh.Set(d.Write.Params.Input[1], new GH_String(@"\\?\" + Path.Combine(folder, ".", "a.3dm")));
+            Gh.Set(d.Write.Params.Input[1], new GH_String(Path.Combine(Path.GetDirectoryName(unc)!, ".", "A.3DM")));
             Gh.Solve(d.Doc);
             Assert.Equal(FileStatus.Error, d.Write.Files[0].Plan.Status);
             Assert.Contains("open in Rhino", d.Write.Files[0].Plan.Summary);
         }
         finally { rhino.Dispose(); }
+        Gh.Set(d.Write.Params.Input[1], new GH_String(@"\\?\" + a));
+        Gh.Solve(d.Doc);
+        Assert.Contains(d.Write.RuntimeMessages(GH_RuntimeMessageLevel.Error), m => m.Contains("extended or device path"));
+    });
+
+    // ---- A deferred write is bound to the request that authorised it ----
+
+    /// <summary>A write clicked, but not yet run: what Rhino's idle would do comes later in each test.</summary>
+    private static Def Clicked(string name, out string target)
+    {
+        string folder = Folder(name);
+        target = Path.Combine(folder, "b.3dm");
+        var d = Build(folder, Small(folder, "a.3dm"), target);
+        Assert.True(d.Write.Summary.CanWrite, d.Write.Summary.Blocked);
+        d.Write.ClickWrite();
+        Assert.True(UiQueue.Pending > 0);
+        return d;
+    }
+
+    /// <summary>
+    /// Round 2, blocker 4: a write posted to the UI queue is dropped, not run, once what authorised it is gone: an input
+    /// changed (even with the solver off), the component edited, or removed from its definition.
+    /// </summary>
+    [RhinoFact]
+    public void AQueuedWriteIsDroppedWhenItsRequestNoLongerStands() => host.Run(() =>
+    {
+        Gh.Load();
+        // An input changed with the solver off (Grasshopper's Disable Solver): no solution runs, but the write asked for
+        // before is dropped.
+        using (var d = Clicked("queued-input", out string target))
+        {
+            GH_Document.EnableSolutions = false;
+            try
+            {
+                Gh.Set(d.Write.Params.Input[6], new GH_Boolean(true)); // Backup
+                Gh.Idle();
+            }
+            finally { GH_Document.EnableSolutions = true; }
+            Assert.False(File.Exists(target));
+            Assert.Contains("The write was dropped: the definition changed", d.Write.Status);
+        }
+        // A component edit: Write on every change turned off after its write was asked for, before it runs.
+        {
+            string folder = Folder("queued-edit");
+            string target = Path.Combine(folder, "b.3dm");
+            using var d = Build(folder, Small(folder, "a.3dm"), target, solve: false);
+            d.Write.SetAuto(true);
+            d.Doc.NewSolution(true, GH_SolutionMode.Silent); // the auto-write is posted, not yet run
+            Assert.True(UiQueue.Pending > 0);
+            d.Write.SetAuto(false);
+            Gh.Idle();
+            Assert.False(File.Exists(target));
+            Assert.Equal(0, d.Write.WriteRuns);
+        }
+        // The component removed from its definition.
+        using (var d = Clicked("queued-removed", out string target))
+        {
+            d.Doc.RemoveObject(d.Write, false);
+            Gh.Idle();
+            Assert.False(File.Exists(target));
+        }
+        // And one that still stands is written.
+        using (var d = Clicked("queued-stands", out string target))
+        {
+            Gh.Idle();
+            Assert.True(File.Exists(target), d.Write.Status);
+        }
+    });
+
+    /// <summary>
+    /// Round 2, blocker 4: a write reviewed against the open document (a blank-path Open Model) is dropped when another
+    /// document becomes the active one before it runs.
+    /// </summary>
+    [RhinoFact]
+    public void AQueuedWriteOfTheOpenDocumentIsDroppedWhenTheActiveDocumentChanges() => host.Run(() =>
+    {
+        Gh.Load();
+        string folder = Folder("queued-switch");
+        var rhino = RhinoDoc.OpenHeadless(Small(folder, "a.3dm"));
+        var other = RhinoDoc.CreateHeadless(null);
+        var previous = RhinoDoc.ActiveDoc;
+        RhinoDoc.ActiveDoc = rhino;
+        try
+        {
+            using var d = Build(folder, "", "b.3dm");
+            Assert.True(d.Write.Summary.CanWrite, d.Write.Summary.Blocked);
+            d.Write.ClickWrite();
+            RhinoDoc.ActiveDoc = other;
+            // Headless, setting the active document raises nothing: raise ActiveDocumentChanged as Rhino's native callback does.
+            typeof(RhinoDoc).GetMethod("OnSetActiveDocument", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!
+                .Invoke(null, [other.RuntimeSerialNumber]);
+            Gh.Idle();
+            Assert.False(File.Exists(Path.Combine(folder, "b.3dm")));
+            Assert.Contains("isn't the active one", d.Write.Status);
+        }
+        finally
+        {
+            RhinoDoc.ActiveDoc = previous;
+            other.Dispose();
+            rhino.Dispose();
+        }
+    });
+
+    /// <summary>
+    /// Round 2, blocker 4: a write that can't run within 10 s of being asked for (Rhino kept busy) is dropped with a remark,
+    /// never run late.
+    /// </summary>
+    [RhinoFact]
+    public void AQueuedWriteThatWaitsTooLongIsDroppedNotRunLate() => host.Run(() =>
+    {
+        Gh.Load();
+        long now = 1_000_000;
+        var real = UiQueue.Clock;
+        UiQueue.Clock = () => now;
+        try
+        {
+            using var d = Clicked("queued-late", out string target);
+            now += UiQueue.TimeoutMs + 1;
+            Gh.Idle();
+            Assert.False(File.Exists(target));
+            Assert.Equal(0, UiQueue.Pending);
+            Assert.Contains("waited more than 10 s", d.Write.Status);
+            Assert.Contains(d.Write.RuntimeMessages(GH_RuntimeMessageLevel.Remark), m => m.Contains("A write was dropped"));
+            // Within the bound, it runs.
+            d.Write.ClickWrite();
+            now += UiQueue.TimeoutMs - 1;
+            Gh.Idle();
+            Assert.True(File.Exists(target), d.Write.Status);
+        }
+        finally { UiQueue.Clock = real; }
+    });
+
+    /// <summary>Round 2, item 8: the review of a file an interrupted write left a journal beside says so on its row.</summary>
+    [RhinoFact]
+    public void AnInterruptedWriteShowsOnItsFile() => host.Run(() =>
+    {
+        Gh.Load();
+        string folder = Folder("interrupted");
+        string target = Small(folder, "b.3dm", z: 100);
+        using var d = Build(folder, Small(folder, "a.3dm"), target);
+        Assert.True(d.Write.Summary.CanWrite, d.Write.Summary.Blocked);
+        ModelWrite.BeforePublish = _ => throw new InvalidProgramException("Rhino stopped (injected)");
+        try
+        {
+            d.Write.ClickWrite();
+            Assert.Throws<InvalidProgramException>(() => Gh.Idle());
+        }
+        finally { ModelWrite.BeforePublish = null; }
+        // The journal is found by the next review of that file.
+        File.Delete(Directory.GetFiles(folder, "~b.dittohopper-*.tmp").Single(f => !f.Contains("-old-")));
+        File.Move(Directory.GetFiles(folder, "~b.dittohopper-old-*.tmp").Single(), target);
+        Gh.Set(d.Write.Params.Input[6], new GH_Boolean(true));
+        Gh.Solve(d.Doc);
+        Assert.Contains(d.Write.Files[0].Notes, n => n.Contains("an earlier write") && n.Contains("didn't end cleanly"));
+    });
+
+    /// <summary>
+    /// Round 2, blocker 5 (Sol's repro): a file is skipped only when, read as it is, it already holds exactly what the write
+    /// would put there. Here the writer drops point user text (as it did before this fix): the file's point says "A", the
+    /// Model's "B". Reviewed through the writer both would lose it and look unchanged; read as it is, the file differs, so
+    /// it is written, and the loss is listed.
+    /// </summary>
+    [RhinoFact]
+    public void AFileIsSkippedOnlyIfItHoldsExactlyWhatTheWriteWould() => host.Run(() =>
+    {
+        Gh.Load();
+        string folder = Folder("skip-exact");
+        string source = Path.Combine(folder, "a.3dm"), target = Path.Combine(folder, "b.3dm");
+        using (var f = new File3dm())
+        {
+            Model.Setup(f);
+            var id = f.Objects.AddPoint(new Point3d(1, 2, 3));
+            f.Objects.FindId(id)!.Geometry.SetUserString("Tag", "A");
+            Assert.True(f.Write(target, 8));
+            f.Objects.FindId(id)!.Geometry.SetUserString("Tag", "B");
+            Assert.True(f.Write(source, 8));
+        }
+        ModelWriter.CarryUserText = false;
+        try
+        {
+            using var d = Build(folder, source, target);
+            var plan = d.Write.Files[0].Plan;
+            output.WriteLine($"{plan.Status}: {plan.Summary}");
+            Assert.NotEqual(FileStatus.NoChange, plan.Status);
+            Assert.True(plan.WillWrite);
+            Assert.Contains(d.Write.Files[0].Notes, n => n.Contains("Point object can't be written exactly"));
+        }
+        finally { ModelWriter.CarryUserText = true; }
     });
 }

@@ -249,7 +249,7 @@ public sealed class ModelTests(RhinoHost host, ITestOutputHelper output)
         ModelWrite.AfterTemp = p => { if (p == paths[1]) throw new IOException("disk full (injected)"); };
         try
         {
-            var outcomes = ModelWrite.WriteAll(Jobs(m, paths), backup: true, 8, allOrNothing: false);
+            var outcomes = ModelWrite.WriteAll(Jobs(m, paths), backup: true, 8);
             Assert.All(outcomes, o => Assert.False(o.Written));
             Assert.All(outcomes, o => Assert.Contains("no file was changed", o.Message));
         }
@@ -257,31 +257,38 @@ public sealed class ModelTests(RhinoHost host, ITestOutputHelper output)
         Untouched(before);
         NoTemps(Path.GetDirectoryName(paths[0])!);
         Assert.False(File.Exists(ModelWrite.BackupPath(paths[0])));
+        Assert.False(Directory.Exists(Path.GetDirectoryName(paths[2])), "the folder the write made for three.3dm is gone");
     });
 
-    /// <summary>A fault between temp and swap: the files already swapped stay written, and the rest are reported per file.</summary>
+    /// <summary>
+    /// Sol's review, item 2: a failure once the first file is replaced stops the write there. The file written stays
+    /// written, the one that failed is put back, the rest are untouched, and each outcome says which.
+    /// </summary>
     [RhinoFact]
-    public void AFaultBetweenTempAndSwapIsReportedPerFile() => host.Run(() =>
+    public void AFailureAfterTheFirstReplacementSaysWhatWasWritten() => host.Run(() =>
     {
         var (m, paths) = Three("swap-fault");
         var before = Disk(paths);
-        ModelWrite.BeforeSwap = p => { if (p == paths[1]) throw new IOException("swap failed (injected)"); };
+        ModelWrite.BeforePublish = p => { if (p == paths[1]) throw new IOException("swap failed (injected)"); };
         IReadOnlyList<WriteOutcome> outcomes;
         try
         {
-            outcomes = ModelWrite.WriteAll(Jobs(m, paths), backup: true, 8, allOrNothing: false);
+            outcomes = ModelWrite.WriteAll(Jobs(m, paths), backup: true, 8);
         }
-        finally { ModelWrite.BeforeSwap = null; }
-        Assert.Equal([true, false, true], outcomes.Select(o => o.Written));
+        finally { ModelWrite.BeforePublish = null; }
+        Assert.Equal([true, false, false], outcomes.Select(o => o.Written));
         Assert.Contains("swap failed", outcomes[1].Message);
-        Untouched(new() { [paths[1]] = before[paths[1]] });
+        Assert.Contains("the original file was put back", outcomes[1].Message);
+        Assert.Contains("the write stopped at two.3dm", outcomes[2].Message);
+        Assert.Contains("untouched", outcomes[2].Message);
+        Assert.Equal(before[paths[1]]!.Value.Bytes, File.ReadAllBytes(paths[1]));
+        Assert.False(File.Exists(paths[2]));
         Same(m, ModelReader.FromFile(paths[0]));
-        Same(m, ModelReader.FromFile(paths[2]));
-        // Backup keeps the replaced file, one generation; a new file has none.
+        // Backup keeps the replaced file.
         Assert.Equal(before[paths[0]]!.Value.Bytes, File.ReadAllBytes(ModelWrite.BackupPath(paths[0])));
-        Assert.False(File.Exists(ModelWrite.BackupPath(paths[2])));
         Assert.Equal(FileVersion.Of(paths[0]), outcomes[0].Version);
         NoTemps(Path.GetDirectoryName(paths[0])!);
+        Assert.Empty(Directory.EnumerateFiles(Path.GetDirectoryName(paths[0])!, "*journal*", SearchOption.AllDirectories));
     });
 
     /// <summary>A file another program holds (a sharing violation), changed on disk since the review, or locked by Rhino is not written.</summary>
@@ -294,17 +301,16 @@ public sealed class ModelTests(RhinoHost host, ITestOutputHelper output)
         using (new FileStream(paths[0], FileMode.Open, FileAccess.Read, FileShare.None))
         {
             Assert.Contains("another program holds it", ModelWrite.Refusal(paths[0]));
-            // With a Gate the write is all or nothing: nothing is written.
-            var all = ModelWrite.WriteAll(jobs, backup: false, 8, allOrNothing: true);
+            // A write is all or nothing until its first file is replaced: nothing is written.
+            var all = ModelWrite.WriteAll(jobs, backup: false, 8);
             Assert.All(all, o => Assert.False(o.Written));
+            Assert.Contains("another program holds it", all[0].Message);
+            Assert.Contains("one.3dm can't be written", all[1].Message);
             Untouched(new() { [paths[1]] = before[paths[1]], [paths[2]] = before[paths[2]] });
-            var some = ModelWrite.WriteAll(jobs, backup: false, 8, allOrNothing: false);
-            Assert.Equal([false, true, true], some.Select(o => o.Written));
-            Assert.Contains("another program holds it", some[0].Message);
         }
         // two.3dm changed on disk after its review (its job still has the old version): not written.
         File.AppendAllText(paths[1], "x");
-        var raced = ModelWrite.WriteAll([new WriteJob(m, paths[1], jobs[1].Reviewed)], backup: false, 8, allOrNothing: false);
+        var raced = ModelWrite.WriteAll([new WriteJob(m, paths[1], jobs[1].Reviewed)], backup: false, 8);
         Assert.Contains("changed on disk since this review", Assert.Single(raced).Message);
         // A Rhino lock file beside the target.
         string lockFile = ModelWrite.LockFiles(paths[0]).First();

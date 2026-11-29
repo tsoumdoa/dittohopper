@@ -4,24 +4,23 @@ namespace DittoHopper.Core;
 
 /// <summary>
 /// Normalises one object's opennurbs serialization (the bytes of a <c>CommonObject.ToJSON</c> "data" field: a stream of
-/// 3dm chunks) for Write Model's exact fingerprint. The fingerprint is the full persisted form; only these, proven
-/// volatile on a write/read round trip and carrying no user content, are normalised:
+/// 3dm chunks) for Write Model's exact fingerprint. Only fields whose meaning is known are touched, found by parsing the
+/// archive's structure; everything else, every user data payload included, is kept byte for byte. When in doubt, it
+/// differs. Normalised, each proven volatile on a write/read round trip:
 /// <list type="bullet">
-/// <item><b>User data copy counts.</b> Each user data header chunk (<c>TCODE_OPENNURBS_CLASS_USERDATA_HEADER</c>, inside a <c>TCODE_OPENNURBS_CLASS_USERDATA</c> chunk after its
-/// one-byte version) stores
-/// the class id, the user data id, then <c>m_userdata_copycount</c>, a runtime counter opennurbs increments every time the
-/// object is copied (so every read and every write moves it). Those 4 bytes are zeroed; the ids, the transform and the
-/// user data itself stay.</item>
-/// <item><b>Chunk CRCs.</b> A chunk whose type code has the CRC bit ends with a CRC32 of its own content. It is derived
-/// from bytes that are all hashed anyway, so it is left out (it would otherwise carry the copy count's change).</item>
+/// <item><b>User data copy counts.</b> An object's class chunk holds its data, then one chunk per piece of user data: a
+/// version byte, a header chunk (<c>TCODE_OPENNURBS_CLASS_USERDATA_HEADER</c>: the class id, the user data id, then
+/// <c>m_userdata_copycount</c>), then the user data's own chunks. The copy count is a runtime counter opennurbs moves on
+/// every copy, read and write; what it means is only whether the user data is copied at all (0: never), so a positive
+/// count becomes 1 and 0 stays 0. The header chunk's CRC, derived from the count, is left out. The user data's own chunks
+/// are kept as they are.</item>
+/// <item><b>Block definition members.</b> Their ids are reassigned by every write. Given the definition's member ids,
+/// only the member list in the definition's own data (a count, then exactly those ids in order) is cleared, and the CRCs
+/// around it, derived from it, left out. The same ids anywhere else are kept.</item>
 /// </list>
-/// Chunks are walked where their content is known to be chunks: an object's class chunk and its user data chunk; inside
-/// an object's data, a nested object (a Brep's curves and surfaces, say) is recognised by its class chunk followed by a
-/// 20-byte class-id chunk, and walked the same way. Data that is exactly one chunk is walked too (its CRC left out).
-/// Not normalised, so it differs on every write: a SubD's data holds a runtime serial number that grows with every
-/// write and read, at a place only its private format knows; a file holding SubD is rewritten each time (accepted: a
-/// needless write, never a missed change). Anything that doesn't parse is kept byte for byte: when in doubt, it
-/// differs.
+/// Not normalised: user data inside an object's own data (a Brep face's, say) is part of that object's opaque data, so
+/// such an object differs on every write and its file is rewritten each time; likewise a SubD, whose data holds a runtime
+/// serial number at a place only its private format knows. A needless write, never a missed change.
 /// </summary>
 public static class ArchiveNormaliser
 {
@@ -31,124 +30,116 @@ public static class ArchiveNormaliser
     /// <summary>The offset of the copy count in a user data header: after the class id and the user data id.</summary>
     public const int CopyCountOffset = 32;
 
-    public static byte[] Normalise(ReadOnlySpan<byte> data)
+    /// <param name="data">An object's serialization.</param>
+    /// <param name="members">A block definition's member ids, in its order: their list in its data is cleared.</param>
+    public static byte[] Normalise(ReadOnlySpan<byte> data, IReadOnlyList<Guid>? members = null)
     {
         var output = new List<byte>(data.Length);
-        Sequence(data, output);
+        int pos = 0;
+        while (Header(data, pos, out uint tcode, out int length))
+        {
+            if (tcode == ClassChunk)
+            {
+                Append(output, data.Slice(pos, 12));
+                Class(data.Slice(pos + 12, length), output, members);
+            }
+            else Append(output, data.Slice(pos, 12 + length));
+            pos += 12 + length;
+        }
+        Append(output, data[pos..]);
         return [.. output];
     }
 
-    /// <summary>A run of chunks; stops (keeping the rest raw) at the first thing that isn't one.</summary>
-    private static void Sequence(ReadOnlySpan<byte> span, List<byte> output)
+    /// <summary>
+    /// A complete chunk's header at <paramref name="pos"/>: its type code and the length of its content (0 for a short
+    /// chunk, whose value is in the header). False when what is there isn't a whole chunk. Overflow-safe.
+    /// </summary>
+    private static bool Header(ReadOnlySpan<byte> span, int pos, out uint tcode, out int length)
     {
-        int pos = 0;
-        while (pos + 12 <= span.Length)
-        {
-            if (!TryChunk(span, pos, out uint tcode, out int length))
-            {
-                Append(output, span[pos..]);
-                return;
-            }
-            int end = Chunk(span, pos, tcode, length, output);
-            pos = end;
-        }
-        Append(output, span[pos..]);
-    }
-
-    /// <summary>A chunk's header at <paramref name="pos"/>: its type code and the length of its content (0 for a short chunk).</summary>
-    private static bool TryChunk(ReadOnlySpan<byte> span, int pos, out uint tcode, out int length)
-    {
-        tcode = BinaryPrimitives.ReadUInt32LittleEndian(span[pos..]);
-        long value = BinaryPrimitives.ReadInt64LittleEndian(span[(pos + 4)..]);
+        tcode = 0;
         length = 0;
-        if ((tcode & ShortBit) != 0) return true; // the value is the data
-        if (value < 0 || pos + 12 + value > span.Length) return false;
+        if (pos < 0 || span.Length - pos < 12) return false;
+        tcode = BinaryPrimitives.ReadUInt32LittleEndian(span[pos..]);
+        if ((tcode & ShortBit) != 0) return true; // the 8 bytes after the code are its value
+        long value = BinaryPrimitives.ReadInt64LittleEndian(span[(pos + 4)..]);
+        if (value < 0 || value > span.Length - pos - 12) return false;
         length = (int)value;
         return true;
     }
 
-    /// <summary>Emits one chunk normalised; returns where it ends.</summary>
-    private static int Chunk(ReadOnlySpan<byte> span, int pos, uint tcode, int length, List<byte> output)
+    /// <summary>An object's class chunk: its class id, its data, its user data chunks, its end.</summary>
+    private static void Class(ReadOnlySpan<byte> span, List<byte> output, IReadOnlyList<Guid>? members)
     {
-        Append(output, span.Slice(pos, 12));
-        if ((tcode & ShortBit) != 0) return pos + 12;
-        int start = pos + 12, end = start + length;
-        bool crc = (tcode & CrcBit) != 0 && length >= 4;
-        int contentEnd = crc ? end - 4 : end;
-        var content = span[start..contentEnd];
-        switch (tcode)
+        int pos = 0;
+        while (Header(span, pos, out uint tcode, out int length))
         {
-            case ClassChunk:
-                Sequence(content, output);
-                break;
-            case UserData when content.Length > 13 && BinaryPrimitives.ReadUInt32LittleEndian(content[1..]) == UserDataHeader:
-                // A versioned chunk: one byte of version, then the header chunk and the data chunk.
-                Append(output, content[..1]);
-                Sequence(content[1..], output);
-                break;
-            case UserData:
-                Sequence(content, output);
-                break;
-            case UserDataHeader when content.Length >= CopyCountOffset + 4:
-                Append(output, content[..CopyCountOffset]);
-                Append(output, [0, 0, 0, 0]); // m_userdata_copycount: a runtime copy counter, not content
-                Append(output, content[(CopyCountOffset + 4)..]);
-                break;
-            case ClassData:
-                Raw(content, output);
-                break;
-            default:
-                Raw(content, output);
-                break;
+            var content = span.Slice(pos + 12, length);
+            Append(output, span.Slice(pos, 12));
+            if (tcode == UserData) Userdata(content, output);
+            else if (tcode == ClassData && members is { Count: > 0 }) Members(content, (tcode & CrcBit) != 0, output, members);
+            else Append(output, content);
+            pos += 12 + length;
         }
-        if (crc) Append(output, [0, 0, 0, 0]); // derived from the content above
-        return end;
+        Append(output, span[pos..]);
     }
 
-    /// <summary>Object data: kept as it is, except nested objects, which are walked like the outer one.</summary>
-    private static void Raw(ReadOnlySpan<byte> span, List<byte> output)
+    /// <summary>One piece of user data: its version byte and header chunk (the copy count normalised), then its own chunks as they are.</summary>
+    private static void Userdata(ReadOnlySpan<byte> span, List<byte> output)
     {
-        // Data that is exactly one chunk (an object's data is often one versioned chunk with a CRC): walk it, so its CRC,
-        // derived from bytes hashed anyway, doesn't carry a normalised change.
-        if (span.Length >= 12 && TryChunk(span, 0, out uint whole, out int wholeLength) && (whole & ShortBit) == 0 && 12 + wholeLength == span.Length)
+        if (!Header(span, 1, out uint tcode, out int length) || tcode != UserDataHeader)
         {
-            Chunk(span, 0, whole, wholeLength, output);
+            Append(output, span);
             return;
         }
-        int copied = 0;
-        for (int i = 0; i + 24 <= span.Length; i++)
+        bool crc = (tcode & CrcBit) != 0;
+        var body = span.Slice(13, length);
+        if (crc) body = body[..^Math.Min(4, body.Length)];
+        if (body.Length < CopyCountOffset + 4)
         {
-            if (BinaryPrimitives.ReadUInt32LittleEndian(span[i..]) != ClassChunk) continue;
-            if (!TryChunk(span, i, out _, out int length) || length < 12) continue;
-            // A nested object starts with its class-id chunk: 16 bytes of id and a 4-byte CRC.
-            if (BinaryPrimitives.ReadUInt32LittleEndian(span[(i + 12)..]) != ClassId || BinaryPrimitives.ReadInt64LittleEndian(span[(i + 16)..]) != 20) continue;
-            Append(output, span[copied..i]);
-            copied = Chunk(span, i, ClassChunk, length, output);
-            i = copied - 1;
+            Append(output, span);
+            return;
         }
-        Append(output, span[copied..]);
+        Append(output, span[..13]);
+        Append(output, body[..CopyCountOffset]);
+        int count = BinaryPrimitives.ReadInt32LittleEndian(body[CopyCountOffset..]);
+        Span<byte> normal = stackalloc byte[4];
+        BinaryPrimitives.WriteInt32LittleEndian(normal, count > 0 ? 1 : count); // copied, or never
+        Append(output, normal);
+        Append(output, body[(CopyCountOffset + 4)..]);
+        if (crc) Append(output, [0, 0, 0, 0]); // derived from the count above
+        Append(output, span[(13 + length)..]);
     }
 
     /// <summary>
-    /// Zeroes every occurrence of the given ids' 16 bytes: for ids a write is known to reassign (block definition members),
-    /// so they don't count.
+    /// A block definition's data: its member list (a count, then exactly the member ids in order) cleared, inside the one
+    /// versioned chunk the data is, with the CRCs derived from it left out. Kept as it is when the list isn't found.
     /// </summary>
-    public static byte[] ZeroIds(byte[] data, IEnumerable<Guid> ids)
+    private static void Members(ReadOnlySpan<byte> span, bool crc, List<byte> output, IReadOnlyList<Guid> members)
     {
-        var copy = (byte[])data.Clone();
-        Span<byte> id = stackalloc byte[16];
-        foreach (var g in ids)
+        var body = crc && span.Length >= 4 ? span[..^4] : span;
+        var copy = body.ToArray();
+        bool cleared;
+        if (Header(copy, 0, out uint inner, out int length) && (inner & ShortBit) == 0 && 12 + length == copy.Length)
         {
-            if (g == Guid.Empty) continue;
-            g.TryWriteBytes(id);
-            for (int at = copy.AsSpan().IndexOf(id); at >= 0;)
-            {
-                copy.AsSpan(at, 16).Clear();
-                int next = copy.AsSpan(at + 16).IndexOf(id);
-                at = next < 0 ? -1 : at + 16 + next;
-            }
+            int end = (inner & CrcBit) != 0 && length >= 4 ? 12 + length - 4 : 12 + length;
+            cleared = ClearList(copy.AsSpan(12, end - 12), members);
+            if (cleared && end < copy.Length) copy.AsSpan(end, 4).Clear(); // the inner chunk's CRC
         }
-        return copy;
+        else cleared = ClearList(copy, members);
+        Append(output, copy);
+        if (crc && span.Length >= 4) Append(output, cleared ? [0, 0, 0, 0] : span[^4..]);
+    }
+
+    /// <summary>Clears the ids of the first run "count, then exactly these ids in order"; true when there was one.</summary>
+    private static bool ClearList(Span<byte> span, IReadOnlyList<Guid> ids)
+    {
+        var pattern = new byte[4 + 16 * ids.Count];
+        BinaryPrimitives.WriteInt32LittleEndian(pattern, ids.Count);
+        for (int i = 0; i < ids.Count; i++) ids[i].TryWriteBytes(pattern.AsSpan(4 + 16 * i, 16));
+        int at = span.IndexOf(pattern);
+        if (at < 0) return false;
+        span.Slice(at + 4, 16 * ids.Count).Clear();
+        return true;
     }
 
     private static void Append(List<byte> output, ReadOnlySpan<byte> bytes)
