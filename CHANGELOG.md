@@ -87,5 +87,10 @@
   forever, and a script round-trip dropped it). A file that changes during a solution is picked up by Snapshot's
   automatic follow-up re-read; that solution's verdict may reflect the newer file. Follow-ups are bounded: each is
   tied to its cause and never asked for twice for the same one, so solutions with nothing changing schedule nothing.
+- Review fixes, round 8: cause keys were both too strict (a repeated document version or restored timestamp
+  suppressed a needed follow-up) and too loose (a path's casing alternating defeated them). They are replaced by a
+  structural rule: follow-ups never chain. A solve that a component's own follow-up started asks for no further one;
+  any other solve may. Changes during a follow-up are caught by the document watch, the folder watcher and the
+  solution-start check.
 - Privacy: a plain test checks that the shipped assemblies reference no networking, never read the user's or
   machine's name and start no process. The README says DittoHopper works offline with no telemetry.
