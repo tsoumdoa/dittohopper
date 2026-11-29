@@ -8,7 +8,7 @@ public sealed class DiffSettingsComponent : DittoComponent
 {
     public DiffSettingsComponent()
         : base("Diff Settings", "Settings",
-            "What Model Diff compares and how, and what you meant to change (Scope). Optional: Model Diff uses these defaults without it.",
+            "What Model Diff compares and how: the key that identifies objects, the shape tolerance and the properties to ignore. Optional: Model Diff uses these defaults without it. Scope is an input of Model Diff.",
             DiffPanel)
     { }
 
@@ -33,12 +33,6 @@ public sealed class DiffSettingsComponent : DittoComponent
             "Properties not to compare: " + string.Join(", ", Vocabulary.Names) + ". Print width and display order are ignored by default.",
             GH_ParamAccess.list);
         p[2].Optional = true;
-        p.AddTextParameter("Scope", "Scope",
-            "I meant to change: a layer pattern such as Facade::* (every layer under Facade). Changes on any other layer are " +
-            "flagged outside-scope and come first, and the summary says what changed outside it. * matches any text, :: " +
-            "included; ? one character; case is ignored. Empty: no scope.",
-            GH_ParamAccess.item);
-        p[3].Optional = true;
     }
 
     protected override void RegisterOutputParams(GH_OutputParamManager p) =>
@@ -51,8 +45,6 @@ public sealed class DiffSettingsComponent : DittoComponent
         double tol = double.NaN;
         da.GetData(1, ref tol);
         var ignore = Texts(da, 2);
-        string? scope = null;
-        da.GetData(3, ref scope);
 
         if (string.IsNullOrWhiteSpace(key)) key = DiffSettings.DefaultStableKey;
         double? shapeTolerance = null;
@@ -75,7 +67,6 @@ public sealed class DiffSettingsComponent : DittoComponent
             StableKey = key.Trim(),
             ShapeTolerance = shapeTolerance,
             Toggles = toggles,
-            ScopeGlob = string.IsNullOrWhiteSpace(scope) ? null : scope.Trim(),
         };
         da.SetData(0, new SettingsGoo(settings));
     }

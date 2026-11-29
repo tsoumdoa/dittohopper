@@ -40,10 +40,10 @@ internal static class Gh
         var gha = typeof(AssemblyInfo).Assembly;
         var server = global::Grasshopper.Instances.ComponentServer;
         // ParseGHA is what Grasshopper calls for each .gha it finds; it isn't public.
-        if (server.EmitObjectProxy(new ReviewComponent().ComponentGuid) is null)
+        if (server.EmitObjectProxy(new ModelDiffComponent().ComponentGuid) is null)
             typeof(GH_ComponentServer).GetMethod("ParseGHA", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance,
                 [typeof(System.Reflection.Assembly), typeof(string)])!.Invoke(server, [gha, gha.Location]);
-        Assert.NotNull(global::Grasshopper.Instances.ComponentServer.EmitObjectProxy(new ReviewComponent().ComponentGuid));
+        Assert.NotNull(global::Grasshopper.Instances.ComponentServer.EmitObjectProxy(new ModelDiffComponent().ComponentGuid));
     }
 
     public static T Add<T>(GH_Document doc) where T : GH_Component, new()

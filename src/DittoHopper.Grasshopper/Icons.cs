@@ -5,7 +5,7 @@ using System.Drawing.Drawing2D;
 namespace DittoHopper.Grasshopper;
 
 /// <summary>Component artwork, one glyph per component.</summary>
-public enum ComponentIcon { Snapshot, DiffSettings, ModelDiff, DiffFilter, DiffPreview, AssertUnchanged, StampIds, Review }
+public enum ComponentIcon { Snapshot, DiffSettings, ModelDiff, DiffFilter, DiffPreview, StampIds }
 
 /// <summary>
 /// Draws every icon in code on a 24-unit grid (the logo on a 64-unit grid), so they stay crisp at any size and no
@@ -68,11 +68,6 @@ public static class Icons
                     Dot(g, Ink, x, y, 2.4f);
                 }
                 break;
-            case ComponentIcon.ModelDiff: // A and B, overlapping: what moved.
-                Outline(g, Ink, W, 4, 4, 11, 11, 2);
-                Fill(g, Modified, 9, 9, 11, 11, 2);
-                Outline(g, Ink, W * 0.6f, 9, 9, 6, 6, 0.5f);
-                break;
             case ComponentIcon.DiffFilter: // A funnel letting one change through.
                 using (var pen = Round(Ink, W))
                     g.DrawPolygon(pen, Points(4.5f, 5, 19.5f, 5, 13.5f, 12, 13.5f, 17, 10.5f, 19, 10.5f, 12));
@@ -88,10 +83,6 @@ public static class Icons
                 Dot(g, Modified, 12, 12, 3.2f);
                 Dot(g, Added, 4, 20, 1.6f); Dot(g, Removed, 8, 20, 1.6f); Dot(g, Event, 12, 20, 1.6f);
                 break;
-            case ComponentIcon.AssertUnchanged: // A tick in a ring: the gate passes.
-                using (var pen = Round(Ink, W)) g.DrawEllipse(pen, 4, 4, 16, 16);
-                Lines(g, Added, W * 1.3f, 8, 12.5f, 11, 15.5f, 16.5f, 9);
-                break;
             case ComponentIcon.StampIds: // A rubber stamp: the one component that writes to the model.
                 using (var pen = Round(Ink, W))
                 {
@@ -101,7 +92,7 @@ public static class Icons
                 Fill(g, Ink, 5, 12, 14, 4.5f, 1.2f);
                 Line(g, Modified, W * 1.2f, 5, 19.5f, 19, 19.5f);
                 break;
-            case ComponentIcon.Review: // A panel of rows with tick boxes, the second one ticked, an amber row focused.
+            case ComponentIcon.ModelDiff: // The diff is the panel: rows with tick boxes, the first ticked, an amber row focused.
                 Outline(g, Ink, W, 3.5f, 3.5f, 17, 17, 2.5f);
                 foreach (var (y, ink) in new[] { (8f, Unchanged), (12f, Modified), (16f, Unchanged) })
                 {

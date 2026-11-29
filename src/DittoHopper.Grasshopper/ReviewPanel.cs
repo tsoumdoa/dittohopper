@@ -29,11 +29,14 @@ public sealed class ReviewPanel
     /// <summary>Everything the panel paints, read from the component once per paint.</summary>
     /// <param name="Source">"A.3dm → this document"; empty without a result.</param>
     /// <param name="CanSelect">B is the open document, so Select in Rhino can act.</param>
-    /// <param name="Revision">The component's <see cref="ReviewComponent.PanelRevision"/>.</param>
+    /// <param name="Revision">The component's <see cref="ModelDiffComponent.PanelRevision"/>.</param>
     public sealed record View(Review? Review, ReviewChecklist Checklist, Verdict Verdict, string Source, bool CanSelect, string? Status, int Revision)
     {
         /// <summary>The component's state for the card's border and message strip.</summary>
         public Frame Frame { get; init; }
+
+        /// <summary>The Compact card: the summary only, at its own small size, with no resize grip.</summary>
+        public bool Compact { get; init; }
     }
 
     /// <summary>
@@ -58,6 +61,8 @@ public sealed class ReviewPanel
     private static readonly Font Title = Make(12, FontStyle.Bold), Text11 = Make(11), Small = Make(10), Tiny = Make(9.5f), Caps = Make(9.5f, FontStyle.Bold);
     private static readonly Font Name = Make(11.5f, FontStyle.Bold), DescFont = Make(10.5f), Strike = Make(10.5f, FontStyle.Strikeout);
     private static readonly Font BadgeFont = Make(9.5f, FontStyle.Bold), TabOn = Make(11, FontStyle.Bold), Big = Make(40, FontStyle.Bold), Mid = Make(26), Mid2 = Make(21);
+    // The Compact card's summary: the same lines, sized to a small card read at an ordinary zoom.
+    private static readonly Font SmallBig = Make(22, FontStyle.Bold), SmallMid = Make(13.5f), SmallMid2 = Make(11);
     private static readonly StringFormat Typo = MakeFormat();
     private static Bitmap? logo;
 
@@ -151,7 +156,7 @@ public sealed class ReviewPanel
             using (var path = Round(body, 6)) using (var fill = new SolidBrush(Paper)) g.FillPath(fill, path);
             var inner = g.Save();
             using (var clip = Round(body, 6)) g.SetClip(clip, CombineMode.Intersect);
-            Summary = zoom < DetailZoom;
+            Summary = zoom < DetailZoom || c.Compact;
             if (Summary) PaintSummary(g, body, c);
             else PaintFull(g, body, c, ref scroll, hover);
             if (frame.Faded)
@@ -170,27 +175,30 @@ public sealed class ReviewPanel
     {
         var v = c.Verdict;
         var list = c.Checklist;
-        float x = body.X + 24, w = body.Width - 48;
-        // The block is about 170 units tall: centred, so it reads wherever the eye lands on a zoomed-out canvas.
-        float y = body.Y + Math.Max(24, (body.Height - 170) / 2);
+        // Zoomed out: large type, so it reads at a glance. Compact: the same lines at the card's own size.
+        float k = c.Compact ? 0.55f : 1;
+        var (big, mid, mid2) = c.Compact ? (SmallBig, SmallMid, SmallMid2) : (Big, Mid, Mid2);
+        float x = body.X + 24 * k + (c.Compact ? 4 : 0), w = body.Width - 2 * (x - body.X);
+        // The block is about 170 units tall (scaled): centred, so it reads wherever the eye lands.
+        float y = body.Y + Math.Max(24 * k, (body.Height - 170 * k) / 2);
         string badge = c.Review is null ? "No result" : v.Badge;
         var badgeColor = ToneColor(v.Tone);
-        Fill(g, badgeColor, new RectangleF(x, y + 6, 12, 40), 3);
-        Draw(g, badge, Big, badgeColor, x + 24, y - 2);
-        float bw = Width(g, badge, Big);
+        Fill(g, badgeColor, new RectangleF(x, y + 6 * k, 12 * k, 40 * k), 3 * k);
+        Draw(g, badge, big, badgeColor, x + 24 * k, y - 2 * k);
+        float bw = Width(g, badge, big);
         if (c.Review?.Gate is { } gate && v.Tone is VerdictTone.Pass or VerdictTone.Fail)
-            Clip(g, gate.Layers, Mid, Muted, x + 38 + bw, y + 14, w - bw - 38);
-        y += 62;
+            Clip(g, gate.Layers, mid, Muted, x + 38 * k + bw, y + 14 * k, w - bw - 38 * k);
+        y += 62 * k;
         if (c.Review is not null)
         {
-            Clip(g, list.Counts, Mid, Ink, x, y, w);
-            y += 38;
-            Clip(g, list.Progress + " · " + v.OkText, Mid2, Muted, x, y, w);
-            y += 36;
-            Bar(g, new RectangleF(x, y, w, 12), list.Total == 0 ? 0 : (float)list.Ticked / list.Total);
+            Clip(g, list.Counts, mid, Ink, x, y, w);
+            y += 38 * k;
+            Clip(g, list.Progress + " · " + v.OkText, mid2, Muted, x, y, w);
+            y += 36 * k;
+            Bar(g, new RectangleF(x, y, w, 12 * k), list.Total == 0 ? 0 : (float)list.Ticked / list.Total);
         }
-        else Clip(g, "Connect a Model Diff Result", Mid, Muted, x, y, w);
-        Grip(g, body);
+        else Clip(g, "Connect a model to A", mid, Muted, x, y, w);
+        if (!c.Compact) Grip(g, body);
     }
 
     private void PaintFull(Graphics g, RectangleF body, View c, ref float scroll, ReviewRow? hover)
@@ -203,8 +211,8 @@ public sealed class ReviewPanel
         // Header: the mark, the title and where A and B came from.
         var mark = logo ??= Icons.Logo(64);
         g.DrawImage(mark, new RectangleF(x + 10, y, 16, 16));
-        Draw(g, "Review", Title, Ink, x + 32, y);
-        float titleRight = x + 32 + Width(g, "Review", Title) + 12;
+        Draw(g, "Model Diff", Title, Ink, x + 32, y);
+        float titleRight = x + 32 + Width(g, "Model Diff", Title) + 12;
         if (c.Frame.PreviewOff)
         {
             Draw(g, "preview off", Tiny, Muted, titleRight - 4, y + 2.5f);
@@ -226,7 +234,7 @@ public sealed class ReviewPanel
         if (review is not null)
             y = Wrapped(g, review.Sentence, Text11, Body, x + 10, y, w - 20, maxLines: 2) + 6;
         else
-            y = Wrapped(g, "Connect a Model Diff Result to Result.", Text11, Muted, x + 10, y, w - 20) + 6;
+            y = Wrapped(g, "Connect a Snapshot or a .3dm path to A. Leave B empty for the open document.", Text11, Muted, x + 10, y, w - 20) + 6;
         if (c.Frame.Message is { } message)
         {
             var strip = new RectangleF(x, y, w, 18);

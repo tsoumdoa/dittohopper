@@ -26,7 +26,7 @@ public sealed class ScreenshotFactAttribute : FactAttribute
 }
 
 /// <summary>
-/// Evidence, not a gate: the mock's revision reviewed in a hidden-window Rhino. The Review component is drawn on a
+/// Evidence, not a gate: the mock's revision reviewed in a hidden-window Rhino. Model Diff is drawn on a
 /// Grasshopper canvas into PNGs (<see cref="GH_Canvas.GenerateHiResImageTile"/>): a focused row with its card, chips
 /// filtered, the Unchanged tab, a stale review and the zoomed-out summary. Then the Perspective view is captured once
 /// with the component's own preview (the focused row bold, A's version dashed) over Diff Preview's colours: a second
@@ -37,7 +37,7 @@ public sealed class ScreenshotFactAttribute : FactAttribute
 public sealed class ScreenshotTests(RhinoHost host, ITestOutputHelper output)
 {
     [ScreenshotFact]
-    public void CaptureTheReviewPanelOnTheCanvas() => host.Run(() =>
+    public void CaptureModelDiffOnTheCanvas() => host.Run(() =>
     {
         Gh.Load();
         string folder = Directory.CreateDirectory(RhinoHost.ScreenshotFolder!).FullName;
@@ -47,129 +47,135 @@ public sealed class ScreenshotTests(RhinoHost host, ITestOutputHelper output)
         var rhino = RhinoDoc.Open(pair.A, out _) ?? throw new InvalidOperationException("Could not open A.");
         Edit(rhino);
 
-        var d = ReviewComponentTests.Solve(pair.A, null, scope: "Facade::*", gate: "Structure::*");
-        using var doc = d.Doc;
-        var review = d.Review;
+        // The minimal setup: a Panel holding the revision's path, into Model Diff's A; B empty, the open document.
+        using var doc = new GH_Document { Enabled = true };
+        var path = new global::Grasshopper.Kernel.Special.GH_Panel();
+        path.CreateAttributes();
+        path.UserText = pair.A;
+        doc.AddObject(path, false);
+        var diff = Gh.Add<ModelDiffComponent>(doc);
+        Gh.Wire(path, diff.Params.Input[0]);
+        Gh.Set(diff.Params.Input[3], new GH_String("Facade::*"));
+        Gh.Set(diff.Params.Input[4], new GH_String("Structure::*"));
         var preview = Gh.Add<DiffPreviewComponent>(doc);
-        Gh.Wire(d.Diff.Params.Output[4], preview.Params.Input[0]);
+        Gh.Wire(diff.Params.Output[0], preview.Params.Input[0]);
         Gh.Solve(doc);
-        Assert.True(Gh.Errors(review).Length == 0, Gh.Errors(review));
-        foreach (var row in review.Review!.Rows) output.WriteLine($"[{row.Group}] {row.Name} · {row.Description} · {string.Join(", ", row.Flags)}");
+        Assert.True(Gh.Errors(diff).Length == 0, Gh.Errors(diff));
+        Assert.Equal("Live", diff.Run!.B.DocumentSerialNumber is null ? "file" : "Live");
+        foreach (var row in diff.Review!.Rows) output.WriteLine($"[{row.Group}] {row.Name} · {row.Description} · {string.Join(", ", row.Flags)}");
+        ReviewRow Row(string name) => diff.Review!.Rows.Single(r => r.Name == name);
 
         // As in the mock: two rows ticked, the first row that needs a look focused.
-        review.ToggleTick(d.Row("FP-S04"));
-        review.ToggleTick(review.Review!.Rows.First(r => r.Status == ReviewStatus.Event));
-        review.Focus(review.Review.Groups[0].Rows.First(r => r.Name == "Grid-C"));
-        Place(doc, d);
+        diff.ToggleTick(Row("FP-S04"));
+        diff.ToggleTick(diff.Review!.Rows.First(r => r.Status == ReviewStatus.Event));
+        diff.Focus(diff.Review.Groups[0].Rows.First(r => r.Name == "Grid-C"));
+        Place(path, 40, 70);
+        Place(diff, 330, 40);
+        Place(preview, 900, 60);
 
-        Save(folder, "review-focused", doc, review, 1.5f);
-        review.Focus(d.Row("FP-S07"));
-        Save(folder, "review-focused-shape", doc, review, 1.5f);
-        review.ToggleFilter(RowFilter.Modified);
-        review.ToggleFilter(RowFilter.NeedsLook);
-        Save(folder, "review-chips-filtered", doc, review, 1.5f);
-        review.ToggleFilter(RowFilter.Modified);
-        review.ToggleFilter(RowFilter.NeedsLook);
-        review.SetTab(ReviewTab.Unchanged);
-        Save(folder, "review-unchanged", doc, review, 1.5f);
-        review.SetTab(ReviewTab.Changes);
-        review.PanelSize = ReviewComponent.MinimumSize;
-        review.Attributes.ExpireLayout();
-        Save(folder, "review-minimum-size", doc, review, 1.5f);
-        review.PanelSize = ReviewComponent.DefaultSize;
-        review.Attributes.ExpireLayout();
-        Save(folder, "review-zoomed-out", doc, review, 0.5f);
+        // The minimal setup, whole: the Panel, its wire into A, and the panel with a focused row and its card.
+        var attributes = (ReviewAttributes)diff.Attributes;
+        Save(folder, "diff-minimal-setup", doc, diff, 1.25f, RectangleF.Union(path.Attributes.Bounds, attributes.Extent));
+        Save(folder, "diff-focused", doc, diff, 1.5f);
+        diff.Focus(Row("FP-S07"));
+        Save(folder, "diff-focused-shape", doc, diff, 1.5f);
+        diff.ToggleFilter(RowFilter.Modified);
+        diff.ToggleFilter(RowFilter.NeedsLook);
+        Save(folder, "diff-chips-filtered", doc, diff, 1.5f);
+        diff.ToggleFilter(RowFilter.Modified);
+        diff.ToggleFilter(RowFilter.NeedsLook);
+        diff.SetTab(ReviewTab.Unchanged);
+        Save(folder, "diff-unchanged", doc, diff, 1.5f);
+        diff.SetTab(ReviewTab.Changes);
+        diff.PanelSize = ModelDiffComponent.MinimumSize;
+        Save(folder, "diff-minimum-size", doc, diff, 1.5f);
+        diff.PanelSize = ModelDiffComponent.DefaultSize;
+        Save(folder, "diff-zoomed-out", doc, diff, 0.5f);
+        diff.SetCompact(true);
+        Save(folder, "diff-compact", doc, diff, 1.5f);
+        diff.SetCompact(false);
 
-        // The viewport: Diff Preview's colours (its own ghost off), and the Review's focused row on top: B bold, A dashed.
-        review.Focus(d.Row("FP-S07"));
+        // The viewport: Diff Preview's colours (its own ghost off), and Model Diff's focused row on top: B bold, A dashed.
+        diff.Focus(Row("FP-S07"));
         Gh.Set(preview.Params.Input[1], new GH_Boolean(false));
         Gh.Solve(doc);
-        CaptureViewport(folder, rhino, preview, review);
+        CaptureViewport(folder, rhino, preview, diff);
 
         // Selected: the card's border in GH's selection green.
-        review.Attributes.Selected = true;
-        Save(folder, "review-selected", doc, review, 1.5f);
-        review.Attributes.Selected = false;
+        diff.Attributes.Selected = true;
+        Save(folder, "diff-selected", doc, diff, 1.5f);
+        diff.Attributes.Selected = false;
 
         // The names sit outside the card: they still draw when only they are on screen (the card scrolled off).
-        var attributes = (ReviewAttributes)review.Attributes;
-        var names = new RectangleF(attributes.Extent.Left - 4, attributes.Body.Top + 30, attributes.Body.Left - attributes.Extent.Left + 2, 90);
-        // Without the wire into Result (no solve in between), so only the names can be dark there.
-        var wired = review.Params.Input[0].Sources.ToList();
-        review.Params.Input[0].RemoveAllSources();
-        using (var tile = Tile(doc, review, names, 3f, out _))
+        var names = new RectangleF(attributes.Extent.Left - 4, attributes.Body.Top + 30, attributes.Body.Left - attributes.Extent.Left + 2, 130);
+        // Without the wire into A (no solve in between), so only the names can be dark there.
+        var wired = diff.Params.Input[0].Sources.ToList();
+        diff.Params.Input[0].RemoveAllSources();
+        using (var tile = Tile(doc, diff, names, 3f, out _))
         {
             int dark = 0;
             for (int x = 0; x < tile.Width; x++)
                 for (int y = 0; y < tile.Height; y++)
                     if (tile.GetPixel(x, y).GetBrightness() < 0.35f) dark++;
-            string path = Path.Combine(folder, "review-names-only.png");
-            tile.Save(path, ImageFormat.Png);
-            output.WriteLine($"{path}: {dark} dark pixels");
+            string file = Path.Combine(folder, "diff-names-only.png");
+            tile.Save(file, ImageFormat.Png);
+            output.WriteLine($"{file}: {dark} dark pixels");
             Assert.True(dark > 50, "The input names should draw even when the card is off screen.");
         }
-        foreach (var source in wired) review.Params.Input[0].AddSource(source);
+        foreach (var source in wired) diff.Params.Input[0].AddSource(source);
 
-        // A warning: two results on Result. The card's border turns warning orange and the message shows in it.
-        var twice = new global::Grasshopper.Kernel.Parameters.Param_GenericObject();
+        // A warning: two paths on A. The card's border turns warning orange and the message shows in it.
+        var twice = new global::Grasshopper.Kernel.Parameters.Param_String();
         twice.CreateAttributes();
-        twice.Attributes.Pivot = new PointF(200, 40);
+        twice.Attributes.Pivot = new PointF(200, 60);
         doc.AddObject(twice, false);
-        twice.PersistentData.Append(d.DiffOutput);
-        twice.PersistentData.Append(d.DiffOutput);
-        review.Params.Input[0].RemoveAllSources();
-        Gh.Wire(twice, review.Params.Input[0]);
+        twice.PersistentData.Append(new GH_String(pair.A));
+        twice.PersistentData.Append(new GH_String(pair.A));
+        diff.Params.Input[0].RemoveAllSources();
+        Gh.Wire(twice, diff.Params.Input[0]);
         Gh.Solve(doc);
-        Assert.Equal(GH_RuntimeMessageLevel.Warning, review.RuntimeMessageLevel);
-        Save(folder, "review-warning", doc, review, 1.5f);
+        Assert.Equal(GH_RuntimeMessageLevel.Warning, diff.RuntimeMessageLevel);
+        Save(folder, "diff-warning", doc, diff, 1.5f);
         doc.RemoveObject(twice, false);
-        review.Params.Input[0].RemoveAllSources();
-        Gh.Wire(d.Diff.Params.Output[4], review.Params.Input[0]);
+        diff.Params.Input[0].RemoveAllSources();
+        Gh.Wire(path, diff.Params.Input[0]);
         Gh.Solve(doc);
 
-        // Stale: the result is held back (as a Data Dam would hold it), then the open document changes. Rhino's own
-        // events count the change here, in a real window.
+        // Stale: B from a live Snapshot held back (as a Data Dam would hold it), then the open document changes. Rhino's
+        // own events count the change here, in a real window.
+        var live = Gh.Add<SnapshotComponent>(doc);
+        Gh.Solve(doc);
         var held = new global::Grasshopper.Kernel.Parameters.Param_GenericObject();
         held.CreateAttributes();
         doc.AddObject(held, false);
-        held.PersistentData.Append(d.DiffOutput);
-        review.Params.Input[0].RemoveAllSources();
-        Gh.Wire(held, review.Params.Input[0]);
+        held.PersistentData.Append(Assert.Single(Gh.Out(live, 0)));
+        Gh.Wire(held, diff.Params.Input[1]);
         Gh.Solve(doc);
         var column = rhino.Objects.First(o => o.Attributes.GetUserString(Model.TruthKey) == "C-03");
         rhino.Objects.Transform(column, Transform.Translation(0, 900, 0), true);
-        Assert.True(review.Stale, "Moving a column in the open document should make its review stale.");
-        review.ExpireSolution(false);
+        Assert.True(diff.Stale, "Moving a column in the open document should make its diff stale.");
+        diff.ExpireSolution(false);
         Gh.Solve(doc);
-        Assert.False(d.Ok);
-        Save(folder, "review-stale", doc, review, 1.5f);
-        Assert.True(review.Stale);
+        Assert.False(((GH_Boolean)Assert.Single(Gh.Out(diff, 3))).Value);
+        Save(folder, "diff-stale", doc, diff, 1.5f);
+        Assert.True(diff.Stale);
     });
 
-    /// <summary>Moves the components apart, left to right, so the canvas reads like the mock.</summary>
-    private static void Place(GH_Document doc, ReviewComponentTests.Definition d)
+    private static void Place(IGH_DocumentObject o, float x, float y)
     {
-        void At(IGH_DocumentObject o, float x, float y)
-        {
-            o.Attributes.Pivot = new PointF(x, y);
-            o.Attributes.ExpireLayout();
-            o.Attributes.PerformLayout();
-        }
-        At(d.A, 60, 80);
-        At(d.B, 60, 200);
-        At(d.Diff, 200, 140);
-        At(d.Review, 420, 40);
-        foreach (var o in doc.Objects.Where(o => o is DiffPreviewComponent)) At(o, 200, 320);
+        o.Attributes.Pivot = new PointF(x, y);
+        o.Attributes.ExpireLayout();
+        o.Attributes.PerformLayout();
     }
 
-    /// <summary>The Review component and a margin around it, drawn by Grasshopper's own canvas at <paramref name="zoom"/>.</summary>
-    private void Save(string folder, string name, GH_Document doc, ReviewComponent review, float zoom)
+    /// <summary>Model Diff and a margin around it (or <paramref name="region"/>), drawn by Grasshopper's own canvas at <paramref name="zoom"/>.</summary>
+    private void Save(string folder, string name, GH_Document doc, ModelDiffComponent review, float zoom, RectangleF? region = null)
     {
-        // Each change solves the Review; lay out again for the size. Show the names outside the card, and the wires in.
+        // Each change solves Model Diff; lay out again for the size. Show the names outside the card, and the wires in.
         review.Attributes.ExpireLayout();
         review.Attributes.PerformLayout();
-        var extent = ((ReviewAttributes)review.Attributes).Extent;
-        var bounds = RectangleF.FromLTRB(extent.Left - 70, extent.Top - 24, extent.Right + 24, extent.Bottom + 24);
+        var extent = region ?? ((ReviewAttributes)review.Attributes).Extent;
+        var bounds = RectangleF.FromLTRB(extent.Left - (region is null ? 70 : 24), extent.Top - 24, extent.Right + 24, extent.Bottom + 24);
         using var tile = Tile(doc, review, bounds, zoom, out var size);
         string path = Path.Combine(folder, name + ".png");
         tile.Save(path, ImageFormat.Png);
@@ -178,7 +184,7 @@ public sealed class ScreenshotTests(RhinoHost host, ITestOutputHelper output)
     }
 
     /// <summary>A canvas region drawn by Grasshopper's own canvas at <paramref name="zoom"/>.</summary>
-    private static Bitmap Tile(GH_Document doc, ReviewComponent review, RectangleF bounds, float zoom, out Size size)
+    private static Bitmap Tile(GH_Document doc, ModelDiffComponent review, RectangleF bounds, float zoom, out Size size)
     {
         review.Attributes.ExpireLayout();
         review.Attributes.PerformLayout();
@@ -199,7 +205,7 @@ public sealed class ScreenshotTests(RhinoHost host, ITestOutputHelper output)
         return canvas.GenerateHiResImageTile(vp, GH_Skin.canvas_back);
     }
 
-    private void CaptureViewport(string folder, RhinoDoc rhino, DiffPreviewComponent preview, ReviewComponent review)
+    private void CaptureViewport(string folder, RhinoDoc rhino, DiffPreviewComponent preview, ModelDiffComponent review)
     {
         var view = rhino.Views.Find("Perspective", false) ?? rhino.Views.ActiveView ?? throw new InvalidOperationException("No view.");
         rhino.Views.ActiveView = view;
@@ -227,7 +233,7 @@ public sealed class ScreenshotTests(RhinoHost host, ITestOutputHelper output)
     }
 
     /// <summary>Draws the components' preview as Grasshopper's preview would, which a headless Grasshopper doesn't run.</summary>
-    private sealed class PreviewConduit(DiffPreviewComponent preview, ReviewComponent review) : DisplayConduit
+    private sealed class PreviewConduit(DiffPreviewComponent preview, ModelDiffComponent review) : DisplayConduit
     {
         protected override void CalculateBoundingBox(CalculateBoundingBoxEventArgs e)
         {

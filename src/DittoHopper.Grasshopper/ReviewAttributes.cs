@@ -19,12 +19,12 @@ namespace DittoHopper.Grasshopper;
 /// right at any zoom. Below <see cref="ReviewPanel.DetailZoom"/> the panel is a summary, the names are left out, and
 /// clicks fall through to the canvas.
 /// </summary>
-public sealed class ReviewAttributes(ReviewComponent owner) : GH_ComponentAttributes(owner)
+public sealed class ReviewAttributes(ModelDiffComponent owner) : GH_ComponentAttributes(owner)
 {
     /// <summary>Where the first grip sits below the card's top, the grips' spacing, and each parameter's name box.</summary>
-    private const float ParamTop = 50, ParamStep = 26, ParamHeight = 20, NameGap = 7, GripRadius = 3.5f;
+    private const float ParamTop = 50, CompactTop = 26, ParamStep = 26, ParamHeight = 20, NameGap = 7, GripRadius = 3.5f;
 
-    private new ReviewComponent Owner => (ReviewComponent)base.Owner;
+    private new ModelDiffComponent Owner => (ModelDiffComponent)base.Owner;
 
     public ReviewPanel Panel { get; } = new();
 
@@ -48,7 +48,7 @@ public sealed class ReviewAttributes(ReviewComponent owner) : GH_ComponentAttrib
 
     protected override void Layout()
     {
-        var size = Owner.PanelSize;
+        var size = Owner.Compact ? ModelDiffComponent.CompactSize : Owner.PanelSize;
         var card = new RectangleF((float)Math.Round(Pivot.X), (float)Math.Round(Pivot.Y), size.Width, size.Height);
         var extent = card;
         Place(Owner.Params.Input, card, input: true, ref extent);
@@ -67,7 +67,7 @@ public sealed class ReviewAttributes(ReviewComponent owner) : GH_ComponentAttrib
         for (int i = 0; i < ps.Count; i++)
         {
             var p = ps[i];
-            float y = card.Y + ParamTop + i * ParamStep;
+            float y = card.Y + (Owner.Compact ? CompactTop : ParamTop) + i * ParamStep;
             float name = global::Grasshopper.Kernel.GH_FontServer.StringWidth(p.NickName, NameFont) + NameGap + GripRadius + 2;
             var r = input ? new RectangleF(card.Left - name, y - ParamHeight / 2, name, ParamHeight)
                 : new RectangleF(card.Right, y - ParamHeight / 2, name, ParamHeight);
@@ -136,7 +136,7 @@ public sealed class ReviewAttributes(ReviewComponent owner) : GH_ComponentAttrib
     /// The state GH's capsule would show, for the card's border: an error or warning (with its message, shown in the
     /// card), selected, and faded when the component is disabled; and whether its preview is off.
     /// </summary>
-    public static ReviewPanel.Frame FrameOf(ReviewComponent c)
+    public static ReviewPanel.Frame FrameOf(ModelDiffComponent c)
     {
         var level = c.RuntimeMessageLevel;
         bool message = level is GH_RuntimeMessageLevel.Warning or GH_RuntimeMessageLevel.Error;

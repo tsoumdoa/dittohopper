@@ -3,6 +3,7 @@ using DittoHopper.Core;
 using DittoHopper.Rhino;
 using GH_IO.Serialization;
 using Grasshopper.Kernel;
+using Grasshopper.Kernel.Types;
 using Rhino;
 using Rhino.Geometry;
 using SceneStatus = DittoHopper.Rhino.DiffScene.Status;
@@ -10,19 +11,26 @@ using SceneStatus = DittoHopper.Rhino.DiffScene.Status;
 namespace DittoHopper.Grasshopper;
 
 /// <summary>
-/// The review panel on the canvas: the component's body lists a diff's changes, grouped (Needs a look, Table events,
-/// In scope), with filter chips, an Unchanged tab, an inline card for the focused row and a tick box per row. Ticks are
-/// saved in the .gh file (<see cref="ReviewChecklist"/> decides what a tick means). Outputs: the picked rows as a
-/// result, the focused row's geometry, and Ok. The viewport preview draws only the focused row: bold in its colour,
-/// with A's version as a dashed ghost. Clicking and ticking expire only this component: Model Diff is not recomputed.
+/// Model Diff: compares model A (before) with model B (after), and its body is the review panel. A and B are Snapshots
+/// or .3dm paths; an empty B is the open document, live. The panel lists the changes grouped (Needs a look, Table events,
+/// In scope), with filter chips, an Unchanged tab, a card for the focused row and a tick box per row; ticks are saved in
+/// the .gh file (<see cref="ReviewChecklist"/> decides what a tick means). Outputs: the whole Result, the picked rows
+/// (Changes), the focused row's geometry, Ok, and Pass (the gate alone). The preview draws only the focused row.
+/// <para>
+/// Caching: the diff is matched again only when A, B or the settings change (<see cref="MatchRuns"/>); a new Scope only
+/// re-flags and regroups the matched diff (<see cref="FlagRuns"/>); a new Gate only re-checks the gate. Ticks, focus,
+/// chips, tabs and Compact never touch the diff.
+/// </para>
 /// </summary>
-public sealed class ReviewComponent : DittoComponent
+public sealed class ModelDiffComponent : DittoComponent
 {
-    /// <summary>The panel's default and smallest size, in canvas units: the body, without the parameter columns.</summary>
-    public static readonly SizeF DefaultSize = new(466, 548), MinimumSize = new(320, 340);
+    /// <summary>The panel's default and smallest size, in canvas units; the Compact card's size.</summary>
+    public static readonly SizeF DefaultSize = new(466, 548), MinimumSize = new(320, 340), CompactSize = new(300, 164);
 
-    // Cached by the pattern lists themselves, item by item: ["A", "B"] and ["A\nB"] are different inputs.
-    private (DiffRun Source, IReadOnlyList<string> Scope, DiffRun Run)? scoped;
+    private readonly SnapshotSource sources;
+    // Each stage cached on what it depends on. Pattern lists compare item by item: ["A", "B"] and ["A\nB"] differ.
+    private (RhinoSnapshot A, RhinoSnapshot B, DiffSettings Settings, MatchedDiff Matched)? matched;
+    private (MatchedDiff Matched, IReadOnlyList<string> Scope, DiffRun Run)? flagged;
     private (DiffRun Run, IReadOnlyList<string> Gate, Review Review)? built;
     private List<DiffScene.Item> focusItems = [];
     private List<Polyline> ghostLines = [];
@@ -33,61 +41,89 @@ public sealed class ReviewComponent : DittoComponent
     private uint? watched;
     private SizeF size = DefaultSize;
 
-    public ReviewComponent()
-        : base("Review", "Review",
-            "A review panel on the canvas: the changes of a diff, grouped (Needs a look first), with filter chips, an " +
-            "Unchanged tab and a card for the focused row. Tick each row once you've checked it; ticks are saved in the .gh " +
-            "file and clear when that change becomes a different one. Click a row to focus it (Focus, and the viewport " +
-            "preview), double-click to zoom to it. Drag the bottom-right corner to resize. Changes passes on the ticked " +
-            "rows, or every row the chips show when none is ticked. Ok is True when the gate passes, every row that needs " +
-            "a look is ticked and the model hasn't changed since the review.",
-            ReviewPanel)
-    { }
+    public ModelDiffComponent()
+        : base("Model Diff", "Diff",
+            "Compares model A (before) with model B (after) and shows the result as a review panel on the canvas. A and B are " +
+            "Snapshots or .3dm paths; leave B empty for the open document, live. Each change is reported once, at its root " +
+            "cause, grouped with what needs a look first. Tick each row once you've checked it: ticks are saved in the .gh file " +
+            "and clear when that change becomes a different one. Click a row to focus it, double-click to zoom to it; drag the " +
+            "bottom-right corner to resize, or right-click for Compact. Changes passes on the ticked rows, or every row the " +
+            "chips show when none is ticked. Ok is True when the gate passes, every row that needs a look is ticked and the " +
+            "model hasn't changed since the diff; Pass is the gate alone.",
+            DiffPanel)
+    {
+        sources = new SnapshotSource(this);
+    }
 
-    public override Guid ComponentGuid => new("5b0f7e21-3c4a-4f6e-9a51-2d8c1b7e0a09");
+    // 0a03 was the earlier Model Diff (outputs Added, Removed, Modified, Events, Result), 0a06 Assert Unchanged, 0a08
+    // Open Review and 0a09 Review: none released, none reused.
+    public override Guid ComponentGuid => new("5b0f7e21-3c4a-4f6e-9a51-2d8c1b7e0a0a");
     public override GH_Exposure Exposure => GH_Exposure.primary;
-    protected override ComponentIcon IconKind => ComponentIcon.Review;
+    protected override ComponentIcon IconKind => ComponentIcon.ModelDiff;
 
     public override void CreateAttributes() => m_attributes = new ReviewAttributes(this);
 
     protected override void RegisterInputParams(GH_InputParamManager p)
     {
-        p.AddGenericParameter("Result", "Result", "Result of Model Diff.", GH_ParamAccess.item);
-        p.AddTextParameter("Scope", "Scope",
-            "I meant to change: changes on other layers are flagged outside scope and need a look. Overrides the Scope of " +
-            "Diff Settings for this review only; this component diffs the same snapshots again, Model Diff is not " +
-            "recomputed. " + LayerPatterns.Help.Replace("Empty: every layer.", "Empty: Diff Settings' Scope, if any."),
-            GH_ParamAccess.list);
+        p.AddGenericParameter("A", "A", "The model before: a Snapshot, or the path of a .3dm file (read without opening it).", GH_ParamAccess.item);
+        p.AddGenericParameter("B", "B",
+            "The model after: a Snapshot, or the path of a .3dm file. Empty: the open Rhino document, live; the diff follows " +
+            "your edits shortly after you make them.", GH_ParamAccess.item);
         p[1].Optional = true;
+        p.AddGenericParameter("Settings", "Settings", "Optional Diff Settings. Empty: the defaults.", GH_ParamAccess.item);
+        p[2].Optional = true;
+        p.AddTextParameter("Scope", "Scope",
+            "I meant to change: changes on other layers are flagged outside scope and need a look, and the summary says what " +
+            "changed outside it. " + LayerPatterns.Help.Replace("Empty: every layer.", "Empty: no scope."),
+            GH_ParamAccess.list);
+        p[3].Optional = true;
         p.AddTextParameter("Gate", "Gate",
-            "Layers that must not change, checked as Assert Unchanged checks them; Ok is False when it fails. " +
+            "Layers that must not change: Pass is False, with reasons, if anything on them changed, if a fuzzy pairing there " +
+            "needs review, or if any pattern matches no layer. * checks the whole model. " +
             LayerPatterns.Help.Replace("Empty: every layer.", "Empty: no gate."),
             GH_ParamAccess.list);
-        p[2].Optional = true;
+        p[4].Optional = true;
     }
 
     protected override void RegisterOutputParams(GH_OutputParamManager p)
     {
+        p.AddGenericParameter("Result", "Result",
+            "The whole diff. Connect to Diff Filter (the added, removed and modified objects, and the table events) or Diff " +
+            "Preview; a Panel shows its summary.", GH_ParamAccess.item);
         p.AddGenericParameter("Changes", "Changes",
-            "The rows you picked, as a Model Diff result with only their change sets and table events: the ticked rows, or, " +
-            "when none is ticked, every row the filter chips show. Connect to Diff Filter, Diff Preview or Assert Unchanged.",
+            "The rows you picked, as a result with only their change sets and table events: the ticked rows, or, when none is " +
+            "ticked, every row the filter chips show. Connect to Diff Filter or Diff Preview.",
             GH_ParamAccess.item);
         p.AddGeometryParameter("Focus", "Focus",
             "The focused row's objects in the Rhino document's units (A's without one): as they are in B, or as they were in A " +
             "for removed ones. A block instance is its insertion point.",
             GH_ParamAccess.list);
         p.AddBooleanParameter("Ok", "Ok",
-            "True only when the gate passes (or there is none), every row that needs a look is ticked, and the review is not " +
-            "stale: when B is the open document, it hasn't changed since this review. Use it to gate a Bake or a Data Dam.",
+            "True only when the gate passes (or there is none), every row that needs a look is ticked, and the diff is not " +
+            "stale: when B is the open document, it hasn't changed since. Use it to gate a Bake or a Data Dam.",
             GH_ParamAccess.item);
+        p.AddBooleanParameter("Pass", "Pass",
+            "The gate alone: True when nothing on the Gate's layers changed. No data without a Gate. The reasons are in the " +
+            "verdict line's tooltip.", GH_ParamAccess.item);
     }
+
+    /// <summary>How many times the diff was matched (snapshots and settings), flagged (a scope) and reviewed (a gate): for tests of the caching.</summary>
+    public int MatchRuns { get; private set; }
+    public int FlagRuns { get; private set; }
+    public int ReviewBuilds { get; private set; }
+
+    /// <summary>The snapshots this component takes itself (a path, the open document); <see cref="SnapshotSource.Taken"/> counts them.</summary>
+    public SnapshotSource Sources => sources;
+
+    /// <summary>The small card: the verdict, the counts and the progress, as when zoomed out. Saved with the component.</summary>
+    public bool Compact { get; set; }
 
     /// <summary>Ticks, chips, tab and focus: saved with the component.</summary>
     public ReviewChecklist Checklist { get; } = new();
 
     public Review? Review => Run is null ? null : Checklist.Review;
 
-    /// <summary>The diff under review: Model Diff's, or the same snapshots diffed again with this component's Scope.</summary>
+    /// <summary>The diff shown: A against B with the settings and the Scope.</summary>
     public DiffRun? Run { get; private set; }
 
     /// <summary>The panel's size in canvas units, saved with the component; finite, and at least <see cref="MinimumSize"/>.</summary>
@@ -151,13 +187,13 @@ public sealed class ReviewComponent : DittoComponent
     public ReviewPanel.View View => new(
         Review, Checklist, Verdict,
         Run is { } run ? $"{Source(run.Result.A.Source)} → {(run.B.DocumentSerialNumber is null ? Source(run.Result.B.Source) : "this document")}" : "",
-        BDocument is not null, Status, PanelRevision);
+        BDocument is not null, Status, PanelRevision) { Compact = Compact };
 
     private static string Source(string s) => string.IsNullOrEmpty(s) ? "(unnamed)" : s;
 
     /// <summary>
     /// Runs on every expiry. The last result stays shown until the solve that follows (so a stale review keeps saying
-    /// so), unless Result has nothing connected or stored: then nothing will be solved, and it goes now.
+    /// so), unless A has nothing connected or stored: then nothing will be solved, and it goes now.
     /// </summary>
     public override void ClearData()
     {
@@ -190,12 +226,14 @@ public sealed class ReviewComponent : DittoComponent
     {
         Message = null;
         solved = null;
+        sources.Begin();
         base.BeforeSolveInstance();
     }
 
-    /// <summary>A solve that reviewed nothing (Result empty, or not a result) leaves nothing of the last one shown.</summary>
+    /// <summary>A solve that diffed nothing (A empty, or not a model) leaves nothing of the last one shown.</summary>
     protected override void AfterSolveInstance()
     {
+        sources.End();
         if (solved is null)
         {
             Forget();
@@ -209,7 +247,7 @@ public sealed class ReviewComponent : DittoComponent
 
     protected override void SolveInstance(IGH_DataAccess da)
     {
-        // One Review shows one result. Further items (or branches) get no output, and nothing of theirs reaches the
+        // One Model Diff, one diff. Further items (or branches) on A or B get no output, and nothing of theirs reaches the
         // checklist, the watch or Ok.
         if (da.Iteration > 0)
         {
@@ -218,24 +256,45 @@ public sealed class ReviewComponent : DittoComponent
             return;
         }
         Forget();
-        da.SetData(2, false);
-        int items = Params.Input[0].VolatileDataCount;
-        if (items > 1)
-            AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, $"Review shows one result; this input has {items}. Showing the first.");
-        var source = Input<DiffRun>(da, 0, "a Model Diff Result");
-        if (source is null) return;
-        var scope = new LayerPatterns(Texts(da, 1));
-        var gate = new LayerPatterns(Texts(da, 2));
+        da.SetData(3, false);
+        foreach (var (index, name) in new[] { (0, "A"), (1, "B") })
+            if (Params.Input[index].VolatileDataCount is int count and > 1)
+                AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, $"Model Diff compares one A with one B; {name} has {count} items. Using the first.");
+
+        RhinoSnapshot? a, b;
+        DiffSettings settings;
+        try
+        {
+            a = Side(da, 0, live: false);
+            if (a is null) return;
+            b = Side(da, 1, live: true);
+            if (b is null) return;
+            if (Settings(da) is not { } given) return;
+            settings = given;
+        }
+        catch (Exception ex) when (ex is IOException or InvalidOperationException or InvalidDataException or UnauthorizedAccessException)
+        {
+            AddRuntimeMessage(GH_RuntimeMessageLevel.Error, ex.Message);
+            return;
+        }
+        var scope = new LayerPatterns(Texts(da, 3));
+        var gate = new LayerPatterns(Texts(da, 4));
         DiffRun run;
         try
         {
-            run = Scoped(source, scope.Text);
+            run = Diffed(a, b, settings, scope.Text);
         }
         catch (Exception ex) when (ex is InvalidDataException or ArgumentException or ObjectDisposedException)
         {
             AddRuntimeMessage(GH_RuntimeMessageLevel.Error, ex.Message);
             return;
         }
+        foreach (string note in run.Result.Header.Notes)
+            AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, note);
+        var doc = OnPingDocument()?.RhinoDocument ?? RhinoDoc.ActiveDoc;
+        var units = run.OutputUnits(doc);
+        if (units.Remark is { } remark) AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, remark);
+
         var review = Built(run, gate.Text);
         if (!ReferenceEquals(Checklist.Review, review) && Checklist.Attach(review) is int cleared and > 0)
             AddRuntimeMessage(GH_RuntimeMessageLevel.Remark,
@@ -245,35 +304,72 @@ public sealed class ReviewComponent : DittoComponent
         if (!gate.MatchesAll && Gate.Unmatched(run, gate) is { Count: > 0 } unmatched)
             AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, $"No layer in A or B matches {string.Join(", ", unmatched)}.");
         if (run.BDocumentClosed)
-            AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, "B's document was closed, so this review is out of date. Diff the model again.");
+            AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, "B's document was closed, so this diff is out of date. Diff the model again.");
 
-        da.SetData(0, new ResultGoo(Subset(run, Checklist.Picked)));
-        var doc = OnPingDocument()?.RhinoDocument ?? RhinoDoc.ActiveDoc;
-        var units = run.OutputUnits(doc);
+        da.SetData(0, new ResultGoo(run));
+        da.SetData(1, new ResultGoo(Subset(run, Checklist.Picked)));
         if (Checklist.Focused is { } focus)
         {
-            da.SetDataList(1, focus.Objects.Select(p => p.B is Guid b
-                ? Geometry.ToGoo(run.B.GeometryOf(b), units.B)
+            da.SetDataList(2, focus.Objects.Select(p => p.B is Guid id
+                ? Geometry.ToGoo(run.B.GeometryOf(id), units.B)
                 : Geometry.ToGoo(run.A.GeometryOf(p.A!.Value), units.A)));
             BuildFocus(run, focus, doc);
         }
         lastOk = Checklist.Verdict(StaleAtStart(run)).Ok;
-        da.SetData(2, lastOk);
+        da.SetData(3, lastOk);
+        if (review.Gate is { } verdict) da.SetData(4, verdict.Pass);
         Message = lastOk ? "Ok" : null;
     }
 
     /// <summary>
-    /// Diffs the snapshots again when this component's Scope differs from the result's; cached per result and scope.
-    /// Each Scope item is one pattern, so a layer name with a comma in it still matches literally.
+    /// A or B: a Snapshot as given, or the path of a .3dm file read (and cached) here. An empty B (<paramref name="live"/>)
+    /// is the open document, live. Null after an error message, or for an empty A.
     /// </summary>
-    private DiffRun Scoped(DiffRun source, IReadOnlyList<string> scope)
+    private RhinoSnapshot? Side(IGH_DataAccess da, int index, bool live)
     {
-        if (scope.Count == 0 || scope.SequenceEqual(source.Result.Settings.ScopePatterns, StringComparer.Ordinal)) return source;
-        if (scoped is { } c && ReferenceEquals(c.Source, source) && c.Scope.SequenceEqual(scope, StringComparer.Ordinal)) return c.Run;
-        var settings = source.Result.Settings with { ScopeGlob = null, ScopeGlobs = [.. scope] };
-        var run = new DiffRun(RhinoDiff.Diff(source.A, source.B, settings), source.A, source.B);
-        scoped = (source, [.. scope], run);
-        return run;
+        IGH_Goo? goo = null;
+        string name = Params.Input[index].NickName;
+        if (!da.GetData(index, ref goo) || goo is null || goo is GH_String { Value: null or "" } || (goo is GH_String t && string.IsNullOrWhiteSpace(t.Value)))
+        {
+            if (live) return sources.Document(saved: false, out _);
+            return null;
+        }
+        if (Unwrap<RhinoSnapshot>(goo) is { } snapshot) return snapshot;
+        if (goo is GH_String text || (goo.ScriptVariable() is string))
+            return sources.File(goo is GH_String s ? s.Value : (string)goo.ScriptVariable(), out _);
+        AddRuntimeMessage(GH_RuntimeMessageLevel.Error, $"{name} needs a Snapshot or the path of a .3dm file, not {goo.TypeName}.");
+        return null;
+    }
+
+    private DiffSettings? Settings(IGH_DataAccess da)
+    {
+        IGH_Goo? cfg = null;
+        if (!da.GetData(2, ref cfg) || cfg is null) return new DiffSettings();
+        if (Unwrap<DiffSettings>(cfg) is { } given) return given;
+        AddRuntimeMessage(GH_RuntimeMessageLevel.Error, $"Settings needs Diff Settings, not {cfg.TypeName}.");
+        return null;
+    }
+
+    /// <summary>
+    /// The diff, cached in two stages: matched (and compared) again only for other snapshots or settings, flagged again
+    /// only for another Scope. The scope only flags and groups, so it never makes the diff match again.
+    /// </summary>
+    private DiffRun Diffed(RhinoSnapshot a, RhinoSnapshot b, DiffSettings settings, IReadOnlyList<string> scope)
+    {
+        // Scope is this component's input only: whatever a settings object says about it, the matched diff has none.
+        var key = settings with { ScopeGlob = null, ScopeGlobs = null };
+        if (matched is not { } m || !ReferenceEquals(m.A, a) || !ReferenceEquals(m.B, b) || m.Settings != key)
+        {
+            matched = m = (a, b, key, RhinoDiff.Match(a, b, key));
+            MatchRuns++;
+            flagged = null;
+        }
+        if (flagged is not { } f || !ReferenceEquals(f.Matched, m.Matched) || !f.Scope.SequenceEqual(scope, StringComparer.Ordinal))
+        {
+            flagged = f = (m.Matched, [.. scope], new DiffRun(ModelDiff.Flag(m.Matched, scope), a, b));
+            FlagRuns++;
+        }
+        return f.Run;
     }
 
     private Review Built(DiffRun run, IReadOnlyList<string> gate)
@@ -281,6 +377,7 @@ public sealed class ReviewComponent : DittoComponent
         if (built is { } c && ReferenceEquals(c.Run, run) && c.Gate.SequenceEqual(gate, StringComparer.Ordinal)) return c.Review;
         var review = Core.Review.Build(run, gate);
         built = (run, [.. gate], review);
+        ReviewBuilds++;
         return review;
     }
 
@@ -460,7 +557,7 @@ public sealed class ReviewComponent : DittoComponent
     /// that this component is still in that document, still unlocked, and still shows a True Ok that no longer holds.
     /// </para>
     /// <para>
-    /// The solution it asks for waits <see cref="SnapshotComponent.RefreshDelay"/>, the live Snapshot's debounce:
+    /// The solution it asks for waits <see cref="SnapshotSource.RefreshDelay"/>, the live snapshot's debounce:
     /// Grasshopper runs a schedule at its shortest delay, so a shorter one here would rebuild a live diff upstream on
     /// every keystroke of an edit.
     /// </para>
@@ -471,12 +568,12 @@ public sealed class ReviewComponent : DittoComponent
         if (!Solving(doc))
         {
             ExpireSolution(false);
-            doc.ScheduleSolution(SnapshotComponent.RefreshDelay);
+            doc.ScheduleSolution(SnapshotSource.RefreshDelay);
             return;
         }
         if (expiryPending) return;
         expiryPending = true;
-        doc.ScheduleSolution(SnapshotComponent.RefreshDelay, scheduled =>
+        doc.ScheduleSolution(SnapshotSource.RefreshDelay, scheduled =>
         {
             expiryPending = false;
             if (!ReferenceEquals(OnPingDocument(), scheduled) || Solving(scheduled)) return;
@@ -511,13 +608,16 @@ public sealed class ReviewComponent : DittoComponent
     {
         document.SolutionStart -= OnSolutionStart;
         Watch(null);
-        scoped = null;
+        sources.Removed();
+        matched = null;
+        flagged = null;
         built = null;
         base.RemovedFromDocument(document);
     }
 
     public override void DocumentContextChanged(GH_Document document, GH_DocumentContext context)
     {
+        sources.ContextChanged(context);
         if (context is GH_DocumentContext.Close or GH_DocumentContext.Unloaded) Watch(null);
         else if (context == GH_DocumentContext.Loaded && Run is not null)
         {
@@ -555,7 +655,26 @@ public sealed class ReviewComponent : DittoComponent
             args.Display.DrawPatternedPolyline(line, ghost, 0x00FF00FF, 1, line.IsClosed);
     }
 
-    // ---- Saved with the .gh file: ticks, chips, tab, focus and size. ----
+    // ---- The menu: Compact. ----
+
+    public override void AppendAdditionalMenuItems(System.Windows.Forms.ToolStripDropDown menu)
+    {
+        base.AppendAdditionalMenuItems(menu);
+        Menu_AppendItem(menu, "Compact", (_, _) => SetCompact(!Compact), true, Compact);
+    }
+
+    /// <summary>The small card, or the full panel. Undoable, like a resize.</summary>
+    public void SetCompact(bool compact)
+    {
+        if (compact == Compact) return;
+        RecordUndoEvent(compact ? "Compact Model Diff" : "Full Model Diff");
+        Compact = compact;
+        revision++;
+        Attributes?.ExpireLayout();
+        global::Grasshopper.Instances.InvalidateCanvas();
+    }
+
+    // ---- Saved with the .gh file: ticks, chips, tab, focus, size and Compact. ----
 
     private const string Chunk = "DittoReview";
 
@@ -569,6 +688,7 @@ public sealed class ReviewComponent : DittoComponent
         chunk.SetSingle("Width", PanelSize.Width);
         chunk.SetSingle("Height", PanelSize.Height);
         chunk.SetInt32("Tab", (int)Checklist.Tab);
+        chunk.SetBoolean("Compact", Compact);
         chunk.SetString("Hidden", string.Join(",", Checklist.Hidden.Order()));
         if (Checklist.FocusKey is { } focus) chunk.SetString("Focus", focus);
         int i = 0;
@@ -585,6 +705,7 @@ public sealed class ReviewComponent : DittoComponent
     {
         var saved = SavedState.Read(reader.FindChunk(Chunk));
         PanelSize = saved.Size;
+        Compact = saved.Compact;
         Checklist.Restore(saved.Ticks, saved.Hidden, saved.Tab, saved.Focus);
         Attributes?.ExpireLayout();
         return base.Read(reader);
@@ -598,7 +719,10 @@ public sealed class ReviewComponent : DittoComponent
 /// </summary>
 public sealed record SavedState(SizeF Size, ReviewTab Tab, IReadOnlyList<RowFilter> Hidden, string? Focus, IReadOnlyList<KeyValuePair<string, string>> Ticks)
 {
-    public static SavedState Defaults => new(ReviewComponent.DefaultSize, ReviewTab.Changes, [], null, []);
+    /// <summary>The small card instead of the full panel.</summary>
+    public bool Compact { get; init; }
+
+    public static SavedState Defaults => new(ModelDiffComponent.DefaultSize, ReviewTab.Changes, [], null, []);
 
     public static SavedState Read(GH_IReader? chunk)
     {
@@ -611,7 +735,7 @@ public sealed record SavedState(SizeF Size, ReviewTab Tab, IReadOnlyList<RowFilt
             float Single(string name, float fallback) => Find(name) is { Type: GH_IO.Types.GH_Types.gh_single } x && float.IsFinite(x._single) ? x._single : fallback;
             string? Text(string name) => Find(name) is { Type: GH_IO.Types.GH_Types.gh_string } x ? x._string : null;
 
-            var size = new SizeF(Single("Width", ReviewComponent.DefaultSize.Width), Single("Height", ReviewComponent.DefaultSize.Height));
+            var size = new SizeF(Single("Width", ModelDiffComponent.DefaultSize.Width), Single("Height", ModelDiffComponent.DefaultSize.Height));
             var tab = Find("Tab") is { Type: GH_IO.Types.GH_Types.gh_int32 } t && Enum.IsDefined(typeof(ReviewTab), t._int32) ? (ReviewTab)t._int32 : ReviewTab.Changes;
             var hidden = (Text("Hidden") ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries)
                 .Select(f => Enum.TryParse<RowFilter>(f, out var x) && Enum.IsDefined(x) ? x : (RowFilter?)null).OfType<RowFilter>().Distinct().ToList();
@@ -619,7 +743,7 @@ public sealed record SavedState(SizeF Size, ReviewTab Tab, IReadOnlyList<RowFilt
 
             // Ticks only in the format this build writes: anything else would never match a member anyway.
             var ticks = new List<KeyValuePair<string, string>>();
-            if (version == ReviewComponent.SavedVersion)
+            if (version == ModelDiffComponent.SavedVersion)
             {
                 var keys = new Dictionary<int, string>();
                 var prints = new Dictionary<int, string>();
@@ -632,7 +756,8 @@ public sealed record SavedState(SizeF Size, ReviewTab Tab, IReadOnlyList<RowFilt
                 foreach (var (index, key) in keys.OrderBy(k => k.Key))
                     if (prints.TryGetValue(index, out var print)) ticks.Add(new(key, print));
             }
-            return new SavedState(size, tab, hidden, focus, ticks);
+            bool compact = Find("Compact") is { Type: GH_IO.Types.GH_Types.gh_bool } c && c._bool;
+            return new SavedState(size, tab, hidden, focus, ticks) { Compact = compact };
         }
         catch (Exception ex) when (ex is not OutOfMemoryException)
         {
