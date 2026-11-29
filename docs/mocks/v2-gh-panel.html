@@ -33,11 +33,20 @@
   .ghpanel { position: absolute; background: #fffbe0; border: 1.5px solid var(--comp-edge); padding: 4px 6px; font: 11px Consolas, monospace; }
 
   /* The review panel component */
-  .review { position: absolute; left: 470px; top: 54px; width: 520px; height: 560px; display: flex; border: 1.5px solid var(--comp-edge); border-radius: 7px; background: var(--comp); box-shadow: 0 2px 6px rgba(0,0,0,.18); }
-  .review .io { width: 30px; display: flex; flex-direction: column; justify-content: flex-start; gap: 22px; padding-top: 44px; font-size: 11px; }
-  .review .io.l { padding-left: 4px; }
-  .review .io.r { text-align: right; padding-right: 4px; }
-  .review .body { flex: 1; margin: 5px 0; background: var(--paper); border: 1px solid #8f8f8f; border-radius: 4px; display: flex; flex-direction: column; overflow: hidden; position: relative; }
+  /* No component capsule: the card is the whole component. Grips sit on its edges; names are outside, just above each grip's line. */
+  .review { position: absolute; left: 500px; top: 54px; width: 466px; height: 548px; display: flex; }
+  .review .io { position: absolute; top: 0; display: flex; flex-direction: column; font-size: 10.5px; color: #373a40; }
+  .review .io span { position: relative; height: 26px; line-height: 14px; white-space: nowrap; }
+  .review .io span::after { content: ""; position: absolute; top: 15px; width: 7px; height: 7px; border-radius: 50%; background: #fff; border: 1px solid #3c3c3c; }
+  .review .io.l { right: 100%; padding-top: 36px; text-align: right; }
+  .review .io.l span { padding-right: 7px; }
+  .review .io.l span::after { right: -4.5px; }
+  .review .io.r { left: 100%; padding-top: 36px; }
+  .review .io.r span { padding-left: 7px; }
+  .review .io.r span::after { left: -4.5px; }
+  .review .body { flex: 1; background: var(--paper); border: 1px solid #b4b8bf; border-radius: 7px; box-shadow: 0 2px 2px rgba(0,0,0,.11); display: flex; flex-direction: column; overflow: hidden; position: relative; }
+  .review.selected .body { border: 2px solid #8ed14a; }
+  .review.warning .body { border: 2px solid #f39c12; }
   .grip { position: absolute; right: 1px; bottom: 1px; width: 12px; height: 12px; background: linear-gradient(135deg, transparent 50%, #8b8b8b 50%, #8b8b8b 60%, transparent 60%, transparent 72%, #8b8b8b 72%, #8b8b8b 82%, transparent 82%); }
   .hd { padding: 8px 10px 6px; border-bottom: 1px solid var(--line); }
   .hd .title { display: flex; align-items: center; gap: 7px; font-weight: 600; }
@@ -94,8 +103,8 @@
   .vp { position: relative; height: 210px; background: linear-gradient(#a5abb2, #9da3aa); border-radius: 4px; overflow: hidden; }
   .vp .lbl { position: absolute; left: 6px; top: 4px; font-size: 10.5px; color: #222; }
   .zoomed { position: relative; height: 112px; background-color: var(--canvas); background-image: linear-gradient(var(--grid) 1px, transparent 1px), linear-gradient(90deg, var(--grid) 1px, transparent 1px); background-size: 12px 12px; border-radius: 4px; }
-  .mini { position: absolute; left: 70px; top: 18px; width: 200px; height: 76px; border: 1.5px solid var(--comp-edge); border-radius: 5px; background: var(--comp); padding: 4px 14px; }
-  .mini .in { background: var(--paper); border: 1px solid #8f8f8f; border-radius: 3px; height: 100%; padding: 4px 6px; font-size: 11px; }
+  .mini { position: absolute; left: 70px; top: 18px; width: 200px; height: 76px; }
+  .mini .in { background: var(--paper); border: 1px solid #b4b8bf; border-radius: 6px; box-shadow: 0 2px 2px rgba(0,0,0,.11); height: 100%; padding: 4px 8px; font-size: 11px; }
   .mini .big { font-size: 15px; font-weight: 700; }
   .unch .row { grid-template-columns: 1fr auto; }
 </style>
@@ -104,7 +113,7 @@
 <div class="page-wrap">
 <header class="page">
   <h1>Review panel on the Grasshopper canvas: mock</h1>
-  <p>No Rhino plug-in, no viewport overlay. <b>Review</b> is a Grasshopper component whose body is the panel. You drag it larger or smaller like a Panel. Its list is live: click a row and the object lights up in the Rhino viewport. Tick a row when you've checked it; ticks are saved in the .gh file. The outputs pass on whichever rows you picked. <i>Click the chips, tabs, rows and tick boxes; the mock is interactive.</i></p>
+  <p>No Rhino plug-in, no viewport overlay. <b>Review</b> is a Grasshopper component that is the panel: no grey capsule around it, grips on the card's edges, parameter names outside it. Its border shows the state the capsule would (selected green, warning orange, error red; faded when disabled). You drag it larger or smaller like a Panel. Its list is live: click a row and the object lights up in the Rhino viewport. Tick a row when you've checked it; ticks are saved in the .gh file. The outputs pass on whichever rows you picked. <i>Click the chips, tabs, rows and tick boxes; the mock is interactive.</i></p>
 </header>
 
 <div class="stage">
@@ -113,10 +122,10 @@
     <svg class="wires" width="1060" height="640">
       <path d="M150 120 C 230 120, 230 200, 300 200" stroke="#4a4a4a" stroke-width="2.2" fill="none"/>
       <path d="M150 300 C 230 300, 230 222, 300 222" stroke="#4a4a4a" stroke-width="2.2" fill="none"/>
-      <path d="M395 211 C 440 211, 430 108, 474 108" stroke="#4a4a4a" stroke-width="2.2" fill="none"/>
-      <path d="M150 430 C 300 430, 380 150, 474 152" stroke="#4a4a4a" stroke-width="1.6" fill="none" stroke-dasharray="0"/>
-      <path d="M150 500 C 300 500, 380 196, 474 196" stroke="#4a4a4a" stroke-width="1.6" fill="none"/>
-      <path d="M990 108 C 1020 108, 1020 108, 1040 108" stroke="#4a4a4a" stroke-width="2" fill="none"/>
+      <path d="M395 211 C 450 211, 440 110, 500 110" stroke="#4a4a4a" stroke-width="2.2" fill="none"/>
+      <path d="M150 430 C 300 430, 400 136, 500 136" stroke="#4a4a4a" stroke-width="1.6" fill="none" stroke-dasharray="0"/>
+      <path d="M150 500 C 300 500, 400 162, 500 162" stroke="#4a4a4a" stroke-width="1.6" fill="none"/>
+      <path d="M966 110 C 1000 110, 1010 110, 1040 110" stroke="#4a4a4a" stroke-width="2" fill="none"/>
       <path d="M395 211 C 470 211, 120 590, 212 590" stroke="#4a4a4a" stroke-width="1.6" fill="none" opacity=".7"/>
     </svg>
 
@@ -145,7 +154,7 @@
 
     <!-- The Review component -->
     <div class="review" id="review">
-      <div class="io l"><span>D</span><span>S</span><span>G</span></div>
+      <div class="io l"><span>Result</span><span>Scope</span><span>Gate</span></div>
       <div class="body">
         <div class="hd">
           <div class="title">
@@ -168,9 +177,9 @@
         </div>
         <div class="grip" title="drag to resize"></div>
       </div>
-      <div class="io r"><span>Ch</span><span>Fo</span><span>Ok</span></div>
+      <div class="io r"><span>Changes</span><span>Focus</span><span>Ok</span></div>
     </div>
-    <div class="ghpanel" style="left:996px;top:96px;width:58px;font-size:10px;">Focus → geometry</div>
+    <div class="ghpanel" style="left:984px;top:188px;width:66px;font-size:10px;">Focus → geometry</div>
   </div>
 
   <div class="side">
@@ -196,14 +205,14 @@
     <div class="box">
       <h3>Zoomed out on the canvas</h3>
       <div class="zoomed"><div class="mini"><div class="in"><div class="big">FAIL <span style="color:#6b7280;font-weight:400;font-size:11px">Structure::*</span></div>7 changes · 2 need a look<br><span style="color:#6b7280">2 of 7 ticked</span></div></div></div>
-      <p style="margin:6px 0 0;color:#6b7280">Below about 60% canvas zoom the panel draws just the verdict and counts, so a big definition stays readable.</p>
+      <p style="margin:6px 0 0;color:#6b7280">Below about 60% canvas zoom the panel draws just the verdict and counts (the same frameless card; the parameter names are left out), so a big definition stays readable.</p>
     </div>
     <div class="box">
       <h3>Inputs and outputs</h3>
       <ul>
-        <li><b>D</b> Diff from Model Diff · <b>S</b> Scope · <b>G</b> Gate (layer globs, optional).</li>
-        <li><b>Ch</b> the rows you picked: ticked rows, or every visible row if none are ticked (Diff Filter takes them).</li>
-        <li><b>Fo</b> geometry of the focused row, for your own preview or Bake.</li>
+        <li><b>Result</b> from Model Diff · <b>Scope</b> · <b>Gate</b> (layer globs, optional).</li>
+        <li><b>Changes</b> the rows you picked: ticked rows, or every visible row if none are ticked (Diff Filter takes them).</li>
+        <li><b>Focus</b> geometry of the focused row, for your own preview or Bake.</li>
         <li><b>Ok</b> true when the gate passes <i>and</i> every row that needs a look is ticked. Use it to gate a Bake or Data Dam.</li>
       </ul>
     </div>

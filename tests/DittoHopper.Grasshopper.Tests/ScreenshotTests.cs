@@ -86,6 +86,47 @@ public sealed class ScreenshotTests(RhinoHost host, ITestOutputHelper output)
         Gh.Solve(doc);
         CaptureViewport(folder, rhino, preview, review);
 
+        // Selected: the card's border in GH's selection green.
+        review.Attributes.Selected = true;
+        Save(folder, "review-selected", doc, review, 1.5f);
+        review.Attributes.Selected = false;
+
+        // The names sit outside the card: they still draw when only they are on screen (the card scrolled off).
+        var attributes = (ReviewAttributes)review.Attributes;
+        var names = new RectangleF(attributes.Extent.Left - 4, attributes.Body.Top + 30, attributes.Body.Left - attributes.Extent.Left + 2, 90);
+        // Without the wire into Result (no solve in between), so only the names can be dark there.
+        var wired = review.Params.Input[0].Sources.ToList();
+        review.Params.Input[0].RemoveAllSources();
+        using (var tile = Tile(doc, review, names, 3f, out _))
+        {
+            int dark = 0;
+            for (int x = 0; x < tile.Width; x++)
+                for (int y = 0; y < tile.Height; y++)
+                    if (tile.GetPixel(x, y).GetBrightness() < 0.35f) dark++;
+            string path = Path.Combine(folder, "review-names-only.png");
+            tile.Save(path, ImageFormat.Png);
+            output.WriteLine($"{path}: {dark} dark pixels");
+            Assert.True(dark > 50, "The input names should draw even when the card is off screen.");
+        }
+        foreach (var source in wired) review.Params.Input[0].AddSource(source);
+
+        // A warning: two results on Result. The card's border turns warning orange and the message shows in it.
+        var twice = new global::Grasshopper.Kernel.Parameters.Param_GenericObject();
+        twice.CreateAttributes();
+        twice.Attributes.Pivot = new PointF(200, 40);
+        doc.AddObject(twice, false);
+        twice.PersistentData.Append(d.DiffOutput);
+        twice.PersistentData.Append(d.DiffOutput);
+        review.Params.Input[0].RemoveAllSources();
+        Gh.Wire(twice, review.Params.Input[0]);
+        Gh.Solve(doc);
+        Assert.Equal(GH_RuntimeMessageLevel.Warning, review.RuntimeMessageLevel);
+        Save(folder, "review-warning", doc, review, 1.5f);
+        doc.RemoveObject(twice, false);
+        review.Params.Input[0].RemoveAllSources();
+        Gh.Wire(d.Diff.Params.Output[4], review.Params.Input[0]);
+        Gh.Solve(doc);
+
         // Stale: the result is held back (as a Data Dam would hold it), then the open document changes. Rhino's own
         // events count the change here, in a real window.
         var held = new global::Grasshopper.Kernel.Parameters.Param_GenericObject();
@@ -117,17 +158,30 @@ public sealed class ScreenshotTests(RhinoHost host, ITestOutputHelper output)
         At(d.A, 60, 80);
         At(d.B, 60, 200);
         At(d.Diff, 200, 140);
-        At(d.Review, 330, 40);
+        At(d.Review, 420, 40);
         foreach (var o in doc.Objects.Where(o => o is DiffPreviewComponent)) At(o, 200, 320);
     }
 
     /// <summary>The Review component and a margin around it, drawn by Grasshopper's own canvas at <paramref name="zoom"/>.</summary>
     private void Save(string folder, string name, GH_Document doc, ReviewComponent review, float zoom)
     {
-        // Each change solves the Review; lay out again for the size.
+        // Each change solves the Review; lay out again for the size. Show the names outside the card, and the wires in.
         review.Attributes.ExpireLayout();
         review.Attributes.PerformLayout();
-        var bounds = RectangleF.Inflate(review.Attributes.Bounds, 24, 24);
+        var extent = ((ReviewAttributes)review.Attributes).Extent;
+        var bounds = RectangleF.FromLTRB(extent.Left - 70, extent.Top - 24, extent.Right + 24, extent.Bottom + 24);
+        using var tile = Tile(doc, review, bounds, zoom, out var size);
+        string path = Path.Combine(folder, name + ".png");
+        tile.Save(path, ImageFormat.Png);
+        output.WriteLine($"{path} ({tile.Width}×{tile.Height}, zoom {zoom})");
+        Assert.True(tile.Width > 50 && tile.Height > 50);
+    }
+
+    /// <summary>A canvas region drawn by Grasshopper's own canvas at <paramref name="zoom"/>.</summary>
+    private static Bitmap Tile(GH_Document doc, ReviewComponent review, RectangleF bounds, float zoom, out Size size)
+    {
+        review.Attributes.ExpireLayout();
+        review.Attributes.PerformLayout();
         using var canvas = new GH_Canvas();
         canvas.Document = doc;
         var vp = new GH_Viewport { Zoom = zoom };
@@ -141,11 +195,8 @@ public sealed class ScreenshotTests(RhinoHost host, ITestOutputHelper output)
             vp.Ty -= (int)Math.Round(at.Y);
         }
         vp.ComputeProjection();
-        using var tile = canvas.GenerateHiResImageTile(vp, GH_Skin.canvas_back);
-        string path = Path.Combine(folder, name + ".png");
-        tile.Save(path, ImageFormat.Png);
-        output.WriteLine($"{path} ({tile.Width}×{tile.Height}, zoom {zoom})");
-        Assert.True(tile.Width > 50 && tile.Height > 50);
+        size = vp.Size;
+        return canvas.GenerateHiResImageTile(vp, GH_Skin.canvas_back);
     }
 
     private void CaptureViewport(string folder, RhinoDoc rhino, DiffPreviewComponent preview, ReviewComponent review)

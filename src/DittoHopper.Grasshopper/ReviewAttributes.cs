@@ -10,16 +10,19 @@ using Part = DittoHopper.Grasshopper.ReviewPanel.Part;
 namespace DittoHopper.Grasshopper;
 
 /// <summary>
-/// The Review component on the canvas: inputs on the left, outputs on the right, and the panel as its body
-/// (<see cref="ReviewPanel"/>). Resized by dragging the bottom-right grip; the list scrolls with its scrollbar and
-/// ▲ ▼, since the mouse wheel zooms the canvas. Clicks are handled in canvas units from the last paint's hit regions,
-/// so they land right at any zoom. Below <see cref="ReviewPanel.DetailZoom"/> the panel is a summary and clicks fall
-/// through to the canvas.
+/// The Review component on the canvas. There is no component capsule: the panel card (<see cref="ReviewPanel"/>) is
+/// the whole component and its <see cref="GH_Attributes{T}.Bounds"/>. Grips sit on the card's edges, inputs left and
+/// outputs right, near the top; their names are drawn outside the card, just above each grip's line so a wire doesn't
+/// strike through them. The card's border shows the state GH's capsule would: selected, warning, error; a disabled
+/// component is faded. Resized by dragging the bottom-right grip; the list scrolls with its scrollbar and ▲ ▼, since
+/// the mouse wheel zooms the canvas. Clicks are handled in canvas units from the last paint's hit regions, so they land
+/// right at any zoom. Below <see cref="ReviewPanel.DetailZoom"/> the panel is a summary, the names are left out, and
+/// clicks fall through to the canvas.
 /// </summary>
 public sealed class ReviewAttributes(ReviewComponent owner) : GH_ComponentAttributes(owner)
 {
-    /// <summary>How far the parameter names sit below the top, and their spacing, as in the mock.</summary>
-    private const float ParamTop = 40, ParamStep = 26, ParamHeight = 20, Margin = 5;
+    /// <summary>Where the first grip sits below the card's top, the grips' spacing, and each parameter's name box.</summary>
+    private const float ParamTop = 50, ParamStep = 26, ParamHeight = 20, NameGap = 7, GripRadius = 3.5f;
 
     private new ReviewComponent Owner => (ReviewComponent)base.Owner;
 
@@ -37,33 +40,58 @@ public sealed class ReviewAttributes(ReviewComponent owner) : GH_ComponentAttrib
     /// <summary>Set by ▲ ▼: the next paint scrolls the focused row into view.</summary>
     private bool reveal;
 
-    /// <summary>The panel's area inside the component: the content box, less a small margin.</summary>
-    public RectangleF Body => RectangleF.Inflate(m_innerBounds, 0, -Margin);
+    /// <summary>The card: the panel, and the whole component.</summary>
+    public RectangleF Body => m_innerBounds;
+
+    /// <summary>The card and the parameter names outside it: what must be on screen for any of it to show.</summary>
+    public RectangleF Extent { get; private set; }
 
     protected override void Layout()
     {
         var size = Owner.PanelSize;
-        var pivot = new PointF((float)Math.Round(Pivot.X), (float)Math.Round(Pivot.Y));
-        var box = new RectangleF(pivot.X, pivot.Y, size.Width, size.Height + 2 * Margin);
-        LayoutInputParams(Owner, box);
-        LayoutOutputParams(Owner, box);
-        // GH spreads the parameters over the whole height; the mock lists them at the top, one per row.
-        Stack(Owner.Params.Input, box);
-        Stack(Owner.Params.Output, box);
-        Bounds = LayoutBounds(Owner, box);
-        m_innerBounds = box;
+        var card = new RectangleF((float)Math.Round(Pivot.X), (float)Math.Round(Pivot.Y), size.Width, size.Height);
+        var extent = card;
+        Place(Owner.Params.Input, card, input: true, ref extent);
+        Place(Owner.Params.Output, card, input: false, ref extent);
+        m_innerBounds = card;
+        Bounds = card;
+        Extent = extent;
     }
 
-    private static void Stack(List<IGH_Param> ps, RectangleF box)
+    /// <summary>
+    /// Puts each parameter's grip on the card's edge, one per row near the top, and its own bounds over its name outside
+    /// the card, where GH looks for the parameter's tooltip and context menu.
+    /// </summary>
+    private void Place(List<IGH_Param> ps, RectangleF card, bool input, ref RectangleF extent)
     {
         for (int i = 0; i < ps.Count; i++)
         {
-            var b = ps[i].Attributes.Bounds;
-            var r = new RectangleF(b.X, box.Y + ParamTop + i * ParamStep, b.Width, ParamHeight);
-            ps[i].Attributes.Bounds = r;
-            ps[i].Attributes.Pivot = new PointF(r.X + r.Width / 2, r.Y + r.Height / 2);
+            var p = ps[i];
+            float y = card.Y + ParamTop + i * ParamStep;
+            float name = global::Grasshopper.Kernel.GH_FontServer.StringWidth(p.NickName, NameFont) + NameGap + GripRadius + 2;
+            var r = input ? new RectangleF(card.Left - name, y - ParamHeight / 2, name, ParamHeight)
+                : new RectangleF(card.Right, y - ParamHeight / 2, name, ParamHeight);
+            var grip = new PointF(input ? card.Left : card.Right, y);
+            if (p.Attributes is not EdgeParamAttributes edge || !ReferenceEquals(edge.Parent, this))
+                p.Attributes = edge = new EdgeParamAttributes(p, this);
+            edge.Grip = grip;
+            edge.Bounds = r;
+            edge.Pivot = new PointF(r.X + r.Width / 2, y);
+            extent = RectangleF.Union(extent, r);
         }
     }
+
+    /// <summary>
+    /// The names' font: GH's own family at the size its parameter names read on the canvas, in canvas units (GH's
+    /// Small font is in points and draws larger on the canvas than the names on a component).
+    /// </summary>
+    private static readonly Font NameFont = new(global::Grasshopper.Kernel.GH_FontServer.FamilyStandard, 10.5f, FontStyle.Regular, GraphicsUnit.Pixel);
+
+    /// <summary>GH's message balloon would cover the card; the card shows the message itself.</summary>
+    public override bool AllowMessageBalloon => false;
+
+    /// <summary>The names outside the card count for picking (select, drag, menu), as a capsule's name column does.</summary>
+    public override bool IsPickRegion(PointF point) => Extent.Contains(point);
 
     protected override void Render(GH_Canvas canvas, Graphics graphics, GH_CanvasChannel channel)
     {
@@ -72,8 +100,6 @@ public sealed class ReviewAttributes(ReviewComponent owner) : GH_ComponentAttrib
             base.Render(canvas, graphics, channel);
             return;
         }
-        // The component box, its grips and parameter names; no name or icon box: the panel is the body.
-        RenderComponentCapsule(canvas, graphics, true, false, false, true, true, false);
         // The drawn scale, not the canvas's viewport: an image tile draws through a viewport of its own.
         float zoom;
         using (var transform = graphics.Transform)
@@ -82,7 +108,8 @@ public sealed class ReviewAttributes(ReviewComponent owner) : GH_ComponentAttrib
             zoom = (float)Math.Sqrt(m[0] * m[0] + m[1] * m[1]);
         }
         float scroll = Scroll;
-        Panel.Paint(graphics, Body, Owner.View, ref scroll, hover, zoom);
+        Panel.Paint(graphics, Body, Owner.View with { Frame = FrameOf(Owner) }, ref scroll, hover, zoom);
+        RenderGrips(graphics, names: zoom >= ReviewPanel.DetailZoom);
         if (reveal && !Panel.Summary)
         {
             reveal = false;
@@ -97,6 +124,56 @@ public sealed class ReviewAttributes(ReviewComponent owner) : GH_ComponentAttrib
             }
         }
         Scroll = scroll;
+    }
+
+    /// <summary>
+    /// The state GH's capsule would show, for the card's border: an error or warning (with its message, shown in the
+    /// card), selected, and faded when the component is disabled; and whether its preview is off.
+    /// </summary>
+    public static ReviewPanel.Frame FrameOf(ReviewComponent c)
+    {
+        var level = c.RuntimeMessageLevel;
+        bool message = level is GH_RuntimeMessageLevel.Warning or GH_RuntimeMessageLevel.Error;
+        bool selected = c.Attributes?.Selected == true;
+        var border = level == GH_RuntimeMessageLevel.Error ? GH_Skin.palette_error_standard.Fill
+            : level == GH_RuntimeMessageLevel.Warning ? GH_Skin.palette_warning_standard.Fill
+            : selected ? GH_Skin.palette_normal_selected.Fill
+            : Color.Empty;
+        return new ReviewPanel.Frame(
+            border, selected && message ? 3 : selected || message ? 2 : 1, c.Locked,
+            message ? string.Join(" · ", c.RuntimeMessages(level)) : null, level == GH_RuntimeMessageLevel.Error, c.Hidden);
+    }
+
+    /// <summary>
+    /// The grips on the card's edges and, unless zoomed out, the parameter names outside it: right-aligned to the left
+    /// of an input grip, left-aligned to the right of an output grip, sitting just above the grip's line.
+    /// </summary>
+    private void RenderGrips(Graphics g, bool names)
+    {
+        var state = g.Save();
+        try
+        {
+            g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+            g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAlias;
+            using var fill = new SolidBrush(Color.White);
+            using var edge = new Pen(Color.FromArgb(60, 60, 60), 1);
+            using var ink = new SolidBrush(Owner.Locked ? Color.FromArgb(150, 150, 150) : Color.FromArgb(55, 58, 64));
+            var font = NameFont;
+            float height = font.GetHeight(g);
+            foreach (var (p, input) in Owner.Params.Input.Select(p => (p, true)).Concat(Owner.Params.Output.Select(p => (p, false))))
+            {
+                if (p.Attributes is not EdgeParamAttributes a) continue;
+                var at = a.Grip;
+                var dot = new RectangleF(at.X - GripRadius, at.Y - GripRadius, 2 * GripRadius, 2 * GripRadius);
+                g.FillEllipse(fill, dot);
+                g.DrawEllipse(edge, dot);
+                if (!names) continue;
+                float width = g.MeasureString(p.NickName, font).Width;
+                float x = input ? at.X - NameGap - width + 2 : at.X + NameGap - 2;
+                g.DrawString(p.NickName, font, ink, x, at.Y - height - 0.5f);
+            }
+        }
+        finally { g.Restore(state); }
     }
 
     /// <summary>The panel's part under a canvas point, or none when it is zoomed out to its summary.</summary>
@@ -209,7 +286,7 @@ public sealed class ReviewAttributes(ReviewComponent owner) : GH_ComponentAttrib
     }
 
     public override bool IsTooltipRegion(PointF canvasPoint) =>
-        Body.Contains(canvasPoint) ? Panel.HitAt(canvasPoint).Part is Part.Row or Part.Verdict or Part.Select : base.IsTooltipRegion(canvasPoint);
+        Body.Contains(canvasPoint) ? Panel.HitAt(canvasPoint).Part is Part.Row or Part.Verdict or Part.Select or Part.Message : base.IsTooltipRegion(canvasPoint);
 
     public override void SetupTooltip(PointF canvasPoint, GH_TooltipDisplayEventArgs e)
     {
@@ -227,6 +304,10 @@ public sealed class ReviewAttributes(ReviewComponent owner) : GH_ComponentAttrib
                 e.Text = Owner.Stale ? "B is the open document and it changed after this review, so the review and its gate no longer describe it. It clears when the diff is computed again."
                     : review?.Gate is { } gate ? string.Join(Environment.NewLine, gate.Why) : Owner.Verdict.Text;
                 return;
+            case Part.Message:
+                e.Title = Owner.RuntimeMessageLevel.ToString();
+                e.Text = string.Join(Environment.NewLine, Owner.RuntimeMessages(Owner.RuntimeMessageLevel));
+                return;
             case Part.Select:
                 e.Title = "Select in Rhino";
                 e.Text = Owner.BDocument is null ? "B is a file: there is nothing in the document to select." : "Selects the focused row's objects in the open document.";
@@ -234,4 +315,17 @@ public sealed class ReviewAttributes(ReviewComponent owner) : GH_ComponentAttrib
         }
         base.SetupTooltip(canvasPoint, e);
     }
+}
+
+/// <summary>
+/// A Review parameter's attributes: its own bounds cover its name outside the card (tooltip, menu, picking), while its
+/// grip, where wires attach, sits on the card's edge.
+/// </summary>
+public sealed class EdgeParamAttributes(IGH_Param param, IGH_Attributes parent) : GH_LinkedParamAttributes(param, parent)
+{
+    /// <summary>The grip's point on the card's edge, set by the component's layout.</summary>
+    public PointF Grip { get; set; }
+
+    public override PointF InputGrip => Grip;
+    public override PointF OutputGrip => Grip;
 }

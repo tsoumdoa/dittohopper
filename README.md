@@ -26,8 +26,10 @@ components are on Grasshopper's **DittoHopper** tab.
 
 ## Review on the canvas
 
-**Review** is a Grasshopper component whose body is the review panel (see the
-[mock](docs/mocks/v2-gh-panel.html)). Wire Model Diff's Result into it; Scope (what you meant to
+**Review** is a Grasshopper component that is the review panel: a white card on the canvas, with no
+capsule around it, grips on its edges and the parameter names outside (see the
+[mock](docs/mocks/v2-gh-panel.html)). Its border turns green when selected and orange or red with a
+warning or error, whose message shows in the card. Wire Model Diff's Result into it; Scope (what you meant to
 change, overriding Diff Settings' Scope for this review) and Gate (layers that must not change) are
 optional layer patterns. The panel shows:
 

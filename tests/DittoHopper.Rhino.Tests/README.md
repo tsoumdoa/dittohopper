@@ -59,7 +59,8 @@ the user's or machine's name, or on starting a process.
 `ScreenshotTests` writes evidence, not a gate: set `DITTOHOPPER_SCREENSHOTS` to a folder outside the repository and
 Rhino boots with a hidden window instead of none. It opens a generated revision of the design mock, edits it, reviews it
 and draws the Review component with Grasshopper's own canvas (`GH_Canvas.GenerateHiResImageTile`) into PNGs: a focused
-row with its card, chips filtered, the Unchanged tab, the minimum size, the zoomed-out summary and a stale review. It
+row with its card, chips filtered, the Unchanged tab, the minimum size, the zoomed-out summary, selected, a warning
+(two results), a stale review, and the input names alone with the card off screen (they must still draw). It
 also captures the Perspective view once, with Diff Preview's colours and the Review's focused row drawn by a test
 conduit (a headless Grasshopper runs no preview). Capture once per run: a second capture crashed Rhino. The windowed
 test host can hang on shutdown; stop it (only that `testhost`, by its PID) once the run has passed.

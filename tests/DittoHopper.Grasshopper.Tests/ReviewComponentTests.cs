@@ -301,6 +301,15 @@ public sealed class ReviewComponentTests(RhinoHost host, ITestOutputHelper outpu
         Assert.All(d.Review.Params.Input, p => Assert.True(p.Attributes.Bounds.Right <= body.Left + 1));
         Assert.All(d.Review.Params.Output, p => Assert.True(p.Attributes.Bounds.Left >= body.Right - 1));
         Assert.True(d.Review.Params.Input[2].Attributes.Bounds.Bottom < body.Top + 120);
+        // No capsule: the card is the component. Grips sit on its edges, where wires attach; the names' boxes outside.
+        Assert.Equal(body, attributes.Bounds);
+        Assert.All(d.Review.Params.Input, p => Assert.Equal(body.Left, p.Attributes.InputGrip.X));
+        Assert.All(d.Review.Params.Output, p => Assert.Equal(body.Right, p.Attributes.OutputGrip.X));
+        Assert.All(d.Review.Params.Input.Concat(d.Review.Params.Output), p =>
+            Assert.InRange((p.Attributes is EdgeParamAttributes e ? e.Grip : default).Y, body.Top + 30, body.Top + 120));
+        Assert.True(attributes.Extent.Left < body.Left && attributes.Extent.Right > body.Right);
+        Assert.True(attributes.IsPickRegion(new PointF(attributes.Extent.Left + 2, d.Review.Params.Input[0].Attributes.InputGrip.Y)));
+        Assert.False(attributes.AllowMessageBalloon);
 
         List<ReviewPanel.Hit> Paint(float zoom)
         {

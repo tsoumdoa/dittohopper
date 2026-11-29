@@ -17,7 +17,7 @@ public sealed class ReviewPanel
     /// <summary>Below this canvas zoom the panel draws only its verdict, counts and progress.</summary>
     public const float DetailZoom = 0.6f;
 
-    public enum Part { None, Chip, Tab, Tick, Row, Zoom, Select, TickButton, Prev, Next, Thumb, Track, Grip, Verdict }
+    public enum Part { None, Chip, Tab, Tick, Row, Zoom, Select, TickButton, Prev, Next, Thumb, Track, Grip, Verdict, Message }
 
     /// <summary>
     /// A clickable part: a chip's <see cref="RowFilter"/> or a tab's <see cref="ReviewTab"/> as <see cref="Index"/>; for a
@@ -30,7 +30,21 @@ public sealed class ReviewPanel
     /// <param name="Source">"A.3dm → this document"; empty without a result.</param>
     /// <param name="CanSelect">B is the open document, so Select in Rhino can act.</param>
     /// <param name="Revision">The component's <see cref="ReviewComponent.PanelRevision"/>.</param>
-    public sealed record View(Review? Review, ReviewChecklist Checklist, Verdict Verdict, string Source, bool CanSelect, string? Status, int Revision);
+    public sealed record View(Review? Review, ReviewChecklist Checklist, Verdict Verdict, string Source, bool CanSelect, string? Status, int Revision)
+    {
+        /// <summary>The component's state for the card's border and message strip.</summary>
+        public Frame Frame { get; init; }
+    }
+
+    /// <summary>
+    /// The state GH's capsule would show, now on the card: the border's colour (empty: neutral) and width, a faded
+    /// card for a disabled component, the warning or error message (a one-line strip under the header), and a quiet
+    /// note when the component's preview is off.
+    /// </summary>
+    public readonly record struct Frame(Color Border, float Width, bool Faded, string? Message, bool Error, bool PreviewOff);
+
+    private static readonly Color Edge = Rgb(0xb4, 0xb8, 0xbf), WarnBack = Rgb(0xff, 0xf1, 0xdb), WarnInk = Rgb(0x8a, 0x4b, 0x08);
+    private static readonly Color ErrorBack = Rgb(0xfd, 0xe4, 0xe1), ErrorInk = Rgb(0x9b, 0x2c, 0x2c);
 
     // The mock's palette.
     public static readonly Color Paper = Rgb(0xfb, 0xfb, 0xfa), Ink = Rgb(0x1f, 0x23, 0x28), Muted = Rgb(0x6b, 0x72, 0x80), Line = Rgb(0xd9, 0xdc, 0xe1);
@@ -40,7 +54,6 @@ public sealed class ReviewPanel
     private static readonly Color TickBorder = Rgb(0x9a, 0xa0, 0xa8), FlagBack = Rgb(0xfd, 0xec, 0xd3), FlagInk = Rgb(0x8a, 0x4b, 0x08);
     private static readonly Color CardBorder = Rgb(0xf0, 0xd9, 0xae), CardBack = Rgb(0xff, 0xfa, 0xf0), From = Rgb(0x9b, 0x2c, 0x2c), To = Rgb(0x1d, 0x6b, 0x3f);
     private static readonly Color ButtonBorder = Rgb(0xd8, 0xc5, 0x9e), Soft = Rgb(0xee, 0xf0, 0xf3), Track = Rgb(0xe5, 0xe7, 0xeb), Thumb = Rgb(0xc4, 0xc8, 0xce);
-    private static readonly Color Frame = Rgb(0x8f, 0x8f, 0x8f);
 
     private static readonly Font Title = Make(12, FontStyle.Bold), Text11 = Make(11), Small = Make(10), Tiny = Make(9.5f), Caps = Make(9.5f, FontStyle.Bold);
     private static readonly Font Name = Make(11.5f, FontStyle.Bold), DescFont = Make(10.5f), Strike = Make(10.5f, FontStyle.Strikeout);
@@ -130,11 +143,25 @@ public sealed class ReviewPanel
             // Unhinted text measures the same at every zoom, so the layout and the hit regions don't shift.
             g.TextRenderingHint = TextRenderingHint.AntiAlias;
             g.InterpolationMode = InterpolationMode.HighQualityBicubic;
-            using (var path = Round(body, 4)) using (var fill = new SolidBrush(Paper)) using (var pen = new Pen(Frame, 1)) { g.FillPath(fill, path); g.DrawPath(pen, path); }
-            g.SetClip(body, CombineMode.Intersect);
+            var frame = c.Frame;
+            // A faint shadow, so the card sits on the canvas without a frame around it.
+            using (var shadow = Round(new RectangleF(body.X + 0.5f, body.Y + 2, body.Width, body.Height), 6))
+            using (var soft = new SolidBrush(Color.FromArgb(28, 0, 0, 0)))
+                g.FillPath(soft, shadow);
+            using (var path = Round(body, 6)) using (var fill = new SolidBrush(Paper)) g.FillPath(fill, path);
+            var inner = g.Save();
+            using (var clip = Round(body, 6)) g.SetClip(clip, CombineMode.Intersect);
             Summary = zoom < DetailZoom;
             if (Summary) PaintSummary(g, body, c);
             else PaintFull(g, body, c, ref scroll, hover);
+            if (frame.Faded)
+                using (var veil = new SolidBrush(Color.FromArgb(150, Paper))) g.FillRectangle(veil, body);
+            g.Restore(inner);
+            // The border last, over everything: thin and neutral, or the state's colour.
+            float bw = Math.Max(1, frame.Width);
+            using (var path = Round(RectangleF.Inflate(body, -bw / 2 + 0.5f, -bw / 2 + 0.5f), 6))
+            using (var pen = new Pen(frame.Border.IsEmpty ? Edge : frame.Border, bw))
+                g.DrawPath(pen, path);
         }
         finally { g.Restore(state); }
     }
@@ -178,6 +205,11 @@ public sealed class ReviewPanel
         g.DrawImage(mark, new RectangleF(x + 10, y, 16, 16));
         Draw(g, "Review", Title, Ink, x + 32, y);
         float titleRight = x + 32 + Width(g, "Review", Title) + 12;
+        if (c.Frame.PreviewOff)
+        {
+            Draw(g, "preview off", Tiny, Muted, titleRight - 4, y + 2.5f);
+            titleRight += Width(g, "preview off", Tiny) + 8;
+        }
         if (c.Source.Length > 0) ClipRight(g, c.Source, Small, Muted, right - 10, y + 2, right - 10 - titleRight);
         y += 22;
 
@@ -195,6 +227,14 @@ public sealed class ReviewPanel
             y = Wrapped(g, review.Sentence, Text11, Body, x + 10, y, w - 20, maxLines: 2) + 6;
         else
             y = Wrapped(g, "Connect a Model Diff Result to Result.", Text11, Muted, x + 10, y, w - 20) + 6;
+        if (c.Frame.Message is { } message)
+        {
+            var strip = new RectangleF(x, y, w, 18);
+            Fill(g, c.Frame.Error ? ErrorBack : WarnBack, strip, 0);
+            Clip(g, (c.Frame.Error ? "Error: " : "Warning: ") + message, Small, c.Frame.Error ? ErrorInk : WarnInk, x + 10, y + 3, w - 20);
+            Hits.Add(new Hit(Part.Message, strip, 0));
+            y += 18;
+        }
         Rule(g, x, right, y);
 
         // Filter chips.
