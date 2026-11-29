@@ -45,7 +45,8 @@ optional layer patterns. The panel shows:
 - **n of m ticked**, and ▲ ▼ for the previous and next row.
 
 Tick a row once you've checked it. Ticks are saved in the `.gh` file, and a tick clears by itself
-when that change becomes a different one on a later solve. Drag the bottom-right corner to resize
+when that change becomes a different one on a later solve (an object edited again, moved further). A
+new Scope keeps them. Drag the bottom-right corner to resize
 the panel; the mouse wheel zooms the canvas, so the list scrolls with its scrollbar and ▲ ▼. Zoomed
 out below 60 %, the panel shows just the verdict, the counts and the progress.
 
@@ -76,8 +77,8 @@ never Model Diff.
 | Stamp IDs | Objects, Key, Run | Objects | Writes a `diff:uid` into objects that lack one, once per press of a Button on Run. The only component that changes the model |
 
 Layer patterns: `Structure::*` is every layer under `Structure` (not `Structure` itself); `*` matches any
-text, `::` included; `?` one character; case is ignored. Several patterns, one per item or separated by
-commas, match when any of them does.
+text, `::` included; `?` one character; case is ignored. Several patterns, one per item, match when any of them
+does; a comma is part of a layer name.
 
 **Try it:** two Snapshots (one with Source set to the last revision's `.3dm`, one with Source
 empty for the open document) into Model Diff A and B, then Review and Diff Preview on Result. Give

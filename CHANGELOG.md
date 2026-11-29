@@ -36,6 +36,13 @@
 - Kept from v1a: Core's `Review` presentation model (groups, rows, chips, cards, unchanged layers), the gate,
   `Vocabulary`, `DiffIndex`, `Describe` and `LayerPatterns` in Core; `DiffRun`, `DiffScene` and `DocumentChanges`
   in `DittoHopper.Rhino`; Snapshot's live cache keyed by the document change count. New: Core's `ReviewChecklist`
-  (ticks, chips, focus, Ok), and scope and layer patterns may list several globs separated by commas.
+  (ticks, chips, focus, Ok); `DiffSettings.ScopeGlobs`, several scope patterns (Review's Scope list, one per item).
+- Review fixes before release: ticks acknowledge each object (or event) with a fingerprint of structured snapshot
+  values, so an added object edited in place clears its tick and a Scope that splits a row keeps it; a True Ok held
+  back expires by itself when live B changes or closes, and on load; one result per Review; a click on a row painted
+  before a new result is ignored; corrupt saved state loads as defaults; an empty Result clears the verdict and
+  preview; no preview while the preview is off; the panel's layout is cached and only visible rows are drawn. Row
+  descriptions leave out the layer (it has its own column), and a shape edit reads "12 of 24 control points moved
+  700 mm in Z" (`GeometryChange.Summary`; the card keeps the per-point list). The library version reads 0.2.0-beta.2.
 - Privacy: a plain test checks that the shipped assemblies reference no networking, never read the user's or
   machine's name and start no process. The README says DittoHopper works offline with no telemetry.
