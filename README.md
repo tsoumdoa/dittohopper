@@ -2,9 +2,9 @@
 
 # DittoHopper
 
-DittoHopper is an MIT open-source plug-in for Rhino 8 that compares two Rhino models and shows
-what changed, and just as clearly what did not. Review in Rhino with the `DittoReview` command,
-its panel and a viewport overlay; automate diffs and QA gates with the Grasshopper components.
+DittoHopper is an MIT open-source Grasshopper plug-in for Rhino 8 that compares two Rhino models
+and shows what changed, and just as clearly what did not. Review the changes in the **Review**
+component's panel, right on the canvas; automate diffs and QA gates with the other components.
 
 - **Incoming file:** "What did the consultant actually change between rev B and rev C?"
 - **Self-check:** "I meant to change only `Facade::*`. Did I touch anything else?"
@@ -21,45 +21,46 @@ nudge, objects dropped on `Default`, a select-all edit) are flagged first.
 Rhino 8.20 or later on Windows, running .NET 8 (use Rhino's `SetDotNetRuntime` command if
 needed). macOS, Rhino 7 and .NET Framework are not supported yet.
 
-Drop the `.yak` file onto a Rhino window, accept the installation, and restart Rhino. One package
-holds both plug-ins: the `DittoReview` command and its panel in Rhino, and the components on
-Grasshopper's **DittoHopper** tab.
+Drop the `.yak` file onto a Rhino window, accept the installation, and restart Rhino. The
+components are on Grasshopper's **DittoHopper** tab.
 
-## Review in Rhino
+## Review on the canvas
 
-Run **`DittoReview`**. By default it compares the open document (B) with its last save (A): "what
-did I change this session?". Its options make A another `.3dm` file (`A=File`), and B a file too
-(`B=File`) for an incoming revision. The **DittoHopper Review** panel opens with:
+**Review** is a Grasshopper component whose body is the review panel (see the
+[mock](docs/mocks/v2-gh-panel.html)). Wire Model Diff's Result into it; Scope (what you meant to
+change, overriding Diff Settings' Scope for this review) and Gate (layers that must not change) are
+optional layer patterns. The panel shows:
 
-- **A → B** with units and tolerance; **Scope**, what you meant to change (a layer pattern such
-  as `Facade::*`: changes outside it are flagged, and the summary counts them); **Gate**, layers
-  that must not change, checked as Assert Unchanged checks them (empty: no gate); the summary
-  sentence; and **Refresh**, which reads A and B again.
-- **Changes**: *Needs a look* (flagged, or outside the scope), then *Table events* (layers,
-  blocks, materials, linetypes, groups), then *In scope* (or *Changes* without a scope). Each row
-  shows its status colour, what changed, its flags and how its objects were matched.
+- **A → B**, the **verdict**: PASS or FAIL with the gate and its first reason (NO GATE without one),
+  and whether Ok is true; then the summary sentence.
+- **Filter chips**: Needs a look, Modified, Added, Removed and Events show or hide their rows; the
+  Unchanged count is beside them.
+- **Changes**: *Needs a look* (flagged, or outside the scope), then *Table events* (layers, blocks,
+  materials, linetypes, groups), then *In scope* (or *Changes* without a scope). Each row has a tick
+  box, its status colour, what changed, its flags and its layer. Click a row to focus it: it opens a
+  card with each property from → to, why it is flagged, how it was matched, and **Zoom to**,
+  **Select in Rhino** (when B is the open document) and **Tick**. Double-click a row to zoom to it.
 - **Unchanged**: per layer, how many objects were checked and found identical, and which of them
   look different only because a layer, block, material or linetype they use changed.
-- The **object card** for the selected row: *Changed* with from → to and why it was flagged, and
-  *Unchanged*, the compared properties that stayed the same. **Zoom to** (`F`), and **Select in
-  Rhino** when B is the open document. `J` and `K` move between rows.
+- **n of m ticked**, and ▲ ▼ for the previous and next row.
 
-The viewport draws the review: added green, removed red, modified amber, blue where only a table
-entry changed, unchanged slate, and A's previous state as a ghost. It always draws what was
-reviewed: when B is the open document its objects are drawn in their status colour (selected ones
-as Rhino draws them); two files are drawn from their snapshots, in the document's units. Selecting
-a row dims everything else; hovering one outlines its objects. The HUD is display only: a card with
-the summary, counts and gate (or a one-line strip, or nothing: the panel's Viewport setting), and
-in Card + tags mode, tags on the rows that need a look and on the selected one, and a ring around
-a change too small to see.
+Tick a row once you've checked it. Ticks are saved in the `.gh` file, and a tick clears by itself
+when that change becomes a different one on a later solve. Drag the bottom-right corner to resize
+the panel; the mouse wheel zooms the canvas, so the list scrolls with its scrollbar and ▲ ▼. Zoomed
+out below 60 %, the panel shows just the verdict, the counts and the progress.
 
-When B is the open document and you edit it, the review is **stale**: the panel and the HUD say
-"Model changed since this review — Refresh", the gate shows as stale instead of a verdict, and
-the document draws itself again with the reviewed state over it. Changing Scope or Gate re-uses
-the reviewed snapshots, so only Refresh clears it. A review draws only in its own document, and
-closing that document closes the review. Closing the panel stops the drawing.
+Outputs: **Changes**, the rows you picked as a result Diff Filter, Diff Preview and Assert Unchanged
+take (the ticked rows, or every row the chips show when none is ticked); **Focus**, the focused
+row's geometry; and **Ok**, true only when the gate passes, every row that needs a look is ticked,
+and the review isn't stale. Use Ok to gate a Bake or a Data Dam.
 
-From Grasshopper, **Open Review** sends a Model Diff result to the same panel.
+The component's viewport preview draws only the focused row: bold in its status colour, with A's
+version as a dashed ghost. Diff Preview still colours everything. There is no text in the viewport.
+
+When B is the open document and you edit it, the review is **stale**: the panel says "Model changed
+since this review" and Ok is false until Model Diff runs on the new model (a live Snapshot does
+that by itself shortly after an edit). Clicking and ticking recompute only the Review component,
+never Model Diff.
 
 ## Components
 
@@ -71,20 +72,28 @@ From Grasshopper, **Open Review** sends a Model Diff result to the same panel.
 | Diff Filter | Result, Kind, Layers | Objects, Info | Changed objects by kind (`placement`/`moved`, `layer`, `color`, `added`, `needs look`, `review`, a detector such as `tiny-nudge`…) and layer; Info says what changed, what didn't and how each was matched |
 | Diff Preview | Result, Ghost A | | Draws the diff: added green, removed red, modified amber, unchanged grey, blue where only a layer, block, material or linetype the object uses changed |
 | Assert Unchanged | Result, Layers | Pass, Why | A QA gate: fails, with reasons, if anything on those layers changed, if a fuzzy pairing there needs review, or if any pattern matches no layer. It sees only what the Snapshots captured, so a Snapshot Layers filter limits it |
+| Review | Result, Scope, Gate | Changes, Focus, Ok | The review panel on the canvas: grouped changes to tick off, a card per change, the gate and Ok (above) |
 | Stamp IDs | Objects, Key, Run | Objects | Writes a `diff:uid` into objects that lack one, once per press of a Button on Run. The only component that changes the model |
-| Open Review | Result | | Opens the result in the Rhino review panel, once per new result |
 
 Layer patterns: `Structure::*` is every layer under `Structure` (not `Structure` itself); `*` matches any
-text, `::` included; `?` one character; case is ignored.
+text, `::` included; `?` one character; case is ignored. Several patterns, one per item or separated by
+commas, match when any of them does.
 
 **Try it:** two Snapshots (one with Source set to the last revision's `.3dm`, one with Source
-empty for the open document) into Model Diff A and B, a Panel on Result, and Diff Preview. Add
-Diff Settings with Scope set to what you meant to change, and the summary says what changed outside it.
+empty for the open document) into Model Diff A and B, then Review and Diff Preview on Result. Give
+Review a Scope (what you meant to change) and a Gate (what must not change), and tick the rows off.
 
 **Limitations:** files are read on Rhino's main thread, so a large model pauses Rhino while it is
 read (in Grasshopper, once per file version). Geometry outputs give a block instance as its
-insertion point; Diff Preview and the review viewport draw the whole block. Review state (ticks,
-intended, sign-off), the Layers matrix and Restore from A come in v1b.
+insertion point; Diff Preview and the Review preview draw the whole block. The Layers matrix,
+"intended" and sign-off, and Restore from A come later.
+
+## Privacy
+
+DittoHopper works fully offline. It sends nothing anywhere, has no telemetry, and reads only the
+models you give it (the `.3dm` files you name, or the open document). It never reads who you are.
+Review ticks are saved only inside your `.gh` file. A test checks the shipped assemblies for
+network access on every commit that touches code.
 
 ## Build
 
@@ -103,10 +112,9 @@ tests every commit that touches code.
 
 | Path | What it is |
 | --- | --- |
-| `src/DittoHopper.Core` | The diff engine: matching, comparing, change sets, detectors; and the review's words (rows, cards, gate) for every shell. No Rhino types |
-| `src/DittoHopper.Rhino` | Snapshots `.3dm` files and documents; geometry deviation and topology; the shared viewport drawing; the hand-off from Grasshopper to the panel |
-| `src/DittoHopper.Grasshopper` | The Grasshopper components (`.gha`) |
-| `src/DittoHopper.PlugIn` | The Rhino plug-in (`DittoHopper.rhp`): the command, the review panel and the viewport HUD |
+| `src/DittoHopper.Core` | The diff engine: matching, comparing, change sets, detectors; and the review's words (rows, cards, gate) and checklist (ticks, chips, Ok). No Rhino types |
+| `src/DittoHopper.Rhino` | Snapshots `.3dm` files and documents; geometry deviation and topology; the viewport drawing; the document change counter |
+| `src/DittoHopper.Grasshopper` | The Grasshopper components (`.gha`), the Review panel included |
 | `tests/` | Unit tests, plus fixture tests that generate `.3dm` pairs at run time |
 | `docs/design.md` | The design spec |
 

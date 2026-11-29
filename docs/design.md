@@ -9,7 +9,8 @@ DittoHopper compares two Rhino models and shows what changed, and just as clearl
 - **Start here:** build the UI-free diff core first (Architecture through Geometry below), tested against fixture file pairs. Then build the Grasshopper components on top.
 - **Settled:** items under Decisions were agreed with the owner. Don't reopen them without asking.
 - **Unsettled:** nothing is open right now. Items marked proposed are suggestions and can still change.
-- **Mocks:** seven interactive HTML mocks from the design session are listed under Sources. They show the intended look; this doc is the spec.
+- **Mocks:** the interactive HTML mocks are listed under Sources. They show the intended look; this doc is the spec. The current UI is [v2-gh-panel.html](mocks/v2-gh-panel.html).
+- **Direction (2026-11-29):** Grasshopper first. The v1a Rhino plug-in and viewport HUD were tried and dropped; the review panel is the Review component on the GH canvas (see Decisions).
 - **Terms:** A is the baseline model, B the later one. A *pair* is one A object matched to one B object. *Added* exists only in B, *removed* only in A.
 
 ## Purpose and goals
@@ -29,16 +30,16 @@ Goals:
 4. Make matching explainable. Every pair records how it was matched and how confident that is.
 5. Give the same inputs the same result every time, so a diff can be signed off and re-checked.
 
-Non-goals for v0 and v1:
+Non-goals for v0 to v2:
 
-- Merging two models. A per-change "Restore from A" action is in scope for v1.
+- Merging two models. A per-change "Restore from A" action is in scope later.
 - Writing to either model unless the user explicitly asks (Stamp IDs, Restore from A). The diff itself is read-only.
 
 ## Architecture
 
-Build one UI-free diff core (a plain .NET 8 library with no Rhino types; a separate Rhino adapter snapshots models into it) and put three thin shells on it. Grasshopper is the right first shell, but it is a poor place to review 300 changes, so it can't be the only one.
+Build one UI-free diff core (a plain .NET 8 library with no Rhino types; a separate Rhino adapter snapshots models into it) and put thin shells on it. Grasshopper is the shell: its components automate the diff, and the Review component's panel on the canvas is where people review the changes.
 
-*Architecture: inputs (two .3dm files / active doc vs last save / snapshot history) -> Diff core [Snapshot -> Match tables -> Match objects -> Compare -> Group + flag] -> DiffResult -> shells: Grasshopper components (v0), Rhino panel + conduit (v1), Headless on Rhino.Compute (later).*
+*Architecture: inputs (two .3dm files / active doc vs last save / snapshot history) -> Diff core [Snapshot -> Match tables -> Match objects -> Compare -> Group + flag] -> DiffResult -> shells: Grasshopper components (v0), the Review component's panel on the GH canvas (v2), Headless on Rhino.Compute (later).*
 
 Any two inputs can be A and B. The core's result is plain data, so every shell shows the same answer.
 
@@ -47,15 +48,11 @@ Any two inputs can be A and B. The core's result is plain data, so every shell s
 | Shell | Phase | Who it serves | What it does |
 | --- | --- | --- | --- |
 | Grasshopper components | v0 | Computational designers | Automate diffs, filter results, run QA gates, bake, export reports |
-| Rhino plug-in: `DittoReview` command, review panel, viewport HUD | v1 | Modelers, PMs, reviewers | Browse, zoom to, review and sign off. No GH needed |
+| Review component: the review panel on the GH canvas | v2 | Modelers, PMs, reviewers | Browse, zoom to, tick off and gate on the review |
+| ~~Rhino plug-in: `DittoReview` command, docked panel, viewport HUD~~ | ~~v1a~~ | | Tried and dropped (2026-11-29), see Decisions |
 | Headless (Rhino.Compute) | Later | Teams, CI | Diff on every save, or in CI on each commit |
 
-**Packaging (decided 2026-11-28):** from v1, DittoHopper is mainly a Rhino plug-in. One Yak package ships two plug-ins on the same core:
-
-- `DittoHopper.rhp` holds the `DittoReview` command, the review panel and the viewport HUD. Most people review here.
-- `DittoHopper.gha` holds the Grasshopper components, which are for automation and QA gates. Open Review hands a result to the `.rhp`'s panel.
-
-The shared assemblies sit in one package folder, so both plug-ins load the same copy.
+**Packaging (decided 2026-11-29, replacing 2026-11-28's two plug-ins):** one Yak package, `dittohopper`, with one plug-in: `DittoHopper.Grasshopper.gha`, with the shared `DittoHopper.Core.dll` and `DittoHopper.Rhino.dll` beside it. There is no `.rhp`.
 
 **Why GH fits:** computational designers already work there. The diff is data, so added and moved objects feed filters, tags, bakes and reports. Rule-based QA ("fail if anything on `Structure::*` changed") falls out naturally. GH is also the fastest way to iterate on the matching logic.
 
@@ -211,7 +208,7 @@ Rule: a set needs a look when it is not yet marked intended, and it is either fl
 
 ## UX
 
-The output people want is a sentence like "Outside `Facade::*`, only 28 objects changed, in 3 sets", not 300 rows. The review UI gets there in three levels of detail: matrix → change sets → one object. Both surfaces (GH and the Rhino panel) use the same colors and the same evidence badges.
+The output people want is a sentence like "Outside `Facade::*`, only 28 objects changed, in 3 sets", not 300 rows. The review UI gets there in three levels of detail: matrix → change sets → one object. Every surface (the GH components and the Review panel) uses the same colors and the same evidence badges.
 
 **Colors:** added = green, removed = red (shown as a ghost), modified = amber, table events = blue, unchanged = grey.
 
@@ -227,28 +224,24 @@ The output people want is a sentence like "Outside `Facade::*`, only 28 objects 
 
 **Layer flow view.** A Sankey with A layers on the left and B layers on the right. Objects that stayed are faint bands; moves stand out; an unexpected move into `Default` is in the warning color. Untouched layers are collapsed. Clicking a band selects those objects in Rhino.
 
-**Viewport (Rhino panel, v1):**
+**Viewport (later; the Rhino panel that was to carry these was dropped):**
 
 - Color modes: *Status* (default), *By property* (one color per changed property), *Layer from → to* (fill = new layer color, halo = old layer color).
 - Layout modes: Overlay, Side by side, Swipe, Changes only. A's previous state can show as a ghost.
 - Unchanged objects draw in a dark slate (`#374151`): it must stay readable against Rhino's default grey background and against white.
 
-**Viewport HUD (v1, see [v1-review.html](mocks/v1-review.html)).** A `DisplayConduit` draws in 2D over the view. It is display-only, so every action lives in the panel.
+**No viewport HUD (decided 2026-11-29).** The v1a HUD (card, tags, nudge rings, strip; [v1-review.html](mocks/v1-review.html), superseded) was dropped with the plug-in. Words appear only in the panel; the viewport shows geometry: Diff Preview's colours, and the Review component's focused row.
 
-- **Card (default, with tags):** A → B with units and tolerance; the summary sentence; counts as chips (needs a look, modified, added, removed, table events, unchanged); the gate result; review progress.
-- **Tags:** leader labels on each "needs a look" object and on the selected row. They follow the objects as the view orbits. A change too small to see (a tiny nudge) gets a ring.
-- **Strip:** one line of counts at the bottom, for small screens. The HUD can also be turned off.
+**Review component (v2, see [v2-gh-panel.html](mocks/v2-gh-panel.html)).** A Grasshopper component on the DittoHopper tab (Review panel, beside Diff Filter, Diff Preview and Assert Unchanged) whose body is the review panel. Inputs on the left, outputs on the right.
 
-**Review panel behavior:**
-
-- **Header:** A → B (each side is a file, or the document live or as last saved), Scope, Gate, and the summary sentence.
-- **Tabs:** Changes, Layers (the matrix) and Unchanged. Unchanged lists what was checked and found identical, per layer, so a quiet result can be trusted.
-- Changes are grouped as *Needs a look*, then *Table events*, then *In scope* (or *Changes* when no scope is set).
-- Hovering a row highlights its objects; selecting a row dims everything else and shows the object card.
-- Causes first, objects second. Table events sit at the top and expand to their objects.
-- Review is a to-do list. Rows can be ticked off, and that state is saved with the DiffResult, so a team can sign off "v12 → v13".
-- Confidence is always visible as a badge. Fuzzy pairs get an Unlink button.
-- Keyboard: J and K move to the next and previous row; Space marks it reviewed.
+- **Inputs:** *Result* (Model Diff's); *Scope*, optional layer globs, "I meant to change", which overrides Diff Settings' Scope for this review only (the component diffs the same snapshots again; Model Diff is not recomputed); *Gate*, optional layer globs that must not change, checked as Assert Unchanged checks them. A glob list item may hold several patterns separated by commas.
+- **Outputs:** *Changes*, the picked rows as a result holding only their change sets and table events: the ticked rows, or every row the chips show when none is ticked (Diff Filter, Diff Preview and Assert Unchanged take it). *Focus*, the focused row's geometry (B's, or A's for removed objects). *Ok*, true only when the gate passes (no gate is no failure), every *Needs a look* row is ticked, and the review isn't stale.
+- **Panel:** the logo, title and A → B; the verdict line (PASS / FAIL / NO GATE / STALE badge, the gate and its first reason, and Ok in words); the summary sentence; filter chips (Needs a look, Modified, Added, Removed, Events toggle rows; Unchanged shows its count); tabs Changes and Unchanged (identical objects per layer). Rows are grouped *Needs a look*, *Table events*, *In scope* (or *Changes*); causes first, objects second. Each row has a tick box, a stripe in its kind's colour, its name, a description of at most two lines, flags and its layer. The focused row expands into a card: each property from → to, why it is flagged, "Matched by", and Zoom to, Select in Rhino and Tick/Untick. The footer shows "n of m ticked" with a bar, and ▲ ▼ for the previous and next visible row.
+- **Interaction:** click a row to focus it, double-click to zoom to it. The mouse wheel zooms the canvas, so the list scrolls with its own scrollbar and ▲ ▼. Resize by dragging the bottom-right grip (default about 520 × 560 overall, minimum about 380 × 350); the size is saved. Hit regions are in canvas units, so clicks land at any canvas zoom. Below 60 % canvas zoom the panel draws only the verdict, counts and ticked progress. A click or tick expires only this component.
+- **Ticks:** saved in the .gh file with the size, chips, tab and focus. A tick is a row's identity (a table event's id; for a change set, its kind, property and objects) plus a fingerprint of the change (status, description, objects, from → to, the geometry verdict): it means "I checked this exact change". It clears when the same row's change becomes a different one, and is dropped when the row is gone. A new Scope or Gate keeps the ticks. The logic is Core's `ReviewChecklist`, unit tested.
+- **Viewport:** the component's preview (it follows the preview toggle) draws only the focused row: bold in its kind's colour, and its A version as a thin dashed ghost. Diff Preview still colours everything.
+- **Zoom to** zooms the active view to the focused row. **Select in Rhino** works only when B is the open document (live); otherwise it says B is a file.
+- **Stale:** when B is the open document and it changes after the review (`DocumentChanges`), the verdict line says "Model changed since this review" and Ok is false until a solve with a new diff. A stale review never shows PASS.
 
 **Grasshopper components (v0):**
 
@@ -261,7 +254,7 @@ The output people want is a sentence like "Outside `Facade::*`, only 28 objects 
 | Diff Preview | Result, Ghost A | None (viewport preview) | Status colors |
 | Assert Unchanged | Result, Layers glob | Pass, Why | A QA gate; can run headless |
 | Stamp IDs | Objects, Key | Objects | Opt-in; writes `diff:uid` |
-| Open Review | Result | None | Sends the result to the Rhino panel |
+| Review | Result, Scope, Gate | Changes, Focus, Ok | The review panel on the canvas (v2, above) |
 
 ## Data model
 
@@ -400,11 +393,13 @@ The building blocks are in RhinoCommon. Rigid-transform fitting, sequence diffs 
 | Stamp IDs | Manual only, when the user runs the command or component | Decided |
 | Rhino target | Rhino 8.20+ on .NET 8 only (replaces the earlier net48 + net7 plan) | Decided |
 | Worksessions, linked blocks, referenced files | Not in v1; skipped and noted in the result header | Decided |
-| Object join and split | v0 and v1 report removed + added; v2 links them ("split into 3", "joined from 4") | Decided |
+| Object join and split | Reported as removed + added for now; a later version links them ("split into 3", "joined from 4") | Decided |
 | Restore from A with a missing layer or block | Recreate the layer or block from A, and list what was recreated | Decided |
 | Detector thresholds | Keep the starting values (lone deletion ≤ 3 objects, mass change ≥ 3 layers); tune on real files | Decided |
-| Platform | UI-free core; GH components v0; from v1 mainly a Rhino plug-in (`.rhp`: command, panel, HUD), with the GH components in the same Yak package; headless later | Decided |
-| Viewport HUD | Card + tags by default; Strip and Off as options; display-only | Decided |
+| Platform | UI-free core; GH components v0; ~~from v1 mainly a Rhino plug-in (`.rhp`: command, panel, HUD)~~ superseded 2026-11-29: Grasshopper first, see the next row; headless later | Decided |
+| Grasshopper first (2026-11-29) | The owner tried the v1a Rhino plug-in (PR #9: `DittoReview`, the docked panel, the viewport HUD) and didn't enjoy it. Dropped: the `.rhp`, the HUD, `ReviewHub` and Open Review. The review panel is the Review component on the GH canvas. Supersedes the 2026-11-28 decision that v1 is mainly a Rhino plug-in | Decided |
+| Viewport HUD | ~~Card + tags by default; Strip and Off as options~~ Dropped 2026-11-29: no text or HUD in the viewport | Decided |
+| Privacy | Works fully offline: no network code, no telemetry, never reads who the user is. Review ticks live only in the .gh file. A plain test guards the shipped assemblies | Decided |
 | Object matching | Five-pass cascade, each pair with `matchedBy` and confidence | Proposed |
 | Geometry classification | Six-level ladder, steps 2–5 only on hash-differing pairs | Proposed |
 
@@ -416,15 +411,10 @@ None right now. The owner answered the seven earlier questions on 2026-11-27; th
 
 1. **v0a, core and fixtures.** Snapshot, table diff, matching passes 1–3, property compare, ladder steps 1–3, change sets, JSON output. Gate: the fixture suite passes, and noise is measured on two or three real project revisions.
 2. **v0, Grasshopper.** The components in the UX table, matching passes 4–5, ladder steps 4–5, detectors. Gate: the owner uses it on a real revision and trusts the result.
-3. **v1a, Rhino plug-in.** `DittoHopper.rhp` in the same Yak package. It adds:
-   - the `DittoReview` command: the document vs its last save, or vs a file;
-   - the review panel with the Changes and Unchanged tabs, the object card, and J/K navigation;
-   - the HUD: card, tags, nudge ring and strip;
-   - status colours and the ghost drawn by the plug-in's conduit;
-   - zoom to and select in Rhino;
-   - an Open Review component in GH.
-4. **v1b, review state.** The Layers matrix tab; ticks, "intended" and sign-off saved with the result; Restore from A; the layer flow view; the other viewport modes.
-5. **Later.** Snapshot history sidecar, headless runs on Rhino.Compute or CI, per-face Brep matching, object join and split detection (v2), then worksessions, linked blocks and referenced files.
+3. ~~**v1a, Rhino plug-in.**~~ Built (PR #9), tried by the owner and dropped on 2026-11-29. Its presentation model (Core's `Review`), the gate, `DiffScene` and `DocumentChanges` carried over.
+4. **v2, Review component (0.2.0-beta.2).** The review panel on the GH canvas, as specified under UX: grouped rows, chips, card, ticks saved in the .gh file, Changes / Focus / Ok, the focused row in the viewport, stale detection.
+5. **v2b, review state.** The Layers matrix tab; "intended" and sign-off beyond ticks; Restore from A; the layer flow view; the other viewport modes.
+6. **Later.** Snapshot history sidecar, headless runs on Rhino.Compute or CI, per-face Brep matching, object join and split detection, then worksessions, linked blocks and referenced files.
 
 ## Test plan
 
@@ -459,4 +449,5 @@ Interactive HTML mocks from the design session. Open them in a browser:
 - [p5-props-a.html](mocks/p5-props-a.html): scope, matrix and change sets
 - [p5-props-b.html](mocks/p5-props-b.html): object cards, layer flow, viewport modes, detectors
 - [p6-geometry.html](mocks/p6-geometry.html): geometry ladder and examples
-- [v1-review.html](mocks/v1-review.html): v1 review panel and viewport HUD, using real output from a generated revision (added 2026-11-28; supersedes panel B of p4-ui)
+- [v1-review.html](mocks/v1-review.html): v1 review panel and viewport HUD, using real output from a generated revision (added 2026-11-28; supersedes panel B of p4-ui). **Superseded 2026-11-29** by v2-gh-panel
+- [v2-gh-panel.html](mocks/v2-gh-panel.html): the Review component on the Grasshopper canvas, with the viewport and zoomed-out states (added 2026-11-29; the current UI)

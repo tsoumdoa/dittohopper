@@ -6,8 +6,8 @@ license: MIT
 description: >
   Compare two Rhino models in Grasshopper and see what changed, and just as
   clearly what did not. Each change is reported once, at its root cause; every
-  matched pair says how it was matched. Includes a QA gate for layers that must
-  not change.
+  matched pair says how it was matched. Review the changes in a panel on the
+  canvas and tick them off; a QA gate checks layers that must not change.
 url: https://github.com/tsoumdoa/dittohopper
 icon: icon.png
 keywords:
@@ -17,4 +17,5 @@ keywords:
   - model
   - revision
   - qa
+  - review
   - guid:e59805d1-fcad-4d4f-b916-57b439bf9d91
