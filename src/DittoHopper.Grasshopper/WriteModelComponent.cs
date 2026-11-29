@@ -354,6 +354,8 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
                 AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, $"{name} fails the gate, so nothing is written: {why}");
             foreach (var loss in f.Model.LossesFor(version)) AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, $"{name}: {loss}.");
             if (f.ReadUpstream && Auto.On) AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, $"{name} is read upstream, so it is never written automatically: press Write.");
+            else if (manualOnly.Contains(f.Path) && Auto.On)
+                AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, $"{name}: a write here was interrupted, so it isn't written automatically until you press Write.");
             else if (f.IdentityUnconfirmed && Auto.On)
                 AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, $"{name}: its drive can't confirm file identity, so whether it is read upstream can't be confirmed; it is never written automatically: press Write.");
             if (verify.Contains(f.Path) && f.Plan.Status != FileStatus.NoChange && f.Plan.Status != FileStatus.Error)
@@ -442,8 +444,10 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
         // A drive that can't give a stable file identity (FAT, exFAT, some servers): paths are compared as text instead.
         bool unconfirmed = !PathIdentity.Confirmed(path) || model.SourceFiles.Any(s => !PathIdentity.Confirmed(s));
         var notes = new List<string>();
-        // An earlier write's side files beside the target say it was interrupted: nothing is written until that is resolved.
+        // An earlier write's side files beside the target say it was interrupted: nothing is written until that is resolved,
+        // and after that only by a press of Write (never automatically) until one has written it.
         var leftover = ModelWrite.Interrupted(path);
+        if (leftover is not null) manualOnly.Add(path);
         string? error = leftover is null ? null
             : leftover.Message + (leftover.CanCleanUp ? ". Clean up resolves DittoHopper's own files" : "");
         Model? onDisk = null;
@@ -530,8 +534,15 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
         if (model.OutOfDate) notes.Add("the Model's document changed since this review");
         if (upstream && Auto.On) notes.Add("read upstream: written only when you press Write");
         if (unconfirmed) notes.Add("this drive can't confirm file identity; aliases may not be detected");
+        if (manualOnly.Contains(path) && leftover is null) notes.Add("a write here was interrupted: it is written only when you press Write");
         return new FileEntry(index, model, path, plan, run, review, notes, upstream) { IdentityUnconfirmed = unconfirmed, Leftover = leftover };
     }
+
+    /// <summary>
+    /// Targets that were in an interrupted state, or that Clean up touched: never written by Run or auto-write, only by a
+    /// press of Write (or Run), until one has written them.
+    /// </summary>
+    private readonly HashSet<string> manualOnly = new(PathIdentity.Comparer);
 
     // Per path: the file on disk's own fingerprint, for the version it was taken of.
     private readonly Dictionary<string, (FileVersion Version, Fingerprint Print)> diskPrints = new(StringComparer.OrdinalIgnoreCase);
@@ -629,7 +640,8 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
         }
         if (!Auto.On || !Summary.CanWrite) return;
         // Read upstream, or on a drive where that can't be confirmed: never written automatically.
-        var decision = Auto.Decide([.. Files.Select(f => new AutoCandidate(f.Path, f.Plan.Facts.ModelFingerprint, f.Plan.Key, f.ReadUpstream || f.IdentityUnconfirmed, f.Plan.WillWrite))],
+        var decision = Auto.Decide([.. Files.Select(f => new AutoCandidate(f.Path, f.Plan.Facts.ModelFingerprint, f.Plan.Key,
+            f.ReadUpstream || f.IdentityUnconfirmed || manualOnly.Contains(f.Path), f.Plan.WillWrite))],
             own, SnapshotSource.Clock());
         if (decision.Warning is { } warning)
         {
@@ -727,7 +739,8 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
         var entries = only is null ? Files : [.. Files.Where(f => only.Contains(f.Path, StringComparer.OrdinalIgnoreCase))];
         // A live document's Model that changed since this review (its objects and tables, or a setting the writer writes)
         // is stale now, even if it wasn't when the plan was made.
-        var changed = entries.Where(e => e.Model.OutOfDate || ModelReader.LiveSettingsChanged(e.Model)).ToList();
+        var recaptured = new Dictionary<uint, string>(); // each live document captured and fingerprinted once for this commit
+        var changed = entries.Where(e => e.Model.OutOfDate || ModelReader.LiveSettingsChanged(e.Model, recaptured)).ToList();
         if (changed.Count > 0)
         {
             // A setting changed without an event to count it: count it now, so the live copy is taken again and the next
@@ -767,6 +780,7 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
                 outcomes[r.Path] = $"{r.Message} at {at}";
                 written.Add(r.Path);
                 failureKeys.Remove(r.Path);
+                if (cause != Cause.Auto) manualOnly.Remove(r.Path); // a press (Write or Run) wrote it: automatic writes may resume
                 Auto.Wrote(r.Path, targets[i].Plan.Facts.ModelFingerprint, now, auto: cause is not Cause.Click);
                 verify.Add(r.Path);
                 FilesWritten++;
@@ -803,7 +817,9 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
     public void CleanUp(int index)
     {
         if (index < 0 || index >= Files.Count || Files[index].Leftover is not { CanCleanUp: true }) return;
+        manualOnly.Add(Files[index].Path);
         Say(ModelWrite.CleanUp(Files[index].Path));
+        fromOwnRefresh = true; // the review after a clean up never writes: neither Run nor auto-write acts on it
         ExpireSolution(true);
     }
 

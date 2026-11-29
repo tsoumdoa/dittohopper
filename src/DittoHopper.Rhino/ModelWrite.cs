@@ -29,8 +29,9 @@ public sealed record WriteOutcome(string Path, bool Written, string Message, Fil
 /// <list type="bullet">
 /// <item><c>X.3dm.dittohopper-staging</c>: the new file, before it is renamed into place;</item>
 /// <item><c>X.3dm.dittohopper-original</c>: the file that was there, moved aside while the new one goes in;</item>
-/// <item>an absent target's placeholder: <c>X.3dm</c> itself, holding exactly <see cref="Marker"/> (a file is a placeholder
-/// only when its content is exactly that).</item>
+/// <item>an absent target's placeholder: prepared as <c>X.3dm.dittohopper-placeholder</c> (the marker written and flushed),
+/// then renamed to <c>X.3dm</c> itself, holding exactly <see cref="Marker"/> (a file is a placeholder only when its content
+/// is exactly that, the leaf name compared without case).</item>
 /// </list>
 /// The steps:
 /// <list type="number">
@@ -63,11 +64,11 @@ public static class ModelWrite
     /// <summary>Test hook: each staging file's path, once it is created and before its bytes are written.</summary>
     internal static Action<string>? StagingCreated;
 
-    /// <summary>Test hooks: before the old file's security is copied (with the target); before each journal update (with the state).</summary>
+    /// <summary>Test hook: before the old file's security is copied (with the target).</summary>
     internal static Action<string>? BeforeSecurity;
 
-    /// <summary>Test hook: just after an old file is moved aside (with the target).</summary>
-    internal static Action<string>? AfterAside;
+    /// <summary>Test hooks: just after an old file is moved aside; just before a prepared placeholder is renamed into place (with the target).</summary>
+    internal static Action<string>? AfterAside, BeforeReserve;
 
     /// <summary>The first backup name tried for <paramref name="path"/>: <c>name.bak.3dm</c> beside it.</summary>
     public static string BackupPath(string path) => Path.Combine(Path.GetDirectoryName(path)!, Path.GetFileNameWithoutExtension(path) + ".bak.3dm");
@@ -170,7 +171,7 @@ public static class ModelWrite
         if (outcomes.Any(o => o is not null)) return Stopped(jobs, outcomes);
 
         // Names the write will use: never a target, a planned file, a side file or another backup.
-        var reserved = new HashSet<FileKey>(jobs.SelectMany(j => new[] { j.Path, StagingPath(j.Path), OriginalPath(j.Path) })
+        var reserved = new HashSet<FileKey>(jobs.SelectMany(j => new[] { j.Path, StagingPath(j.Path), OriginalPath(j.Path), PlaceholderPath(j.Path) })
             .Concat(planned ?? []).Select(PathIdentity.Of));
         var attempt = new Attempt();
         var staged = new Staged?[n];
@@ -229,7 +230,11 @@ public static class ModelWrite
                 }
                 catch (Exception ex) when (ex is not Interruption)
                 {
-                    // Commit answers for every failure it knows; this is the last word for one it doesn't.
+                    // Commit answers for every failure it knows; this is the last word for one it doesn't. Whatever it was,
+                    // this row's staging file and placeholder go through the normal path (their handles) before saying where
+                    // things are.
+                    if (!staged[i]!.Published) staged[i]!.Discard();
+                    attempt.Release(jobs[i].Path);
                     outcomes[i] = NotWritten(jobs[i].Path, $"an unexpected error ({ex.Message.TrimEnd('.')}); {Where(jobs[i].Path, staged[i]!, locks[i])}");
                 }
                 if (outcomes[i]!.Written)
@@ -468,17 +473,33 @@ public static class ModelWrite
     /// <summary>Where a write to <paramref name="target"/> moves the file that was there while the new one goes in.</summary>
     public static string OriginalPath(string target) => target + ".dittohopper-original";
 
+    /// <summary>Where a write prepares the placeholder for the absent <paramref name="target"/>, before renaming it into place.</summary>
+    public static string PlaceholderPath(string target) => target + ".dittohopper-placeholder";
+
     /// <summary>The exact content of the placeholder a write reserves the absent <paramref name="target"/> with.</summary>
     public static byte[] Marker(string target) => System.Text.Encoding.UTF8.GetBytes($"DITTOHOPPER-PLACEHOLDER v1\n{Path.GetFileName(target)}\n");
+
+    /// <summary>
+    /// Whether <paramref name="content"/> is exactly the marker for <paramref name="target"/>: the first line exact, the leaf
+    /// name compared without case (Windows names), the line breaks exact, nothing more.
+    /// </summary>
+    public static bool IsMarker(ReadOnlySpan<byte> content, string target)
+    {
+        var marker = Marker(target);
+        if (content.Length != marker.Length) return false;
+        string text = System.Text.Encoding.UTF8.GetString(content), expected = System.Text.Encoding.UTF8.GetString(marker);
+        const string first = "DITTOHOPPER-PLACEHOLDER v1\n";
+        return text.StartsWith(first, StringComparison.Ordinal) && text.EndsWith('\n')
+            && string.Equals(text[first.Length..^1], expected[first.Length..^1], StringComparison.OrdinalIgnoreCase);
+    }
 
     /// <summary>Whether <paramref name="target"/> is a placeholder a write left: its content exactly <see cref="Marker"/>, nothing else.</summary>
     public static bool IsPlaceholder(string target)
     {
         try
         {
-            var marker = Marker(target);
             var info = new FileInfo(target);
-            return info.Exists && info.Length == marker.Length && File.ReadAllBytes(target).AsSpan().SequenceEqual(marker);
+            return info.Exists && info.Length < 4096 && IsMarker(File.ReadAllBytes(target), target);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
@@ -495,10 +516,10 @@ public static class ModelWrite
     /// </summary>
     public static Leftover? Interrupted(string target)
     {
-        string staging = StagingPath(target), original = OriginalPath(target);
+        string staging = StagingPath(target), original = OriginalPath(target), prepared = PlaceholderPath(target);
         bool hasStaging = File.Exists(staging), hasOriginal = File.Exists(original), placeholder = IsPlaceholder(target);
-        bool hasTarget = File.Exists(target);
-        if (!hasStaging && !hasOriginal && !placeholder) return null;
+        bool hasTarget = File.Exists(target), hasPrepared = File.Exists(prepared);
+        if (!hasStaging && !hasOriginal && !placeholder && !hasPrepared) return null;
         var parts = new List<string>();
         bool clean = false;
         if (hasOriginal && !hasTarget)
@@ -513,6 +534,11 @@ public static class ModelWrite
             parts.Add("a previous write was interrupted before writing; this is an empty DittoHopper placeholder");
             clean = true;
         }
+        if (hasPrepared)
+        {
+            parts.Add($"a previous write was interrupted while reserving this name; it left {Path.GetFileName(prepared)} beside it");
+            clean = true;
+        }
         if (hasStaging)
         {
             parts.Add($"a previous write left its staging file, {Path.GetFileName(staging)}, beside it");
@@ -522,26 +548,24 @@ public static class ModelWrite
     }
 
     /// <summary>
-    /// Resolves what an interrupted write left at <paramref name="target"/> that is safe to: deletes its staging file,
-    /// deletes its placeholder (after checking its content is exactly the marker), and, when the target is missing, moves
-    /// the original back without overwriting. It never deletes an original: one beside an existing target is left for the
-    /// user to keep or delete. Says what it did.
+    /// Resolves what an interrupted write left at <paramref name="target"/> that is safe to, and never deletes anything for
+    /// good (coordinator decision): its staging file, its prepared placeholder, and its placeholder (after checking its
+    /// content is exactly the marker) go to the Recycle Bin; where a drive has none, they are left in place, named, for the
+    /// user to remove if theirs to remove. When the target is missing, the original is moved back without overwriting. It
+    /// never removes an original: one beside an existing target is left for the user to keep or delete. Says what it did.
     /// </summary>
     public static string CleanUp(string target)
     {
         var done = new List<string>();
-        string staging = StagingPath(target), original = OriginalPath(target);
-        if (File.Exists(staging))
+        string staging = StagingPath(target), original = OriginalPath(target), prepared = PlaceholderPath(target);
+        void Recycle(string path, string what)
         {
-            using var h = NativeFile.OpenExclusive(staging, out int error);
-            done.Add(!h.IsInvalid && NativeFile.DeleteOnClose(h) == 0 ? "removed the staging file" : $"couldn't remove the staging file (Windows error {error})");
+            if (Recycler(path, out string why)) done.Add($"sent {what} ({Path.GetFileName(path)}) to the Recycle Bin");
+            else done.Add($"left {Path.GetFileName(path)} in place: {why}, so Clean up won't delete it; remove it yourself if it is yours to remove");
         }
-        if (File.Exists(target))
-        {
-            // A placeholder is deleted only through the handle its content was verified by.
-            using var h = NativeFile.OpenExclusive(target, out _);
-            if (!h.IsInvalid && Holds(h, Marker(target))) done.Add(NativeFile.DeleteOnClose(h) == 0 ? "removed the placeholder" : "couldn't remove the placeholder");
-        }
+        if (File.Exists(staging)) Recycle(staging, "the staging file");
+        if (File.Exists(prepared)) Recycle(prepared, "the unfinished placeholder");
+        if (IsPlaceholder(target)) Recycle(target, "the placeholder");
         if (File.Exists(original))
         {
             if (File.Exists(target))
@@ -555,6 +579,11 @@ public static class ModelWrite
         }
         return done.Count == 0 ? "Nothing to clean up." : "Clean up: " + string.Join("; ", done) + ".";
     }
+
+    /// <summary>How Clean up sends a file to the Recycle Bin (<see cref="NativeFile.Recycle"/>); a test can watch it.</summary>
+    internal static RecycleFile Recycler = NativeFile.Recycle;
+
+    internal delegate bool RecycleFile(string path, out string why);
 
     /// <summary>Whether an open file holds exactly <paramref name="content"/>, read through its handle.</summary>
     private static bool Holds(SafeFileHandle h, byte[] content)
@@ -628,16 +657,30 @@ public static class ModelWrite
         /// </summary>
         public string? Reserve(string path)
         {
-            var h = NativeFile.CreateExclusive(path, out int error);
+            // Atomic: the marker is written and flushed in a side file first, then renamed into place (never over a file),
+            // through its handle, which is then held. A crash leaves either that side file or a complete marker.
+            string prepared = PlaceholderPath(path);
+            var h = NativeFile.CreateExclusive(prepared, out int error);
             if (h.IsInvalid)
             {
                 h.Dispose();
-                return File.Exists(path) || Directory.Exists(path) ? "a file appeared there since this review; review again" : $"it couldn't be reserved (Windows error {error})";
+                return $"its placeholder couldn't be prepared (Windows error {error})";
             }
-            placeholders[path] = h;
-            var marker = Marker(path);
-            RandomAccess.Write(h, marker, 0);
-            if (!NativeFile.Flush(h)) return "its placeholder couldn't be flushed to disk";
+            RandomAccess.Write(h, Marker(path), 0);
+            if (!NativeFile.Flush(h))
+            {
+                NativeFile.DeleteNow(h);
+                return "its placeholder couldn't be flushed to disk";
+            }
+            placeholders[path] = h; // held from now on, prepared or in place: an abort deletes it, a crash closes it
+            BeforeReserve?.Invoke(path);
+            int renamed = NativeFile.Rename(h, path);
+            if (renamed != 0)
+            {
+                placeholders.Remove(path);
+                NativeFile.DeleteNow(h);
+                return File.Exists(path) || Directory.Exists(path) ? "a file appeared there since this review; review again" : $"it couldn't be reserved (Windows error {renamed})";
+            }
             return null;
         }
 

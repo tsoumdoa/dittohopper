@@ -60,6 +60,76 @@ public static class NativeFile
         return error;
     }
 
+    /// <summary>
+    /// Sends a file to the Recycle Bin, with no dialog of any kind (no confirmation, progress or error UI). False, with why,
+    /// when its drive has no Recycle Bin (a network share, some removable drives), when the file is too large for the bin
+    /// (Windows would then delete it for good: more than 5% of the drive, the bin's smallest default share), or when
+    /// Windows doesn't recycle it; the file is then left where it is.
+    /// </summary>
+    public static bool Recycle(string path, out string why)
+    {
+        why = "";
+        string full = Path.GetFullPath(path);
+        string root = Path.GetPathRoot(full) ?? "";
+        var info = new RecycleBinInfo { Size = Marshal.SizeOf<RecycleBinInfo>() };
+        bool available = BinAvailable?.Invoke(full) ?? SHQueryRecycleBinW(root, ref info) == 0;
+        if (!available)
+        {
+            why = "its drive has no Recycle Bin";
+            return false;
+        }
+        try
+        {
+            if (new FileInfo(full).Length > new DriveInfo(root).TotalSize / 20)
+            {
+                why = "it is too large for the Recycle Bin";
+                return false;
+            }
+        }
+        catch (Exception ex) when (ex is IOException or ArgumentException or UnauthorizedAccessException)
+        {
+            why = "its size or drive can't be read";
+            return false;
+        }
+        var op = new FileOperation { Function = 3 /* FO_DELETE */, From = full + "\0\0", Flags = 0x4 | 0x10 | 0x40 | 0x200 | 0x400 /* silent, no confirmation, allow undo, no mkdir confirmation, no error UI */ };
+        int result = SHFileOperationW(ref op);
+        if (result != 0 || op.Aborted != 0 || File.Exists(full))
+        {
+            why = $"Windows didn't recycle it (error 0x{result:x})";
+            return false;
+        }
+        return true;
+    }
+
+    /// <summary>Test hook: whether a path's drive has a Recycle Bin (here: none, as on a network share).</summary>
+    internal static Func<string, bool>? BinAvailable;
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct FileOperation
+    {
+        public IntPtr Window;
+        public uint Function;
+        public string From;
+        public string? To;
+        public ushort Flags;
+        public int Aborted;
+        public IntPtr NameMappings;
+        public string? Title;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct RecycleBinInfo
+    {
+        public int Size;
+        public long Bytes, Items;
+    }
+
+    [DllImport("shell32", CharSet = CharSet.Unicode)]
+    private static extern int SHFileOperationW(ref FileOperation operation);
+
+    [DllImport("shell32", CharSet = CharSet.Unicode)]
+    private static extern int SHQueryRecycleBinW(string root, ref RecycleBinInfo info);
+
     /// <summary>Forces what was written through the handle to the disk.</summary>
     public static bool Flush(SafeFileHandle h) => FlushFileBuffers(h);
 

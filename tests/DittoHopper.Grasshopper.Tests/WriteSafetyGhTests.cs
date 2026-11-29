@@ -812,4 +812,95 @@ public sealed class WriteSafetyGhTests(RhinoHost host, ITestOutputHelper output)
             Assert.True(File.Exists(Path.Combine(folder, "b.3dm")), d.Write.Status);
         });
     });
+
+    // ---- Round 6 ----
+
+    /// <summary>
+    /// Round 6, blocker 2 (Sol's exact sequence): a write interrupted after moving the original aside; then Write on every
+    /// change on, Backup off, and Clean up. Clean up puts the original back, its refresh writes nothing, and no later
+    /// solution writes over it automatically: only a press of Write does.
+    /// </summary>
+    [RhinoFact]
+    public void AfterCleanUpNothingIsWrittenAutomatically() => host.Run(() =>
+    {
+        Gh.Load();
+        string folder = Folder("cleanup-auto");
+        string target = Small(folder, "b.3dm", z: 100);
+        byte[] original = File.ReadAllBytes(target);
+        long now = 0;
+        SnapshotSource.Clock = () => now;
+        try
+        {
+            using var d = Build(folder, Small(folder, "a.3dm"), target);
+            ModelWrite.AfterAside = _ => throw new Interruption("Rhino stopped (injected)");
+            try
+            {
+                d.Write.ClickWrite();
+                Assert.Throws<Interruption>(() => Gh.Idle());
+            }
+            finally { ModelWrite.AfterAside = null; }
+            Gh.Set(d.Write.Params.Input[6], new GH_Boolean(false)); // Backup off
+            d.Write.SetAuto(true);
+            Gh.Solve(d.Doc);
+            Assert.NotNull(d.Write.Files[0].Leftover);
+            Assert.Equal(0, d.Write.FilesWritten);
+
+            d.Write.CleanUp(0);
+            Gh.Idle();
+            Assert.Equal(original, File.ReadAllBytes(target)); // the original is back
+            for (int i = 0; i < 4; i++)
+            {
+                now += 10_000;
+                Unrelated(d.Doc);
+                Gh.Solve(d.Doc);
+            }
+            Assert.True(d.Write.Files[0].Plan.WillWrite);
+            Assert.Equal(0, d.Write.FilesWritten);
+            Assert.Equal(original, File.ReadAllBytes(target)); // never written over automatically
+            Assert.Contains(d.Write.RuntimeMessages(GH_RuntimeMessageLevel.Remark), m => m.Contains("isn't written automatically until you press Write"));
+
+            // A press of Write writes it; then automatic writes may resume.
+            d.Write.ClickWrite();
+            Gh.Idle();
+            Assert.Equal(1, d.Write.FilesWritten);
+        }
+        finally { SnapshotSource.Clock = () => System.Environment.TickCount64; }
+    });
+
+    /// <summary>Round 6, item 6: one commit captures and fingerprints a live document once, however many rows come from it.</summary>
+    [RhinoFact]
+    public void OneCommitRecapturesALiveDocumentOnce() => host.Run(() =>
+    {
+        Gh.Load();
+        string folder = Folder("live-once");
+        string source = Path.Combine(folder, "a.3dm");
+        using (var f = File3dm.Read(Small(folder, "base.3dm")))
+        {
+            int other = Model.Layer(f, "Other");
+            f.Objects.AddPoint(new Point3d(5, 5, 5), new ObjectAttributes { LayerIndex = other });
+            Assert.True(f.Write(source, 8));
+        }
+        Live(source, _ =>
+        {
+            using var doc = new GH_Document { Enabled = true, FilePath = Path.Combine(folder, "definition.gh") };
+            var open = Gh.Add<OpenModelComponent>(doc);
+            var walls = Gh.Add<FilterModelComponent>(doc);
+            Gh.Wire(open.Params.Output[0], walls.Params.Input[0]);
+            Gh.Set(walls.Params.Input[1], new GH_String("Walls"));
+            var others = Gh.Add<FilterModelComponent>(doc);
+            Gh.Wire(open.Params.Output[0], others.Params.Input[0]);
+            Gh.Set(others.Params.Input[1], new GH_String("Other"));
+            var write = Gh.Add<WriteModelComponent>(doc);
+            Gh.Wire(walls.Params.Output[0], write.Params.Input[0]);
+            Gh.Wire(others.Params.Output[0], write.Params.Input[0]);
+            Gh.Set(write.Params.Input[1], new GH_String("part-{Index}.3dm"));
+            Gh.Solve(doc);
+            Assert.True(write.Summary.CanWrite, write.Summary.Blocked);
+            int before = ModelReader.Recaptures;
+            write.ClickWrite();
+            Gh.Idle();
+            Assert.Equal(2, write.FilesWritten);
+            Assert.Equal(1, ModelReader.Recaptures - before);
+        });
+    });
 }

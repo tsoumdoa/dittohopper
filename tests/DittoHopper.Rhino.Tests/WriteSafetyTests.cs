@@ -851,7 +851,25 @@ public sealed class WriteSafetyTests(RhinoHost host, ITestOutputHelper output)
 
     // ---- Round 5: the side files are the record ----
 
-    public static IEnumerable<object[]> Steps => [["staged"], ["checked"], ["reserved"], ["aside"], ["published"]];
+    public static IEnumerable<object[]> Steps => [["staged"], ["checked"], ["prepared"], ["reserved"], ["aside"], ["published"]];
+
+    /// <summary>
+    /// Clean up's Recycle Bin, for tests: files "recycled" are moved to a folder of the test's own, so the user's bin isn't
+    /// filled. (The real Recycle Bin is checked once, in <see cref="CleanUpSendsAUsersFileToTheRecycleBin"/>.)
+    /// </summary>
+    private static T WithTestBin<T>(string bin, Func<T> body)
+    {
+        var real = ModelWrite.Recycler;
+        Directory.CreateDirectory(bin);
+        ModelWrite.Recycler = (string path, out string why) =>
+        {
+            why = "";
+            File.Move(path, Path.Combine(bin, Guid.NewGuid().ToString("N") + "-" + Path.GetFileName(path)));
+            return true;
+        };
+        try { return body(); }
+        finally { ModelWrite.Recycler = real; }
+    }
 
     /// <summary>
     /// Round 5 (coordinator decision): an interruption at each step leaves side files whose presence says where it stopped.
@@ -862,7 +880,7 @@ public sealed class WriteSafetyTests(RhinoHost host, ITestOutputHelper output)
     [MemberData(nameof(Steps))]
     public void EachInterruptionLeavesAStateTheNextReviewReads(string step) => host.Run(() =>
     {
-        var (m, target) = Target("state-" + step, exists: step != "reserved");
+        var (m, target) = Target("state-" + step, exists: step is not ("reserved" or "prepared"));
         string folder = Path.GetDirectoryName(target)!;
         var job = new WriteJob(m, target, FileVersion.Of(target));
         void Crash(string _) => throw new Interruption("Rhino stopped (injected)");
@@ -871,6 +889,7 @@ public sealed class WriteSafetyTests(RhinoHost host, ITestOutputHelper output)
         {
             case "staged": Hook(ref ModelWrite.AfterTemp, Crash, () => Assert.Throws<Interruption>(write)); break;
             case "checked": Hook(ref ModelWrite.BeforeLock, Crash, () => Assert.Throws<Interruption>(write)); break;
+            case "prepared": Hook(ref ModelWrite.BeforeReserve, Crash, () => Assert.Throws<Interruption>(write)); break;
             case "reserved": Hook(ref ModelWrite.BeforePublish, Crash, () => Assert.Throws<Interruption>(write)); break;
             case "aside": Hook(ref ModelWrite.AfterAside, Crash, () => Assert.Throws<Interruption>(write)); break;
             case "published": Hook(ref ModelWrite.BeforeBackup, Crash, () => Assert.Throws<Interruption>(write)); break;
@@ -883,7 +902,8 @@ public sealed class WriteSafetyTests(RhinoHost host, ITestOutputHelper output)
         var refused = Assert.Single(ModelWrite.WriteAll([new WriteJob(m, target, FileVersion.Of(target))], backup: false, 8));
         Assert.False(refused.Written);
         Assert.Contains("an earlier write left files here", refused.Message);
-        string result = ModelWrite.CleanUp(target);
+        string bin = Path.Combine(folder, "test-bin");
+        string result = WithTestBin(bin, () => ModelWrite.CleanUp(target));
         output.WriteLine("  " + result);
         switch (step)
         {
@@ -892,6 +912,15 @@ public sealed class WriteSafetyTests(RhinoHost host, ITestOutputHelper output)
                 Assert.True(left.CanCleanUp);
                 Assert.False(File.Exists(staging));
                 Assert.Equal("the file on disk before the write", File.ReadAllText(target));
+                Assert.Null(ModelWrite.Interrupted(target));
+                break;
+            case "prepared":
+                Assert.Contains("while reserving this name", left.Message);
+                Assert.Contains("target.3dm.dittohopper-placeholder", left.Message);
+                Assert.True(left.CanCleanUp);
+                Assert.Contains("to the Recycle Bin", result);
+                Assert.False(File.Exists(ModelWrite.PlaceholderPath(target)));
+                Assert.False(File.Exists(target));
                 Assert.Null(ModelWrite.Interrupted(target));
                 break;
             case "reserved":
@@ -920,6 +949,8 @@ public sealed class WriteSafetyTests(RhinoHost host, ITestOutputHelper output)
                 break;
         }
         Assert.DoesNotContain(Leftovers(folder), f => step != "published" || f != original);
+        // Nothing Clean up removed is destroyed: it is all in the (test's) Recycle Bin.
+        if (step is not ("aside" or "published")) Assert.NotEmpty(Directory.EnumerateFiles(bin));
     });
 
     /// <summary>
@@ -980,7 +1011,11 @@ public sealed class WriteSafetyTests(RhinoHost host, ITestOutputHelper output)
         string ours = Path.Combine(folder, "ours.3dm");
         File.WriteAllBytes(ours, ModelWrite.Marker(ours));
         Assert.True(ModelWrite.IsPlaceholder(ours));
-        Assert.Contains("removed the placeholder", ModelWrite.CleanUp(ours));
+        Assert.Contains("sent the placeholder", WithTestBin(Path.Combine(folder, "test-bin"), () => ModelWrite.CleanUp(ours)));
+        // Round 6, item 4: the leaf name in the marker is compared without case, as Windows names are.
+        string upper = Path.Combine(folder, "Upper.3dm");
+        File.WriteAllBytes(upper, ModelWrite.Marker(Path.Combine(folder, "UPPER.3DM")));
+        Assert.True(ModelWrite.IsPlaceholder(upper));
         Assert.False(File.Exists(ours));
     });
 
@@ -1039,6 +1074,72 @@ public sealed class WriteSafetyTests(RhinoHost host, ITestOutputHelper output)
         var tagged = (SubD)plain.Duplicate();
         tagged.SetUserString("Panel", "P-1");
         Assert.False(ModelFingerprint.Normalised(plain).AsSpan().SequenceEqual(ModelFingerprint.Normalised(tagged)));
+    });
+
+    // ---- Round 6: Clean up never deletes for good ----
+
+    /// <summary>
+    /// Round 6, blocker 1 (Sol's repro) and the coordinator's rule: a user's own file that happens to be named
+    /// <c>X.3dm.dittohopper-staging</c> is sent to the Windows Recycle Bin by Clean up, never destroyed; it is found there,
+    /// by its content, through the user's real bin (and then removed, as this test made it).
+    /// </summary>
+    [RhinoFact]
+    public void CleanUpSendsAUsersFileToTheRecycleBin() => host.Run(() =>
+    {
+        var (_, target) = Target("recycle");
+        string staging = ModelWrite.StagingPath(target);
+        string token = "a user's own file, " + Guid.NewGuid().ToString("N");
+        File.WriteAllText(staging, token);
+        string result = ModelWrite.CleanUp(target);
+        output.WriteLine(result);
+        Assert.Contains("to the Recycle Bin", result);
+        Assert.False(File.Exists(staging));
+        string bin = Path.Combine(Path.GetPathRoot(staging)!, "$Recycle.Bin", System.Security.Principal.WindowsIdentity.GetCurrent().User!.Value);
+        var found = Directory.EnumerateFiles(bin, "$R*").Where(f => { try { return File.ReadAllText(f) == token; } catch (IOException) { return false; } }).ToList();
+        Assert.Single(found);
+        foreach (var f in found)
+        {
+            File.Delete(f);
+            string info = Path.Combine(bin, "$I" + Path.GetFileName(f)[2..]);
+            if (File.Exists(info)) File.Delete(info);
+        }
+        Assert.Equal("the file on disk before the write", File.ReadAllText(target));
+    });
+
+    /// <summary>
+    /// Round 6: where the drive has no Recycle Bin (a network share, say: simulated), Clean up leaves the file in place,
+    /// names it, and tells the user to remove it if theirs to remove.
+    /// </summary>
+    [RhinoFact]
+    public void WithoutARecycleBinCleanUpLeavesTheFile() => host.Run(() =>
+    {
+        var (_, target) = Target("no-bin");
+        string staging = ModelWrite.StagingPath(target);
+        File.WriteAllText(staging, "kept");
+        NativeFile.BinAvailable = _ => false;
+        string result;
+        try { result = ModelWrite.CleanUp(target); }
+        finally { NativeFile.BinAvailable = null; }
+        Assert.Contains("left target.3dm.dittohopper-staging in place: its drive has no Recycle Bin", result);
+        Assert.Contains("remove it yourself if it is yours to remove", result);
+        Assert.Equal("kept", File.ReadAllText(staging));
+    });
+
+    /// <summary>
+    /// Round 6, item 5 (Sol's repro): an unexpected exception (not an I/O one) as a new file is published releases that
+    /// row's placeholder and staging file through the normal path, and ends in an outcome.
+    /// </summary>
+    [RhinoFact]
+    public void AnUnexpectedExceptionAtANewFilesPublishLeavesNothing() => host.Run(() =>
+    {
+        var (m, target) = Target("publish-unexpected", exists: false);
+        IReadOnlyList<WriteOutcome> outcomes = [];
+        Hook(ref ModelWrite.BeforePublish, _ => throw new InvalidOperationException("something unforeseen (injected)"),
+            () => outcomes = ModelWrite.WriteAll([new WriteJob(m, target, null)], backup: false, 8));
+        Assert.False(Assert.Single(outcomes).Written);
+        Assert.False(File.Exists(target), "the placeholder was left behind");
+        Assert.Empty(Leftovers(Path.GetDirectoryName(target)!));
+        Assert.Null(ModelWrite.Interrupted(target));
     });
 
     // ---- Lights and render settings ----

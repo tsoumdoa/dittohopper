@@ -142,6 +142,83 @@ public static class ArchiveNormaliser
         return true;
     }
 
+    /// <summary>
+    /// Clears what varies between an object's serialization and its own round trips (<paramref name="copies"/>), for a
+    /// SubD, whose data holds a runtime counter only its private format can place. Only inside the object's own data chunk
+    /// (the top-level class's <c>TCODE_OPENNURBS_CLASS_DATA</c>): user data chunks stay byte for byte. Inside it, exactly the
+    /// bytes that differ in any copy are cleared, never widened, and so is the CRC of every chunk whose content holds one:
+    /// the chunks are found by parsing the data as nested chunk sequences wherever a region parses exactly as one (every
+    /// byte a chunk header and its stated length, to the region's end); a region that doesn't is opaque, and its own
+    /// bytes are only cleared where they differ. A CRC covers its chunk's content, so a chunk holding a cleared byte has its
+    /// CRC cleared too (a derived value: the content is hashed anyway). When the copies can't be compared (another length,
+    /// no class data), nothing is cleared: the file is rewritten, never wrongly skipped.
+    /// </summary>
+    public static byte[] ClearVolatile(byte[] bytes, IReadOnlyList<byte[]> copies)
+    {
+        if (copies.Count == 0 || copies.Any(c => c.Length != bytes.Length)) return bytes;
+        if (!FindClassData(bytes, out int start, out int length, out bool hasCrc)) return bytes;
+        int contentEnd = start + length - (hasCrc ? 4 : 0);
+        var differs = new SortedSet<int>();
+        for (int i = start; i < start + length; i++)
+            if (copies.Any(c => c[i] != bytes[i])) differs.Add(i);
+        if (differs.Count == 0) return bytes;
+        var result = (byte[])bytes.Clone();
+        foreach (int i in differs) result[i] = 0;
+        // The CRC of every chunk, the class data itself included, whose content holds a cleared byte.
+        var crcs = new List<(int ContentStart, int ContentEnd)>();
+        Chunks(bytes, start, contentEnd, crcs);
+        if (hasCrc) crcs.Add((start, contentEnd));
+        foreach (var (from, to) in crcs)
+            if (differs.GetViewBetween(from, to - 1).Count > 0) result.AsSpan(to, 4).Clear();
+        return result;
+    }
+
+    /// <summary>The top-level class's data chunk: where its content starts, its length (CRC included), and whether it has a CRC.</summary>
+    private static bool FindClassData(byte[] bytes, out int start, out int length, out bool crc)
+    {
+        start = length = 0;
+        crc = false;
+        if (!Header(bytes, 0, out uint tcode, out int classLength) || tcode != ClassChunk) return false;
+        int pos = 12, end = 12 + classLength;
+        while (pos < end && Header(bytes, pos, out uint t, out int l))
+        {
+            if (t == ClassData)
+            {
+                start = pos + 12;
+                length = l;
+                crc = (t & CrcBit) != 0 && l >= 4;
+                return true;
+            }
+            pos += 12 + l;
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// Every chunk with a CRC in [<paramref name="from"/>, <paramref name="to"/>), nested ones included, when the region
+    /// parses exactly as a sequence of chunks; nothing when it doesn't (opaque data).
+    /// </summary>
+    private static void Chunks(byte[] bytes, int from, int to, List<(int ContentStart, int ContentEnd)> crcs)
+    {
+        var found = new List<(int Start, int Length, uint Tcode)>();
+        int pos = from;
+        while (pos < to)
+        {
+            if (!Header(bytes.AsSpan(0, to), pos, out uint tcode, out int length)) return;
+            found.Add((pos + 12, length, tcode));
+            pos += 12 + length;
+        }
+        if (pos != to) return;
+        foreach (var (start, length, tcode) in found)
+        {
+            if ((tcode & ShortBit) != 0) continue;
+            bool crc = (tcode & CrcBit) != 0 && length >= 4;
+            int end = start + length - (crc ? 4 : 0);
+            if (crc) crcs.Add((start, end));
+            Chunks(bytes, start, end, crcs);
+        }
+    }
+
     private static void Append(List<byte> output, ReadOnlySpan<byte> bytes)
     {
         foreach (byte b in bytes) output.Add(b);

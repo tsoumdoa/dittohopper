@@ -226,6 +226,59 @@ public sealed class AuthoringTests
         Assert.NotEqual(ArchiveNormaliser.Normalise(Definition(m1, m2, Guid.Empty), [m2, m1]), ArchiveNormaliser.Normalise(Definition(n1, n2, Guid.Empty), [n2, n1]));
     }
 
+    // ---- Round 6: the SubD mask ----
+
+    /// <summary>
+    /// A serialised object as opennurbs writes a SubD's: a class chunk holding its class id, its geometry data (a nested
+    /// chunk with a runtime counter and a geometry byte beside it, with CRCs), and one piece of user data whose payload holds
+    /// a one-byte counter next to a one-byte user value.
+    /// </summary>
+    private static byte[] SubDLike(byte serial, byte geometry, byte dataCounter, byte userValue)
+    {
+        byte[] Crc(byte[] body) => [.. body, .. BitConverter.GetBytes(Crc32(body))];
+        var inner = Chunk(0x40008000, Crc([1, 2, 3, serial, geometry, 4, 5]));
+        var classData = Chunk(ArchiveNormaliser.ClassData, Crc([.. Chunk(0x40008000, Crc([9, 9])), .. inner]));
+        var header = Crc([.. Guid.Parse("11111111-1111-1111-1111-111111111111").ToByteArray(), .. Guid.Parse("22222222-2222-2222-2222-222222222222").ToByteArray(),
+            .. BitConverter.GetBytes(1), .. new byte[8]]);
+        var userData = Chunk(ArchiveNormaliser.UserData, [0x22, .. Chunk(ArchiveNormaliser.UserDataHeader, header), .. Chunk(0x40008000, Crc([dataCounter, userValue]))]);
+        return Chunk(ArchiveNormaliser.ClassChunk, [.. Chunk(ArchiveNormaliser.ClassId, Crc(new byte[16])), .. classData, .. userData]);
+    }
+
+    private static uint Crc32(byte[] data)
+    {
+        uint crc = 0xFFFFFFFF;
+        foreach (byte b in data)
+        {
+            crc ^= b;
+            for (int k = 0; k < 8; k++) crc = (crc & 1) != 0 ? (crc >> 1) ^ 0xEDB88320 : crc >> 1;
+        }
+        return ~crc;
+    }
+
+    /// <summary>
+    /// Round 6, blocker 3 (Sol's repro): custom user data with a one-byte counter, changed by every copy, next to a one-byte
+    /// user value. Its chunk is never touched by the SubD mask, so editing the value 17 → 42 is seen; and the geometry
+    /// counter alone is cleared, so an object read twice still compares equal.
+    /// </summary>
+    [Fact]
+    public void TheSubDMaskNeverTouchesUserData()
+    {
+        byte[] Clear(byte serial, byte value) => ArchiveNormaliser.ClearVolatile(SubDLike(serial, 7, 3, value),
+            [SubDLike((byte)(serial + 5), 7, 4, value), SubDLike((byte)(serial + 11), 7, 5, value)]);
+        Assert.NotEqual(Clear(20, 17), Clear(20, 42)); // the user value counts
+        // The geometry counter (and the CRCs holding it) is cleared: two reads with different serials compare equal.
+        Assert.Equal(ArchiveNormaliser.ClearVolatile(SubDLike(20, 7, 3, 17), [SubDLike(25, 7, 3, 17), SubDLike(31, 7, 3, 17)]),
+            ArchiveNormaliser.ClearVolatile(SubDLike(40, 7, 3, 17), [SubDLike(45, 7, 3, 17), SubDLike(51, 7, 3, 17)]));
+    }
+
+    /// <summary>Round 6, blocker 3: a geometry byte right beside the volatile counter is never cleared, so an edit to it is seen.</summary>
+    [Fact]
+    public void AGeometryEditBesideTheCounterIsSeen()
+    {
+        byte[] Clear(byte geometry) => ArchiveNormaliser.ClearVolatile(SubDLike(20, geometry, 3, 17), [SubDLike(25, geometry, 3, 17), SubDLike(31, geometry, 3, 17)]);
+        Assert.NotEqual(Clear(7), Clear(8));
+    }
+
     // ---- Paths ----
 
     private static readonly string Gh = Path.Combine(Path.GetTempPath(), "dh-paths", "defs");

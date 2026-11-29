@@ -298,33 +298,23 @@ public static class ModelFingerprint
     }
 
     /// <summary>
-    /// A SubD's data holds a runtime counter, and the CRCs that follow from it, which every read and copy through a file
-    /// changes, at a place only SubD's private format knows. Two round trips of the same SubD (through its own
-    /// serialization, so user data and all stay) differ exactly there: those bytes are cleared, each differing run widened
-    /// to the 4-byte field it starts. Content can't be cleared this way: a SubD and its own round trip hold the same
-    /// content, so an edit is the same in every copy. When the copies can't be compared (another length), nothing is
-    /// cleared: the file is then rewritten, never wrongly skipped.
+    /// A SubD's data holds a runtime counter, and CRCs that follow from it, which every read and copy changes, at a place
+    /// only SubD's private format knows. The SubD is round-tripped twice through its own serialization (user data and all
+    /// stay), and <see cref="ArchiveNormaliser.ClearVolatile"/> clears, only inside its own geometry data chunk, exactly
+    /// the bytes that differ between the copies and the CRCs of the chunks holding them; its user data chunks stay byte
+    /// for byte. An edit is the same in every copy, so it is never cleared. When the copies can't be compared, nothing is.
     /// </summary>
     private static byte[] WithoutSerial(SubD s, byte[] bytes)
     {
-        var differs = new bool[bytes.Length];
+        var copies = new List<byte[]>();
         var copy = s;
         for (int k = 0; k < 2; k++)
         {
             if (global::Rhino.Runtime.CommonObject.FromJSON(copy.ToJSON(Options)) is not SubD next) return bytes;
-            var other = ArchiveNormaliser.Normalise(Data(next.ToJSON(Options)));
-            if (other.Length != bytes.Length) return bytes;
-            for (int i = 0; i < bytes.Length; i++) if (bytes[i] != other[i]) differs[i] = true;
+            copies.Add(ArchiveNormaliser.Normalise(Data(next.ToJSON(Options))));
             copy = next;
         }
-        var result = (byte[])bytes.Clone();
-        for (int i = 0; i < bytes.Length; i++)
-        {
-            if (!differs[i]) continue;
-            if (i == 0 || !differs[i - 1]) result.AsSpan(i, Math.Min(4, bytes.Length - i)).Clear(); // a run starts: its 4-byte field
-            else result[i] = 0;
-        }
-        return result;
+        return ArchiveNormaliser.ClearVolatile(bytes, copies);
     }
 
     /// <summary>The serialised bytes of a <c>ToJSON</c> result (the opennurbs build number beside them is left out).</summary>

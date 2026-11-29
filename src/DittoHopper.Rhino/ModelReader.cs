@@ -146,7 +146,10 @@ public static class ModelReader
     /// text) differ now from the Model's. Write Model checks it just before writing, since not every such change raises an
     /// event <see cref="DocumentChanges"/> can count. False for a file's Model, or a document that is gone (OutOfDate says so).
     /// </summary>
-    public static bool LiveSettingsChanged(Model m)
+    /// <summary>How many times a live document was captured again for this check: for tests.</summary>
+    internal static int Recaptures { get; private set; }
+
+    public static bool LiveSettingsChanged(Model m, IDictionary<uint, string>? recaptured = null)
     {
         // The live source compared with the source as it was captured, never the derived Model (a filtered one is a part of
         // the document) with the whole document: the whole fingerprint of each, recomputed from the document now.
@@ -154,7 +157,13 @@ public static class ModelReader
         {
             if (origin.Document is not uint sn || RhinoDoc.FromRuntimeSerialNumber(sn) is not { } doc) continue; // gone: OutOfDate says so
             if (origin.Captured is not { } captured) return true; // when in doubt, it changed
-            if (FromDocument(doc).Fingerprint.Value != captured.Fingerprint.Value) return true;
+            if (recaptured is null || !recaptured.TryGetValue(sn, out string? now))
+            {
+                Recaptures++;
+                now = FromDocument(doc).Fingerprint.Value;
+                if (recaptured is not null) recaptured[sn] = now;
+            }
+            if (now != captured.Fingerprint.Value) return true;
         }
         return false;
     }
