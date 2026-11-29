@@ -13,7 +13,8 @@ namespace DittoHopper.Rhino.Tests;
 /// </summary>
 internal static class RichModel
 {
-    public static void Build(File3dm f)
+    /// <param name="subd">Include the SubD sample. A SubD can't be confirmed unchanged after a write, so a file holding one is always rewritten.</param>
+    public static void Build(File3dm f, bool subd = true)
     {
         Model.Setup(f);
         f.Settings.ModelRelativeTolerance = 0.02;
@@ -36,7 +37,8 @@ internal static class RichModel
         walls.LinetypeIndex = 0;
         int samples = Model.Layer(f, "Samples");
 
-        Samples.AddAll(f, samples);
+        foreach (var (name, make) in Samples.All)
+            if (subd || name != "subd") Model.Add(f, make(), samples, name);
         var col = Model.Attr(columns, "column", "C-01");
         col.SetUserString("Mark", "C-01");
         col.AddToGroup(group);

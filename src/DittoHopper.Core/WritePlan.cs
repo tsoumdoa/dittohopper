@@ -195,6 +195,9 @@ public sealed class AutoWritePolicy
         return new AutoDecision(write, remarks, null);
     }
 
+    /// <summary>Whether another Run or auto-write of <paramref name="path"/> is within the limit of <see cref="Limit"/> per <see cref="WindowMs"/>.</summary>
+    public bool Allows(string path, long nowMs) => Recent(path, nowMs).Count < Limit;
+
     /// <summary>A write wrote <paramref name="path"/> with <paramref name="fingerprint"/>; <paramref name="auto"/> counts it towards the limit.</summary>
     public void Wrote(string path, string fingerprint, long nowMs, bool auto)
     {

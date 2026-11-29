@@ -73,8 +73,11 @@ public sealed class RhinoSnapshot : IDisposable
 
     internal HashNames Names { get; }
 
-    /// <summary>The snapshot's own copy of a top-level object's geometry, or null. Shared: duplicate it before changing it.</summary>
-    public GeometryBase? GeometryOf(Guid id) => Geometry.TryGetValue(id, out var e) ? e.Geometry : null;
+    /// <summary>A copy of a top-level object's geometry, the caller's to change; null when there is none.</summary>
+    public GeometryBase? GeometryOf(Guid id) => SharedGeometryOf(id)?.Duplicate();
+
+    /// <summary>The snapshot's own geometry of an object (a Model's, for a Model's snapshot): never change it.</summary>
+    internal GeometryBase? SharedGeometryOf(Guid id) => Geometry.TryGetValue(id, out var e) ? e.Geometry : null;
 
     /// <summary>
     /// A view of this snapshot with a narrowed model, such as one filtered to some layers. <paramref name="model"/>
@@ -86,9 +89,9 @@ public sealed class RhinoSnapshot : IDisposable
 
     /// <summary>
     /// A block definition's member geometry, in definition space (empty for a linked or unknown definition). Nested
-    /// instances stay <see cref="InstanceReferenceGeometry"/>. Shared: duplicate it before changing it.
+    /// instances stay <see cref="InstanceReferenceGeometry"/>. Internal: the geometry is shared, never to be changed.
     /// </summary>
-    public IReadOnlyList<GeometryBase> DefinitionGeometry(Guid definitionId)
+    internal IReadOnlyList<GeometryBase> DefinitionGeometry(Guid definitionId)
     {
         ObjectDisposedException.ThrowIf((owner ?? this).disposed, this);
         return definitions.TryGetValue(definitionId, out var members) ? members : [];

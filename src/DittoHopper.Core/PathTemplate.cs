@@ -1,5 +1,6 @@
 using System.Text;
 
+
 namespace DittoHopper.Core;
 
 /// <summary>A path or prefix template that can't be resolved: an unknown token, a missing value, an unclosed brace.</summary>
@@ -60,15 +61,25 @@ public static class PathTemplate
     }
 
     /// <summary>
-    /// A value made safe for a file name: <c>::</c> becomes <c>-</c> (<c>Structure::Columns</c> → <c>Structure-Columns</c>),
-    /// and each of <c>&lt; &gt; : " / \ | ? *</c> and control characters becomes <c>_</c>.
+    /// A token's value as one file name: <c>::</c> becomes <c>-</c> (<c>Structure::Columns</c> → <c>Structure-Columns</c>).
+    /// Anything else that would make it more or less than one file name is an error naming it, never quietly replaced: a
+    /// path separator or another character a file name can't hold (<c>&lt; &gt; : " / \ | ? *</c>, control characters), a
+    /// dot segment (<c>.</c>, <c>..</c>), a trailing dot or space (Windows drops them, so two values would name one file),
+    /// and the reserved device names (CON, NUL, COM1…).
     /// </summary>
     public static string SafeName(string value)
     {
-        var sb = new StringBuilder(value.Replace("::", "-"));
-        for (int i = 0; i < sb.Length; i++)
-            if (sb[i] is '<' or '>' or ':' or '"' or '/' or '\\' or '|' or '?' or '*' || char.IsControl(sb[i])) sb[i] = '_';
-        return sb.ToString();
+        string name = value.Replace("::", "-");
+        void Bad(string why) => throw new TemplateException($"The token value '{value}' {why}, so it can't be a file name: rename it, or use another token.");
+        if (name.Trim().Length == 0) Bad("is blank");
+        if (name is "." or "..") Bad("is a dot segment");
+        if (name.IndexOfAny(['/', '\\']) >= 0) Bad("holds a path separator");
+        if (name.Any(c => c is '<' or '>' or ':' or '"' or '|' or '?' or '*' || char.IsControl(c))) Bad("holds a character a file name can't");
+        if (name.EndsWith('.') || name.EndsWith(' ')) Bad("ends with a dot or a space");
+        string stem = name.Split('.')[0].TrimEnd().ToUpperInvariant();
+        if (stem is "CON" or "PRN" or "AUX" or "NUL" || (stem.Length == 4 && (stem.StartsWith("COM", StringComparison.Ordinal) || stem.StartsWith("LPT", StringComparison.Ordinal)) && char.IsAsciiDigit(stem[3])))
+            Bad("is a reserved device name");
+        return name;
     }
 }
 
@@ -97,7 +108,8 @@ public static class WritePaths
                 throw new TemplateException($"One path for {models.Count} models would write them all to one file: use a token, e.g. out/{{Name}}.3dm.");
             resolved.Add(Full(PathTemplate.Resolve(template, models[i]), ghFolder));
         }
-        var clash = resolved.Select((p, i) => (p, i)).GroupBy(x => x.p, StringComparer.OrdinalIgnoreCase).FirstOrDefault(g => g.Count() > 1);
+        // Compared as Windows names the file: two spellings of one file (a \\?\ prefix, an 8.3 name, a link) are one target.
+        var clash = resolved.Select((p, i) => (p, i)).GroupBy(x => x.p, PathIdentity.Comparer).FirstOrDefault(g => g.Count() > 1);
         if (clash is not null)
             throw new TemplateException($"Models {string.Join(" and ", clash.Select(x => x.i))} would both be written to {clash.Key}.");
         return resolved;
@@ -106,10 +118,16 @@ public static class WritePaths
     /// <summary>Strips blanks and the quotes Explorer's "Copy as path" adds.</summary>
     public static string Clean(string path) => path.Trim().Trim('"').Trim();
 
-    /// <summary>A full path; a relative one against the .gh file's folder. Adds .3dm when there is no extension.</summary>
+    /// <summary>
+    /// The target as Windows names it (<see cref="PathIdentity.Canonical"/>): a relative path against the .gh file's folder;
+    /// a partly qualified one (<c>C:file.3dm</c>, relative to a drive's current folder, or <c>\file.3dm</c>, rooted without a
+    /// drive) is an error, since what it names depends on state outside the definition. Adds .3dm when there is no extension.
+    /// </summary>
     public static string Full(string path, string? ghFolder)
     {
         path = Clean(path);
+        if (Path.IsPathRooted(path) && !Path.IsPathFullyQualified(path))
+            throw new TemplateException($"'{path}' is only partly qualified (a drive without a folder, or a folder without a drive): give a full path, or one relative to this Grasshopper file.");
         if (!Path.IsPathRooted(path))
         {
             if (ghFolder is null)
@@ -127,6 +145,6 @@ public static class WritePaths
         if (Path.GetExtension(path).Length == 0) path += ".3dm";
         else if (!Path.GetExtension(path).Equals(".3dm", StringComparison.OrdinalIgnoreCase))
             throw new TemplateException($"'{Path.GetFileName(path)}' is not a .3dm file name.");
-        return path;
+        return PathIdentity.Canonical(path);
     }
 }

@@ -18,6 +18,15 @@ public sealed class RhinoFactAttribute : FactAttribute
     }
 }
 
+/// <summary>A theory skipped like <see cref="RhinoFactAttribute"/>.</summary>
+public sealed class RhinoTheoryAttribute : TheoryAttribute
+{
+    public RhinoTheoryAttribute()
+    {
+        if (!RhinoHost.Enabled) Skip = "Headless Rhino integration test: set DITTOHOPPER_RHINO_TESTS=1 (see README.md).";
+    }
+}
+
 [CollectionDefinition("Rhino")]
 public sealed class RhinoCollection : ICollectionFixture<RhinoHost>;
 

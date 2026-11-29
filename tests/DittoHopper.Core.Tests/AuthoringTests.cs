@@ -39,10 +39,123 @@ public sealed class AuthoringTests
     public void NamesAreMadeSafeForAFileName()
     {
         Assert.Equal("Structure-Columns", PathTemplate.SafeName("Structure::Columns"));
-        Assert.Equal("a_b_c_d_e_f_g_h_i_j", PathTemplate.SafeName("a<b>c:d\"e/f\\g|h?i*j"));
         Assert.Equal("A-B-C", PathTemplate.SafeName("A::B::C"));
-        // A template's own separators are kept; only token values are made safe.
-        Assert.Equal("out/x_y.3dm", PathTemplate.Resolve("out/{Name}.3dm", new TemplateValues(null, "x/y", 0)));
+        Assert.Equal("Level 3 (east).v2", PathTemplate.SafeName("Level 3 (east).v2"));
+    }
+
+    /// <summary>
+    /// Sol's probe 3: a token value that would be more or less than one file name (a dot segment, a separator, a character
+    /// a file name can't hold, a trailing dot or space that Windows drops, a device name) is an error naming it, never
+    /// quietly replaced, so it can't escape the folder or alias another file.
+    /// </summary>
+    [Theory]
+    [InlineData(".."), InlineData("."), InlineData("x/y"), InlineData(@"x\y"), InlineData("a:b"), InlineData("a*b"), InlineData("a?b"),
+     InlineData("a\"b"), InlineData("a<b"), InlineData("a|b"), InlineData("tab\there"), InlineData("name."), InlineData("name "), InlineData("  "),
+     InlineData("CON"), InlineData("nul.txt"), InlineData("COM1")]
+    public void TokenValuesThatArentOneFileNameAreRejected(string value)
+    {
+        var ex = Assert.Throws<TemplateException>(() => PathTemplate.Resolve("out/{Name}.3dm", new TemplateValues(null, value, 0)));
+        Assert.Contains(value, ex.Message);
+        // A template's own separators and dot segments are the author's: only token values are checked.
+        Assert.EndsWith(Path.Combine("defs", "x.3dm"), WritePaths.Resolve(["out/../{Name}.3dm"], [new TemplateValues(null, "x", 0)], Gh)[0], StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>Sol's probe 3: a partly qualified path names a file by state outside the definition: rejected.</summary>
+    [Theory]
+    [InlineData("C:probe.3dm"), InlineData(@"\probe.3dm"), InlineData("/probe.3dm")]
+    public void PartlyQualifiedPathsAreRejected(string path) =>
+        Assert.Contains("partly qualified", Assert.Throws<TemplateException>(() => WritePaths.Resolve([path], [new TemplateValues(null, "x", 0)], Gh)).Message);
+
+    /// <summary>Sol's probe 3: spellings of one file (a \\?\ prefix, an 8.3 name, a link to its folder) are one target.</summary>
+    [Fact]
+    public void AliasesOfOneFileCollide()
+    {
+        string root = Directory.CreateTempSubdirectory("dh-alias-long folder name-").FullName;
+        try
+        {
+            string file = Path.Combine(root, "target.3dm");
+            File.WriteAllText(file, "x");
+            var two = new[] { new TemplateValues(null, "a", 0), new TemplateValues(null, "b", 1) };
+            void Collide(string alias, string what)
+            {
+                Assert.True(PathIdentity.Same(file, alias), $"{what}: {alias}");
+                Assert.Throws<TemplateException>(() => WritePaths.Resolve([file, alias], two, null));
+            }
+            Collide(@"\\?\" + file, "a \\\\?\\ prefix");
+            Collide(file.ToUpperInvariant(), "another casing");
+            Collide(Path.Combine(root, ".", "sub", "..", "target.3dm"), "dot segments");
+            string shortName = Short(root);
+            if (!string.Equals(shortName, root, StringComparison.OrdinalIgnoreCase)) Collide(Path.Combine(shortName, "target.3dm"), "an 8.3 name");
+            string link = root + "-link";
+            try
+            {
+                Directory.CreateSymbolicLink(link, root);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                link = ""; // symbolic links need the privilege or Developer Mode: not here
+            }
+            if (link.Length > 0)
+            {
+                Collide(Path.Combine(link, "target.3dm"), "a symbolic link to its folder");
+                Directory.Delete(link);
+            }
+            // A file that doesn't exist yet resolves through the folder that does.
+            Assert.True(PathIdentity.Same(Path.Combine(root, "new.3dm"), @"\\?\" + Path.Combine(root, "new.3dm")));
+        }
+        finally
+        {
+            Directory.Delete(root, true);
+        }
+    }
+
+    private static string Short(string path)
+    {
+        var buffer = new char[1024];
+        uint n = GetShortPathNameW(path, buffer, (uint)buffer.Length);
+        return n == 0 ? path : new string(buffer, 0, (int)n);
+    }
+
+    [System.Runtime.InteropServices.DllImport("kernel32", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+    private static extern uint GetShortPathNameW(string path, [System.Runtime.InteropServices.Out] char[] shortPath, uint size);
+
+    // ---- The archive normaliser ----
+
+    private static byte[] Chunk(uint tcode, byte[] content)
+    {
+        var b = new List<byte>(BitConverter.GetBytes(tcode));
+        b.AddRange(BitConverter.GetBytes((long)content.Length));
+        b.AddRange(content);
+        return [.. b];
+    }
+
+    /// <summary>An object with user data, as opennurbs writes it, with a copy count and CRCs of our choosing.</summary>
+    private static byte[] Object(int copyCount, uint crc, string userText)
+    {
+        byte[] Crc(byte[] body) => [.. body, .. BitConverter.GetBytes(crc)];
+        var header = Crc([.. Guid.Parse("11111111-1111-1111-1111-111111111111").ToByteArray(), .. Guid.Parse("22222222-2222-2222-2222-222222222222").ToByteArray(),
+            .. BitConverter.GetBytes(copyCount), .. new byte[128]]);
+        var userData = Chunk(ArchiveNormaliser.UserData, [0x22, .. Chunk(ArchiveNormaliser.UserDataHeader, header), .. Chunk(0x40008000, Crc(Encoding.UTF8.GetBytes(userText)))]);
+        return Chunk(ArchiveNormaliser.ClassChunk, [.. Chunk(ArchiveNormaliser.ClassId, Crc(new byte[16])), .. Chunk(ArchiveNormaliser.ClassData, Crc([1, 2, 3])), .. userData]);
+    }
+
+    [Fact]
+    public void TheNormaliserZeroesOnlyCopyCountsAndCrcs()
+    {
+        var a = ArchiveNormaliser.Normalise(Object(3, 0xAAAAAAAA, "Mark=W-01"));
+        var b = ArchiveNormaliser.Normalise(Object(5, 0xBBBBBBBB, "Mark=W-01"));
+        var c = ArchiveNormaliser.Normalise(Object(3, 0xAAAAAAAA, "Mark=W-02"));
+        Assert.Equal(a, b); // the copy count and the CRCs don't count
+        Assert.NotEqual(a, c); // the user data does
+        Assert.Equal(Object(3, 0xAAAAAAAA, "x").Length, ArchiveNormaliser.Normalise(Object(3, 0xAAAAAAAA, "x")).Length);
+        // Bytes that aren't chunks are kept as they are.
+        byte[] raw = [1, 2, 3, 4, 5];
+        Assert.Equal(raw, ArchiveNormaliser.Normalise(raw));
+        // Volatile ids are zeroed wherever they occur, and only they.
+        var id = Guid.NewGuid();
+        byte[] withId = [9, .. id.ToByteArray(), 9];
+        Assert.Equal([9, .. new byte[16], 9], ArchiveNormaliser.ZeroIds(withId, [id]));
+        Assert.Equal(withId, ArchiveNormaliser.ZeroIds(withId, [Guid.NewGuid()]));
     }
 
     // ---- Paths ----

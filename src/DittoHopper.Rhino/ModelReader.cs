@@ -7,150 +7,6 @@ using RhinoDoc = Rhino.RhinoDoc;
 namespace DittoHopper.Rhino;
 
 /// <summary>
-/// The base source's tables that DittoHopper never edits, carried opaquely and written back unchanged: named
-/// construction planes, notes, the earth anchor and the model base point and URL, page units and
-/// tolerances. They are kept as a small in-memory .3dm archive (no objects), so a Model holds no native file and no
-/// handle; Write Model copies them from it into the file it builds. <see cref="Lost"/> lists what a file held that
-/// can't be carried: Rhino 8 render content, embedded files, plug-in data.
-/// </summary>
-public sealed class CarriedTables
-{
-    public static readonly CarriedTables Empty = new(null, [], []);
-
-    private readonly byte[]? archive;
-
-    private CarriedTables(byte[]? archive, IReadOnlyList<string> lost, IReadOnlyList<(string Key, UInt128 Hash)> prints)
-    {
-        this.archive = archive;
-        Lost = lost;
-        Prints = prints;
-    }
-
-    /// <summary>What the base source held that can't be carried: written as warnings on each file it affects.</summary>
-    public IReadOnlyList<string> Lost { get; }
-
-    /// <summary>The carried entries' exact hashes, for the fingerprint.</summary>
-    internal IReadOnlyList<(string Key, UInt128 Hash)> Prints { get; }
-
-    /// <summary>Copies the carried tables of an open file.</summary>
-    internal static CarriedTables From(File3dm file)
-    {
-        using var carrier = new File3dm();
-        foreach (var c in file.AllNamedConstructionPlanes) carrier.AllNamedConstructionPlanes.Add(c);
-        if (file.Notes is { } notes) carrier.Notes = Copy(notes);
-        CopyEarthAnchor(file.EarthAnchorPoint, carrier);
-        CopySettings(file.Settings, carrier.Settings);
-        var lost = new List<string>();
-        int render = Count(file.RenderMaterials) + Count(file.RenderEnvironments) + Count(file.RenderTextures);
-        if (render > 0) lost.Add($"{Describe.Plural(render, "Rhino render content item")} (render materials, environments, textures) can't be carried; the material table and its colours are");
-        int embedded = Count(file.EmbeddedFiles);
-        if (embedded > 0) lost.Add($"{Describe.Plural(embedded, "embedded file")} can't be carried");
-        int plugIns = 0;
-        foreach (var d in file.PlugInData) if (!Regenerated.Value.Contains(d.PlugInId)) plugIns++;
-        if (plugIns > 0) lost.Add($"{Describe.Plural(plugIns, "plug-in's document data", "plug-ins' document data")} can't be carried");
-        return Finish(carrier, lost);
-    }
-
-    /// <summary>
-    /// The plug-ins whose document data a written file always holds, because writing a file creates it (Rhino's render
-    /// data, say): found by writing an empty file once. Only other plug-ins' data is reported as lost.
-    /// </summary>
-    private static readonly Lazy<HashSet<Guid>> Regenerated = new(() =>
-    {
-        using var empty = new File3dm();
-        using var back = File3dm.FromByteArray(empty.ToByteArray());
-        var ids = new HashSet<Guid>();
-        if (back is not null) foreach (var d in back.PlugInData) ids.Add(d.PlugInId);
-        return ids;
-    });
-
-    /// <summary>Copies the carried tables of a document: its named construction planes, notes, earth anchor and page settings.</summary>
-    internal static CarriedTables From(RhinoDoc doc)
-    {
-        using var carrier = new File3dm();
-        for (int i = 0; i < doc.NamedConstructionPlanes.Count; i++) carrier.AllNamedConstructionPlanes.Add(doc.NamedConstructionPlanes[i]);
-        if (!string.IsNullOrEmpty(doc.Notes)) carrier.Notes = new File3dmNotes { Notes = doc.Notes };
-        CopyEarthAnchor(doc.EarthAnchorPoint, carrier);
-        carrier.Settings.ModelBasepoint = doc.ModelBasepoint;
-        carrier.Settings.PageUnitSystem = doc.PageUnitSystem;
-        carrier.Settings.PageAbsoluteTolerance = doc.PageAbsoluteTolerance;
-        carrier.Settings.PageAngleToleranceRadians = doc.PageAngleToleranceRadians;
-        carrier.Settings.PageRelativeTolerance = doc.PageRelativeTolerance;
-        var lost = new List<string>();
-        int render = doc.RenderMaterials.Count + doc.RenderEnvironments.Count + doc.RenderTextures.Count;
-        if (doc.NamedViews.Count > 0) lost.Add($"{Describe.Plural(doc.NamedViews.Count, "named view")} can't be carried: RhinoCommon's file reader doesn't list views");
-        if (render > 0) lost.Add($"{Describe.Plural(render, "Rhino render content item")} (render materials, environments, textures) can't be carried; the material table and its colours are");
-        return Finish(carrier, lost);
-    }
-
-    private static CarriedTables Finish(File3dm carrier, List<string> lost) => new(carrier.ToByteArray(), lost, Print(carrier));
-
-    private static int Count<T>(IEnumerable<T>? items)
-    {
-        int n = 0;
-        if (items is null) return 0;
-        foreach (var _ in items) n++;
-        return n;
-    }
-
-    private static File3dmNotes Copy(File3dmNotes n) => new() { Notes = n.Notes, IsHtml = n.IsHtml, IsVisible = n.IsVisible, WindowRectangle = n.WindowRectangle };
-
-    private static void CopyEarthAnchor(EarthAnchorPoint? from, File3dm to)
-    {
-        if (from is null) return;
-        to.EarthAnchorPoint = new EarthAnchorPoint
-        {
-            EarthBasepointLatitude = from.EarthBasepointLatitude,
-            EarthBasepointLongitude = from.EarthBasepointLongitude,
-            EarthBasepointElevation = from.EarthBasepointElevation,
-            EarthBasepointElevationCoordinateSystem = from.EarthBasepointElevationCoordinateSystem,
-            ModelBasePoint = from.ModelBasePoint,
-            ModelNorth = from.ModelNorth,
-            ModelEast = from.ModelEast,
-            Name = from.Name,
-            Description = from.Description,
-        };
-    }
-
-    private static void CopySettings(File3dmSettings from, File3dmSettings to)
-    {
-        to.ModelBasepoint = from.ModelBasepoint;
-        to.ModelUrl = from.ModelUrl;
-        to.PageUnitSystem = from.PageUnitSystem;
-        to.PageAbsoluteTolerance = from.PageAbsoluteTolerance;
-        to.PageAngleToleranceRadians = from.PageAngleToleranceRadians;
-        to.PageRelativeTolerance = from.PageRelativeTolerance;
-    }
-
-    /// <summary>Writes the carried tables into a file being built.</summary>
-    internal void WriteTo(File3dm file)
-    {
-        if (archive is null) return;
-        using var carrier = File3dm.FromByteArray(archive) ?? throw new InvalidDataException("The carried tables could not be read back.");
-        foreach (var c in carrier.AllNamedConstructionPlanes) file.AllNamedConstructionPlanes.Add(c);
-        if (carrier.Notes is { } notes && !string.IsNullOrEmpty(notes.Notes)) file.Notes = Copy(notes);
-        CopyEarthAnchor(carrier.EarthAnchorPoint, file);
-        CopySettings(carrier.Settings, file.Settings);
-    }
-
-    /// <summary>The fingerprint's view of the carried tables: what a written file must have to count as unchanged.</summary>
-    private static List<(string, UInt128)> Print(File3dm f)
-    {
-        var prints = new List<(string, UInt128)>();
-        foreach (var c in f.AllNamedConstructionPlanes)
-            prints.Add(($"cplane:{c.Name}", ModelFingerprint.Plane(new ExactHash("cplane").Add(c.Name), c.Plane).Finish()));
-        if (f.Notes is { Notes: { Length: > 0 } text } n) prints.Add(("notes", new ExactHash("notes").Add(text).Add(n.IsHtml).Finish()));
-        if (f.EarthAnchorPoint is { } e && e.EarthLocationIsSet())
-            prints.Add(("earth", ModelFingerprint.Point(new ExactHash("earth").Add(e.EarthBasepointLatitude).Add(e.EarthBasepointLongitude)
-                .Add(e.EarthBasepointElevation).Add((long)e.EarthBasepointElevationCoordinateSystem), e.ModelBasePoint).Finish()));
-        var s = f.Settings;
-        prints.Add(("settings", ModelFingerprint.Point(new ExactHash("carried-settings").Add(s.ModelUrl ?? "").Add((long)s.PageUnitSystem)
-            .Add(s.PageAbsoluteTolerance).Add(s.PageAngleToleranceRadians).Add(s.PageRelativeTolerance), s.ModelBasepoint).Finish()));
-        return prints;
-    }
-}
-
-/// <summary>
 /// Reads a .3dm file or a document into a <see cref="Model"/>: every entry is copied out (geometry and attributes
 /// duplicated, table entries made private copies), so the Model keeps nothing of the file, which is closed at once.
 /// Call on a thread that may use RhinoCommon.
@@ -160,7 +16,7 @@ public static class ModelReader
     /// <summary>Reads a file without opening it in Rhino. Throws IOException when it can't be read.</summary>
     public static Model FromFile(string path, string? label = null)
     {
-        string full = Path.GetFullPath(path);
+        string full = PathIdentity.Canonical(path);
         var version = FileVersion.Of(full);
         using var file = File3dm.Read(full) ?? throw new IOException($"Could not read '{path}' as a Rhino file.");
         return FromFile(file, ModelOrigin.File(full, version), label ?? Path.GetFileName(full), Path.GetFileNameWithoutExtension(full));
@@ -196,7 +52,7 @@ public static class ModelReader
                 empty++;
                 continue;
             }
-            var entry = new ObjectEntry(o.Id, o.Geometry.Duplicate(), o.Attributes.Duplicate());
+            var entry = new ObjectEntry(o.Id, o.Geometry.Duplicate(), o.Attributes.Duplicate(), owned: true);
             // Block member geometry is in the object table too, flagged as instance definition objects.
             if (o.Attributes.IsInstanceDefinitionObject) members[o.Id] = entry;
             else b.Objects.Add(entry);
@@ -251,7 +107,7 @@ public static class ModelReader
             if (d is null || d.IsDeleted) continue;
             bool linked = d.UpdateType is InstanceDefinitionUpdateType.Linked or InstanceDefinitionUpdateType.LinkedAndEmbedded || d.IsReference;
             var parts = linked ? [] : d.GetObjects().Where(o => o.Geometry is not null)
-                .Select(o => new ObjectEntry(o.Id, o.Geometry.Duplicate(), o.Attributes.Duplicate())).ToList();
+                .Select(o => new ObjectEntry(o.Id, o.Geometry.Duplicate(), o.Attributes.Duplicate(), owned: true)).ToList();
             b.Blocks.Add(new BlockEntry(d.Id, d.Name ?? "", d.Description ?? "", d.Url ?? "", d.UrlDescription ?? "",
                 linked ? (string.IsNullOrEmpty(d.SourceArchive) ? "(linked)" : d.SourceArchive) : null, parts));
         }
@@ -263,12 +119,37 @@ public static class ModelReader
         foreach (var o in doc.Objects.GetObjectList(all))
         {
             if (o.IsReference) referenceObjects++;
-            else if (o.Geometry is not null) b.Objects.Add(new ObjectEntry(o.Id, o.Geometry.Duplicate(), o.Attributes.Duplicate()));
+            else if (o.Geometry is not null) b.Objects.Add(new ObjectEntry(o.Id, o.Geometry.Duplicate(), o.Attributes.Duplicate(), owned: true));
         }
         if (referenceObjects > 0) b.Skipped.Add($"{referenceObjects} worksession reference objects");
         if (referenceLayers > 0) b.Skipped.Add($"{referenceLayers} worksession reference layers");
         b.Carried = CarriedTables.From(doc);
         return b.Build();
+    }
+
+    /// <summary>
+    /// For a Model of a live document: whether the document's settings that a write carries (units and every tolerance,
+    /// page settings, render settings, the base point, notes, the earth anchor, named construction planes, document user
+    /// text) differ now from the Model's. Write Model checks it just before writing, since not every such change raises an
+    /// event <see cref="DocumentChanges"/> can count. False for a file's Model, or a document that is gone (OutOfDate says so).
+    /// </summary>
+    public static bool LiveSettingsChanged(Model m)
+    {
+        if (m.LiveSource is not { Document: uint sn } || RhinoDoc.FromRuntimeSerialNumber(sn) is not { } doc) return false;
+        return SettingsPrint(FromDocument(doc)) != SettingsPrint(m);
+    }
+
+    /// <summary>The fingerprint of a Model's settings, carried tables and document user text (its objects left out).</summary>
+    internal static string SettingsPrint(Model m)
+    {
+        var b = m.Edit();
+        // Tables stay: a file with no layer gets a default one with a new id, which would make the settings differ.
+        b.Objects.Clear();
+        b.Blocks.Clear();
+        b.Sources.Clear();
+        var fp = b.Build().Fingerprint;
+        return string.Join("\n", new[] { "settings", "cplane", "text" }.SelectMany(s => fp.Section(s).OrderBy(kv => kv.Key, StringComparer.Ordinal)
+            .Select(kv => $"{s}:{kv.Key}:{kv.Value}")));
     }
 
     /// <summary>The entry as a copy of its own, detached from the file or document it came from.</summary>

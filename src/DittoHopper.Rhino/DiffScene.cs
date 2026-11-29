@@ -20,7 +20,26 @@ public static class DiffScene
     /// One thing to draw: geometry in its own space, placed by <see cref="Xform"/>. <see cref="Id"/> is the top-level
     /// object it belongs to: the B object, or the A object for removed objects and A's previous state.
     /// </summary>
-    public readonly record struct Item(GeometryBase Geometry, Status Status, Transform Xform, Guid Id);
+    public readonly struct Item
+    {
+        internal Item(GeometryBase geometry, Status status, Transform xform, Guid id)
+        {
+            Geometry = geometry;
+            Status = status;
+            Xform = xform;
+            Id = id;
+        }
+
+        public Status Status { get; }
+        public Transform Xform { get; }
+        public Guid Id { get; }
+
+        /// <summary>The geometry to draw: a snapshot's (a Model's) own, so internal: never to be changed.</summary>
+        internal GeometryBase Geometry { get; }
+
+        /// <summary>The geometry's bounding box, placed.</summary>
+        public BoundingBox Box => Geometry.GetBoundingBox(Xform);
+    }
 
     // The status palette from the design doc (the same colours the Grasshopper icons use).
     public static readonly Color Added = Color.FromArgb(34, 197, 94);
@@ -64,13 +83,13 @@ public static class DiffScene
                 : modified.Contains(o.Id) ? Status.Modified
                 : events.Contains(o.Id) ? Status.Event
                 : Status.Unchanged;
-            Add(list, run.B, run.B.GeometryOf(o.Id), status, toDocB, o.Id, 0);
+            Add(list, run.B, run.B.SharedGeometryOf(o.Id), status, toDocB, o.Id, 0);
         }
         foreach (var id in run.Removed)
-            Add(list, run.A, run.A.GeometryOf(id), Status.Removed, toDocA, id, 0);
+            Add(list, run.A, run.A.SharedGeometryOf(id), Status.Removed, toDocA, id, 0);
         if (ghost)
             foreach (var pair in run.Modified)
-                if (pair.A is Guid a) Add(list, run.A, run.A.GeometryOf(a), Status.Previous, toDocA, a, 0);
+                if (pair.A is Guid a) Add(list, run.A, run.A.SharedGeometryOf(a), Status.Previous, toDocA, a, 0);
         return list;
     }
 
@@ -87,9 +106,9 @@ public static class DiffScene
         var list = new List<Item>();
         foreach (var pair in pairs.Distinct())
         {
-            if (pair.B is Guid b) Add(list, run.B, run.B.GeometryOf(b), status, toDocB, b, 0);
+            if (pair.B is Guid b) Add(list, run.B, run.B.SharedGeometryOf(b), status, toDocB, b, 0);
             if (pair.A is Guid a && (pair.B is null || ghost))
-                Add(list, run.A, run.A.GeometryOf(a), pair.B is null ? Status.Removed : Status.Previous, toDocA, a, 0);
+                Add(list, run.A, run.A.SharedGeometryOf(a), pair.B is null ? Status.Removed : Status.Previous, toDocA, a, 0);
         }
         return list;
     }

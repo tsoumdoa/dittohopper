@@ -95,7 +95,7 @@ public static class ModelFilter
             return paths[l.Id] = p;
         }
         var matching = m.Layers.Where(l => patterns.Matches(PathOf(l))).Select(l => l.Index).ToHashSet();
-        var objects = m.Objects.Where(o => matching.Contains(o.Attributes.LayerIndex)).ToList();
+        var objects = m.Objects.Where(o => matching.Contains(o.SharedAttributes.LayerIndex)).ToList();
 
         // Block definitions the kept objects use, nested ones at any depth.
         var blocks = m.Blocks.GroupBy(b => b.Id).ToDictionary(g => g.Key, g => g.First());
@@ -103,23 +103,23 @@ public static class ModelFilter
         void Use(global::Rhino.Geometry.GeometryBase g)
         {
             if (g is global::Rhino.Geometry.InstanceReferenceGeometry i && usedBlocks.Add(i.ParentIdefId) && blocks.TryGetValue(i.ParentIdefId, out var b))
-                foreach (var member in b.Members) Use(member.Geometry);
+                foreach (var member in b.Members) Use(member.Shared);
         }
-        foreach (var o in objects) Use(o.Geometry);
+        foreach (var o in objects) Use(o.Shared);
         var keptBlocks = m.Blocks.Where(b => usedBlocks.Contains(b.Id)).ToList();
         var everything = objects.Concat(keptBlocks.SelectMany(b => b.Members)).ToList();
 
         // The matching layers (empty ones too, as asked for), the layers the kept objects and definitions use, and parents.
-        var layers = everything.Select(o => o.Attributes.LayerIndex).Concat(matching).ToHashSet();
+        var layers = everything.Select(o => o.SharedAttributes.LayerIndex).Concat(matching).ToHashSet();
         foreach (int i in layers.ToList())
             for (var l = byIndex.GetValueOrDefault(i); l is not null && l.ParentLayerId != Guid.Empty && byId.TryGetValue(l.ParentLayerId, out var parent) && layers.Add(parent.Index);)
                 l = parent;
         var keptLayers = m.Layers.Where(l => layers.Contains(l.Index)).ToList();
-        var materials = everything.Where(o => o.Attributes.MaterialIndex >= 0).Select(o => o.Attributes.MaterialIndex)
+        var materials = everything.Where(o => o.SharedAttributes.MaterialIndex >= 0).Select(o => o.SharedAttributes.MaterialIndex)
             .Concat(keptLayers.Select(l => l.RenderMaterialIndex)).ToHashSet();
-        var linetypes = everything.Where(o => o.Attributes.LinetypeIndex >= 0).Select(o => o.Attributes.LinetypeIndex)
+        var linetypes = everything.Where(o => o.SharedAttributes.LinetypeIndex >= 0).Select(o => o.SharedAttributes.LinetypeIndex)
             .Concat(keptLayers.Select(l => l.LinetypeIndex)).ToHashSet();
-        var groups = everything.SelectMany(o => o.Attributes.GetGroupList() ?? []).ToHashSet();
+        var groups = everything.SelectMany(o => o.SharedAttributes.GetGroupList() ?? []).ToHashSet();
 
         var b = m.Edit();
         b.Objects.Clear();
@@ -131,6 +131,32 @@ public static class ModelFilter
         b.Materials.RemoveAll(x => !materials.Contains(x.Index));
         b.Linetypes.RemoveAll(x => !linetypes.Contains(x.Index));
         b.Groups.RemoveAll(x => !groups.Contains(x.Index));
+        return b.Build();
+    }
+}
+
+/// <summary>The obsolete Snapshot's Layers filter, exactly as v2 had it.</summary>
+public static class ModelFilterV2
+{
+    /// <summary>
+    /// v2's projection: the matching layers and their parents, and the objects on matching layers; every other table
+    /// (block definitions, materials, linetypes, groups, dimension styles, hatch patterns) is kept whole, so a v2
+    /// definition with a filtered Snapshot reviews as it did in v2 (an unused block renamed is still a table event).
+    /// </summary>
+    public static Model Layers(Model m, LayerPatterns patterns)
+    {
+        if (patterns.MatchesAll) return m;
+        var paths = DiffRun.LayerPaths(m.Snapshot.Model);
+        var byId = m.Layers.GroupBy(l => l.Id).ToDictionary(g => g.Key, g => g.First());
+        var matching = m.Layers.Where(l => patterns.Matches(paths.GetValueOrDefault(l.Id))).Select(l => l.Id).ToHashSet();
+        var keep = new HashSet<Guid>(matching);
+        foreach (var id in matching)
+            for (var p = byId[id].ParentLayerId; p != Guid.Empty && byId.ContainsKey(p) && keep.Add(p);)
+                p = byId[p].ParentLayerId;
+        var matchingIndices = m.Layers.Where(l => matching.Contains(l.Id)).Select(l => l.Index).ToHashSet();
+        var b = m.Edit();
+        b.Layers.RemoveAll(l => !keep.Contains(l.Id));
+        b.Objects.RemoveAll(o => !matchingIndices.Contains(o.SharedAttributes.LayerIndex));
         return b.Build();
     }
 }

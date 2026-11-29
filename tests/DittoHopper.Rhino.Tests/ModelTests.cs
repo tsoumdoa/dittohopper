@@ -33,22 +33,33 @@ public sealed class ModelTests(RhinoHost host, ITestOutputHelper output)
 
     private void Explain(DModel a, DModel b)
     {
-        foreach (var section in new[] { "settings", "layer", "material", "linetype", "dimstyle", "group", "hatch-pattern", "block", "object", "text", "carried" })
+        foreach (var section in new[] { "settings", "cplane", "text", "layer", "material", "linetype", "dimstyle", "group", "hatch-pattern", "block", "object" })
             foreach (var key in Fingerprint.Differing(a.Fingerprint, b.Fingerprint, section))
             {
                 string what = section == "object" && Guid.TryParse(key, out var id)
-                    ? (a.Objects.FirstOrDefault(o => o.Id == id) ?? b.Objects.FirstOrDefault(o => o.Id == id))?.Geometry.GetType().Name ?? "?" : "";
+                    ? (a.Objects.FirstOrDefault(o => o.Id == id) ?? b.Objects.FirstOrDefault(o => o.Id == id))?.Shared.GetType().Name ?? "?" : "";
                 output.WriteLine($"differs: {section} {key} {what}");
-                if (section == "object" && Guid.TryParse(key, out var oid) && a.Objects.FirstOrDefault(o => o.Id == oid) is { } x && b.Objects.FirstOrDefault(o => o.Id == oid) is { } y)
-                {
-                    string jx = x.Geometry.ToJSON(new SerializationOptions { WriteUserData = true }), jy = y.Geometry.ToJSON(new SerializationOptions { WriteUserData = true });
-                    int at = Enumerable.Range(0, Math.Min(jx.Length, jy.Length)).FirstOrDefault(i => jx[i] != jy[i], -1);
-                    output.WriteLine($"   geometry equal {x.GeometryPrint == y.GeometryPrint}; json {jx.Length} vs {jy.Length}, first diff at {at}: {(at >= 0 ? jx.Substring(Math.Max(0, at - 20), 60) + " / " + jy.Substring(Math.Max(0, at - 20), 60) : "")}");
-                }
-                if (section == "dimstyle")
-                    output.WriteLine($"   a: {string.Join(", ", a.DimStyles.Select(d => d.Name + ":" + d.Id))}; b: {string.Join(", ", b.DimStyles.Select(d => d.Name + ":" + d.Id))}");
             }
-        output.WriteLine($"carried a: {string.Join(", ", a.Carried.Prints.Select(p => p.Key))}; b: {string.Join(", ", b.Carried.Prints.Select(p => p.Key))}");
+    }
+
+    private static readonly string[] Sections = ["settings", "cplane", "text", "layer", "material", "linetype", "dimstyle", "group", "hatch-pattern", "block", "object"];
+
+    /// <summary>Object keys that differ for a reason other than SubD, whose serialization holds a runtime serial (accepted: rewritten).</summary>
+    private static List<string> NotSubD(DModel a, DModel b, IEnumerable<string> keys)
+    {
+        var subd = a.Objects.Concat(b.Objects).Where(o => o.Shared is SubD).Select(o => o.Id.ToString()).ToHashSet();
+        return [.. keys.Where(k => !subd.Contains(k))];
+    }
+
+    /// <summary>The fingerprints agree in every section, every object but SubD included.</summary>
+    private void Same(DModel a, DModel b)
+    {
+        Explain(a, b);
+        foreach (var section in Sections)
+        {
+            var keys = Fingerprint.Differing(a.Fingerprint, b.Fingerprint, section);
+            Assert.Empty(section == ModelFingerprint.Objects ? NotSubD(a, b, keys) : keys);
+        }
     }
 
     [RhinoFact]
@@ -69,9 +80,13 @@ public sealed class ModelTests(RhinoHost host, ITestOutputHelper output)
         Assert.Equal(["Bay", "Panel"], m.Blocks.Select(b => b.Name).Order());
         Assert.Equal(Samples.All.Count + 5, m.Objects.Count);
         Assert.Contains(m.DocumentText, kv => kv.Key == "Project" && kv.Value == "Tower");
-        Assert.Contains(m.Carried.Prints, p => p.Key == "cplane:Level 3");
-        Assert.Contains(m.Carried.Prints, p => p.Key == "notes");
-        Assert.Contains(m.Carried.Prints, p => p.Key == "earth");
+        Assert.Equal(1, m.Fingerprint.Count("cplane"));
+        using (var built = ModelWriter.Build(m, []))
+        {
+            Assert.Equal("Issued for review", built.Notes.Notes);
+            Assert.Equal(51.5, built.EarthAnchorPoint.EarthBasepointLatitude);
+            Assert.Equal("Level 3", Assert.Single(built.AllNamedConstructionPlanes).Name);
+        }
         var origin = Assert.Single(m.Sources);
         Assert.NotNull(origin.Version);
         Assert.Null(origin.Document);
@@ -95,7 +110,7 @@ public sealed class ModelTests(RhinoHost host, ITestOutputHelper output)
             Assert.Equal(version * 10, File3dm.ReadArchiveVersion(target));
             var b = ModelReader.FromFile(target);
             Explain(a, b);
-            Assert.Equal(a.Fingerprint.Value, b.Fingerprint.Value);
+            Same(a, b);
             var diff = RhinoDiff.Diff(a.Snapshot, b.Snapshot);
             output.WriteLine($"v{version}: {Describe.Summary(diff)}");
             Assert.Equal(0, Changes(diff));
@@ -108,7 +123,7 @@ public sealed class ModelTests(RhinoHost host, ITestOutputHelper output)
             ModelWriter.Write(b, again, version);
             var c = ModelReader.FromFile(again);
             Explain(b, c);
-            Assert.Equal(b.Fingerprint.Value, c.Fingerprint.Value);
+            Same(b, c);
         }
     });
 
@@ -133,7 +148,7 @@ public sealed class ModelTests(RhinoHost host, ITestOutputHelper output)
             ModelWriter.Write(m, target, 8);
             var back = ModelReader.FromFile(target);
             Explain(m, back);
-            Assert.Equal(m.Fingerprint.Value, back.Fingerprint.Value);
+            Same(m, back);
             Assert.Equal(0, Changes(RhinoDiff.Diff(m.Snapshot, back.Snapshot)));
         }
         // The facade layer still points at the steel material, by id, in the file written without the other tables' entries.
@@ -158,7 +173,7 @@ public sealed class ModelTests(RhinoHost host, ITestOutputHelper output)
             ModelWriter.Write(live, target, 8);
             var back = ModelReader.FromFile(target);
             Explain(live, back);
-            Assert.Equal(live.Fingerprint.Value, back.Fingerprint.Value);
+            Same(live, back);
             Assert.Equal(0, Changes(RhinoDiff.Diff(live.Snapshot, back.Snapshot)));
             DocumentChanges.Note(doc);
             Assert.True(live.OutOfDate);
@@ -190,7 +205,7 @@ public sealed class ModelTests(RhinoHost host, ITestOutputHelper output)
         // The input is untouched.
         Assert.Same(first, m.Objects[0]);
         Assert.NotEqual(m.Fingerprint.Value, changed.Fingerprint.Value);
-        Assert.Equal([first.Id.ToString()], Fingerprint.Differing(m.Fingerprint, changed.Fingerprint, ModelFingerprint.Objects));
+        Assert.Equal([first.Id.ToString()], NotSubD(m, changed, Fingerprint.Differing(m.Fingerprint, changed.Fingerprint, ModelFingerprint.Objects)));
     });
 
     private static (DModel Model, string[] Paths) Three(string name)
@@ -260,8 +275,8 @@ public sealed class ModelTests(RhinoHost host, ITestOutputHelper output)
         Assert.Equal([true, false, true], outcomes.Select(o => o.Written));
         Assert.Contains("swap failed", outcomes[1].Message);
         Untouched(new() { [paths[1]] = before[paths[1]] });
-        Assert.Equal(m.Fingerprint.Value, ModelReader.FromFile(paths[0]).Fingerprint.Value);
-        Assert.Equal(m.Fingerprint.Value, ModelReader.FromFile(paths[2]).Fingerprint.Value);
+        Same(m, ModelReader.FromFile(paths[0]));
+        Same(m, ModelReader.FromFile(paths[2]));
         // Backup keeps the replaced file, one generation; a new file has none.
         Assert.Equal(before[paths[0]]!.Value.Bytes, File.ReadAllBytes(ModelWrite.BackupPath(paths[0])));
         Assert.False(File.Exists(ModelWrite.BackupPath(paths[2])));

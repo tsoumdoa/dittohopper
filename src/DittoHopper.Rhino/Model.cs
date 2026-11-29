@@ -25,7 +25,7 @@ public sealed record ModelOrigin
 
     public static ModelOrigin File(string path, FileVersion? version) => new() { Path = path, Version = version };
 
-    public static ModelOrigin Live(RhinoDoc doc, long count) => new() { Document = doc.RuntimeSerialNumber, ChangeCount = count, Path = doc.Path is { Length: > 0 } p ? p : null };
+    public static ModelOrigin Live(RhinoDoc doc, long count) => new() { Document = doc.RuntimeSerialNumber, ChangeCount = count, Path = doc.Path is { Length: > 0 } p ? PathIdentity.Canonical(p) : null };
 
     /// <summary>A live document's origin whose document has changed or closed since: what it holds is out of date.</summary>
     public bool OutOfDate =>
@@ -39,32 +39,43 @@ public sealed record ModelSettings(global::Rhino.UnitSystem Units, double Absolu
 }
 
 /// <summary>
-/// One object of a <see cref="Model"/>: its id, geometry and attributes, frozen once in a Model: nothing changes them
-/// afterwards, so a Model made with <see cref="Model.Edit"/> shares every entry it doesn't replace. To change one,
-/// duplicate its geometry or attributes into a new entry. Caches what the snapshot and the fingerprint derive from it, so
-/// a Model made by copy-on-write hashes only the entries it changed.
+/// One object of a <see cref="Model"/>: its id, geometry and attributes, frozen once in a Model: nothing can change them
+/// afterwards. The geometry and attributes are private: the public constructor takes copies of what it is given, and
+/// <see cref="Geometry"/> and <see cref="Attributes"/> hand out copies, so no caller can change an entry after it is
+/// hashed. A Model made by copy-on-write shares every entry it doesn't replace, and the entry caches what the snapshot
+/// derives from it, so such a Model hashes only the entries it changed.
 /// </summary>
 public sealed class ObjectEntry
 {
-    public ObjectEntry(Guid id, GeometryBase geometry, ObjectAttributes attributes)
+    /// <summary>An entry of copies of <paramref name="geometry"/> and <paramref name="attributes"/>: the caller keeps its own.</summary>
+    public ObjectEntry(Guid id, GeometryBase geometry, ObjectAttributes attributes) : this(id, geometry.Duplicate(), attributes.Duplicate(), owned: true) { }
+
+    /// <summary>An entry that takes ownership of <paramref name="geometry"/> and <paramref name="attributes"/>: copies nobody else holds.</summary>
+    internal ObjectEntry(Guid id, GeometryBase geometry, ObjectAttributes attributes, bool owned)
     {
+        _ = owned;
         Id = id;
-        Geometry = geometry;
-        Attributes = attributes;
+        Shared = geometry;
+        SharedAttributes = attributes;
     }
 
     public Guid Id { get; }
 
-    /// <summary>Shared: never change it; duplicate it first.</summary>
-    public GeometryBase Geometry { get; }
+    /// <summary>A copy of the geometry, the caller's to change.</summary>
+    public GeometryBase Geometry => Shared.Duplicate();
 
-    /// <summary>Shared: never change them; duplicate them first. Table references are indices into the Model's tables.</summary>
-    public ObjectAttributes Attributes { get; }
+    /// <summary>A copy of the attributes, the caller's to change. Table references are indices into the Model's tables.</summary>
+    public ObjectAttributes Attributes => SharedAttributes.Duplicate();
+
+    /// <summary>The entry's own geometry, shared by every Model holding the entry: never change it.</summary>
+    internal GeometryBase Shared { get; }
+
+    /// <summary>The entry's own attributes: never change them.</summary>
+    internal ObjectAttributes SharedAttributes { get; }
 
     private readonly object gate = new();
     private (double Grid, double Tolerance, string Names, GeometryBase Owned, GeometrySignature Signature)? snapshot;
     private (double Grid, string Names, ulong Hash)? memberHash;
-    private UInt128? print;
 
     /// <summary>How many times this entry's snapshot record was computed: for tests of the caching.</summary>
     internal int SnapshotRuns { get; private set; }
@@ -76,12 +87,12 @@ public sealed class ObjectEntry
     /// </summary>
     internal (GeometryBase Owned, GeometrySignature Signature) Snapshot(double grid, double tolerance, HashNames names)
     {
-        string namesKey = GeometryHasher.NamesKey(Geometry, names);
+        string namesKey = GeometryHasher.NamesKey(Shared, names);
         lock (gate)
         {
             if (snapshot is { } s && s.Grid == grid && s.Tolerance == tolerance && s.Names == namesKey) return (s.Owned, s.Signature);
         }
-        var owned = SnapshotReader.Normalised(Geometry);
+        var owned = SnapshotReader.Normalised(Shared);
         var signature = GeometryHasher.Signature(owned, GeometryHasher.Hash(owned, grid, names), tolerance);
         lock (gate)
         {
@@ -103,24 +114,10 @@ public sealed class ObjectEntry
         return h;
     }
 
-    /// <summary>The exact fingerprint of the geometry alone, cached: attributes refer to tables, so they are hashed with them.</summary>
-    internal UInt128 GeometryPrint
-    {
-        get
-        {
-            lock (gate)
-            {
-                if (print is { } p) return p;
-            }
-            var value = ModelFingerprint.Geometry(Geometry);
-            lock (gate) print = value;
-            return value;
-        }
-    }
 }
 
 /// <summary>A block definition and its members. A linked definition (<see cref="SourceArchive"/>) keeps its name, not its content.</summary>
-public sealed record BlockEntry(Guid Id, string Name, string Description, string Url, string UrlDescription, string? SourceArchive,
+internal sealed record BlockEntry(Guid Id, string Name, string Description, string Url, string UrlDescription, string? SourceArchive,
     IReadOnlyList<ObjectEntry> Members)
 {
     public bool Linked => !string.IsNullOrEmpty(SourceArchive);
@@ -160,11 +157,11 @@ public sealed class Model
         Report = [.. b.Report];
         Skipped = [.. b.Skipped];
         snapshot = new Lazy<RhinoSnapshot>(() => ModelSnapshots.Of(this));
-        fingerprint = new Lazy<Fingerprint>(() => ModelFingerprint.Of(this));
+        built = new Lazy<(Fingerprint Fingerprint, IReadOnlyList<string> Losses)>(() => ModelFingerprint.Of(this));
     }
 
     private readonly Lazy<RhinoSnapshot> snapshot;
-    private readonly Lazy<Fingerprint> fingerprint;
+    private readonly Lazy<(Fingerprint Fingerprint, IReadOnlyList<string> Losses)> built;
 
     /// <summary>{Name}: the file name without extension for a file, the document's name, or empty.</summary>
     public string Name { get; }
@@ -174,13 +171,21 @@ public sealed class Model
 
     public IReadOnlyList<ModelOrigin> Sources { get; }
     public ModelSettings Settings { get; }
-    public IReadOnlyList<Layer> Layers { get; }
-    public IReadOnlyList<Material> Materials { get; }
-    public IReadOnlyList<Linetype> Linetypes { get; }
-    public IReadOnlyList<DimensionStyle> DimStyles { get; }
-    public IReadOnlyList<Group> Groups { get; }
-    public IReadOnlyList<HatchPattern> HatchPatterns { get; }
-    public IReadOnlyList<BlockEntry> Blocks { get; }
+    // The table entries are Rhino objects anyone could change, so they stay internal: frozen once in a Model, shared by
+    // every Model made from it, and handed to no caller outside DittoHopper. Their names and counts are public.
+    internal IReadOnlyList<Layer> Layers { get; }
+    internal IReadOnlyList<Material> Materials { get; }
+    internal IReadOnlyList<Linetype> Linetypes { get; }
+    internal IReadOnlyList<DimensionStyle> DimStyles { get; }
+    internal IReadOnlyList<Group> Groups { get; }
+    internal IReadOnlyList<HatchPattern> HatchPatterns { get; }
+
+    /// <summary>Every layer's full path, in table order.</summary>
+    public IReadOnlyList<string> LayerPaths => [.. DiffRun.LayerPaths(Snapshot.Model).Values];
+
+    /// <summary>The block definitions' names.</summary>
+    public IReadOnlyList<string> BlockNames => [.. Blocks.Select(b => b.Name)];
+    internal IReadOnlyList<BlockEntry> Blocks { get; }
     public IReadOnlyList<KeyValuePair<string, string>> DocumentText { get; }
     public IReadOnlyList<ObjectEntry> Objects { get; }
 
@@ -194,15 +199,13 @@ public sealed class Model
     public IReadOnlyList<string> Skipped { get; }
 
     /// <summary>What a write of this Model can't carry: warnings Write Model shows on each file it affects.</summary>
-    public IReadOnlyList<string> Losses => losses ??= ModelWriter.Losses(this);
-
-    private IReadOnlyList<string>? losses;
+    public IReadOnlyList<string> Losses => built.Value.Losses;
 
     /// <summary>The snapshot the diff core takes: derived once, lazily, and shared, so never dispose it.</summary>
     public RhinoSnapshot Snapshot => snapshot.Value;
 
     /// <summary>The exact content fingerprint (<see cref="ModelFingerprint"/>): equal fingerprints mean nothing to write.</summary>
-    public Fingerprint Fingerprint => fingerprint.Value;
+    public Fingerprint Fingerprint => built.Value.Fingerprint;
 
     /// <summary>The live document this Model is a copy of, when it is one.</summary>
     public ModelOrigin? LiveSource => Sources.FirstOrDefault(s => s.Document is not null);
@@ -213,8 +216,8 @@ public sealed class Model
     /// <summary>A live document's Model whose document has changed since: Write Model waits for the next solution.</summary>
     public bool OutOfDate => Sources.Any(s => s.OutOfDate);
 
-    /// <summary>Copy-on-write: a builder sharing every entry with this Model.</summary>
-    public ModelBuilder Edit() => new(this);
+    /// <summary>Copy-on-write: a builder sharing every entry with this Model. Internal: only DittoHopper's components edit Models.</summary>
+    internal ModelBuilder Edit() => new(this);
 
     public override string ToString() =>
         $"{(Label.Length > 0 ? Label : "(unnamed)")} · {Describe.Plural(Objects.Count, "object")} · {Describe.Plural(Layers.Count, "layer")} · {Settings.Units}";
@@ -222,9 +225,10 @@ public sealed class Model
 
 /// <summary>
 /// Builds a <see cref="Model"/>. From <see cref="Model.Edit"/> it starts with every entry of the input, shared; replace
-/// only what changes. The input Model is untouched.
+/// only what changes, with entries made from copies (<see cref="ObjectEntry"/>'s public constructor copies). The input
+/// Model is untouched. Internal: it holds the shared table entries.
 /// </summary>
-public sealed class ModelBuilder
+internal sealed class ModelBuilder
 {
     internal ModelBuilder() { }
 
