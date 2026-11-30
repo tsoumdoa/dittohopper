@@ -1,7 +1,10 @@
 namespace DittoHopper.Core;
 
-/// <summary>The kinds of row a filter chip hides: rows that need a look, or rows by what they are.</summary>
-public enum RowFilter { NeedsLook, Modified, Added, Removed, Events }
+/// <summary>
+/// The kinds of row a filter chip hides: rows that need a look, or rows by what they are; a tally's rows are missing,
+/// doubled (in two parts), extra and changed.
+/// </summary>
+public enum RowFilter { NeedsLook, Modified, Added, Removed, Events, Missing, Doubled, Extra, Changed }
 
 /// <summary>The panel's two tabs.</summary>
 public enum ReviewTab { Changes, Unchanged }
@@ -127,7 +130,7 @@ public sealed class PanelState
     }
 
     /// <summary>The chip a row belongs to by what it is: a pairing to review is a modified row, a table event an event.</summary>
-    public static RowFilter KindOf(ReviewRow row) => row.Status switch
+    public static RowFilter KindOf(ReviewRow row) => row.Filter ?? row.Status switch
     {
         ReviewStatus.Added => RowFilter.Added,
         ReviewStatus.Removed => RowFilter.Removed,
@@ -199,6 +202,13 @@ public sealed class PanelState
     public Verdict Verdict(bool stale)
     {
         if (Review is null) return NoResult;
+        // A tally always gives a Pass: the tally is the check.
+        if (Review.TallyResult is { } t)
+        {
+            if (stale) return new(VerdictTone.Stale, "STALE", StaleText, false, "");
+            string first = t.Why.Count > 0 ? t.Why[0] : $"every object in exactly one part ({Describe.Count(t.Accounted)} accounted)";
+            return new(t.Pass ? VerdictTone.Pass : VerdictTone.Fail, t.Pass ? "TALLY PASS" : "TALLY FAIL", Capital(first), t.Pass, "");
+        }
         var gate = Review.Gate;
         string note = NeedsLookText;
         if (stale) return new(VerdictTone.Stale, "STALE", StaleText, gate is null ? null : false, note);
@@ -223,6 +233,11 @@ public sealed class PanelState
         }
     }
 
-    /// <summary>The footer's and the summary card's count line: "7 changes · 2 need a look".</summary>
-    public string Counts => Describe.Plural(Total, "change") + (NeedsLookText is { Length: > 0 } needs ? " · " + needs : "");
+    /// <summary>The footer's and the summary card's count line: "7 changes · 2 need a look"; a tally's chips.</summary>
+    public string Counts => Review?.TallyResult is { } t
+        ? $"{Describe.Count(t.Accounted)} accounted · {Describe.Count(t.Missing.Count)} missing · {Describe.Count(t.Doubled.Count)} in two parts · {Describe.Count(t.Extra.Count)} extra"
+            + (t.Changed.Count > 0 ? $" · {Describe.Count(t.Changed.Count)} changed" : "")
+        : Describe.Plural(Total, "change") + (NeedsLookText is { Length: > 0 } needs ? " · " + needs : "");
+
+    private static string Capital(string s) => s.Length == 0 ? s : char.ToUpperInvariant(s[0]) + s[1..];
 }

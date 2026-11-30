@@ -3,10 +3,10 @@ namespace DittoHopper.Core;
 /// <summary>What a review row is about, and so the colour it is drawn in.</summary>
 public enum ReviewStatus { Modified, Added, Removed, Event, Pairing }
 
-/// <summary>The Changes tab's groups, in display order.</summary>
-public enum ReviewGroupKind { NeedsLook, TableEvents, InScope, Changes }
+/// <summary>The Changes tab's groups, in display order; a tally's are Missing, Doubled, Extra, Changed, then table events.</summary>
+public enum ReviewGroupKind { NeedsLook, TableEvents, InScope, Changes, Missing, Doubled, Extra, Changed }
 
-public enum ChipKind { NeedsLook, Modified, Added, Removed, Events, Unchanged }
+public enum ChipKind { NeedsLook, Modified, Added, Removed, Events, Unchanged, Missing, Doubled, Extra, Changed, Accounted }
 
 /// <summary>One count on the panel's filter chips and in its one-line summary: "2 need a look", "4 modified".</summary>
 public sealed record ReviewChip(ChipKind Kind, int Count, string Text);
@@ -34,6 +34,15 @@ public sealed record ReviewRow
     public IReadOnlyList<ObjectPair> Objects { get; init; } = [];
     public ChangeSet? Set { get; init; }
     public TableEvent? Event { get; init; }
+
+    /// <summary>A tally's row: the chip it belongs to, which its status alone doesn't say (doubled and changed are both amber).</summary>
+    public RowFilter? Filter { get; init; }
+
+    /// <summary>A tally's row: the part its objects' B side is in (an extra or changed object, a part's table event); null for the whole's.</summary>
+    public int? Part { get; init; }
+
+    /// <summary>A tally's row: its card, made with the row (a diff's card is made from the change set when asked).</summary>
+    public ReviewCard? Card { get; init; }
 }
 
 public sealed record ReviewGroup(ReviewGroupKind Kind, string Label, IReadOnlyList<ReviewRow> Rows);
@@ -93,6 +102,21 @@ public sealed class Review
     /// <summary>The gate on the layers given to <see cref="Build"/>, or null without one.</summary>
     public GateResult? Gate { get; private init; }
 
+    /// <summary>The tally this review presents (<see cref="Tally"/>), or null for a diff.</summary>
+    public TallyResult? TallyResult { get; private init; }
+
+    /// <summary>The chips, in order: a diff's (needs a look, modified, added, removed, events) or a tally's.</summary>
+    public IReadOnlyList<RowFilter> Filters { get; private init; } = DiffFilters;
+
+    public static readonly IReadOnlyList<RowFilter> DiffFilters = [RowFilter.NeedsLook, RowFilter.Modified, RowFilter.Added, RowFilter.Removed, RowFilter.Events];
+    public static readonly IReadOnlyList<RowFilter> TallyFilters = [RowFilter.Missing, RowFilter.Doubled, RowFilter.Extra, RowFilter.Changed, RowFilter.Events];
+
+    /// <summary>The second tab and the dashed chip: a diff's unchanged objects, or a tally's accounted ones.</summary>
+    public int UnchangedCount => TallyResult is { } t ? t.Accounted : Run.Result.UnchangedObjects;
+
+    /// <summary>"Unchanged", or "Accounted" for a tally.</summary>
+    public string UnchangedLabel => TallyResult is null ? "Unchanged" : "Accounted";
+
     /// <summary>The review in one line: the chips, then the gate.</summary>
     public string Strip =>
         string.Join(" · ", Chips.Select(c => c.Text)) + (Gate is { } g ? $" · Gate {g.Layers} {(g.Pass ? "passes" : "fails")}" : "");
@@ -138,6 +162,10 @@ public sealed class Review
         ReviewGroupKind.NeedsLook => "Needs a look",
         ReviewGroupKind.TableEvents => "Table events",
         ReviewGroupKind.InScope => $"In scope · {r.Settings.ScopeText}",
+        ReviewGroupKind.Missing => "Missing: in no part",
+        ReviewGroupKind.Doubled => "In two parts",
+        ReviewGroupKind.Extra => "Extra: not in the whole",
+        ReviewGroupKind.Changed => "Changed",
         _ => "Changes",
     };
 
@@ -233,6 +261,7 @@ public sealed class Review
     /// <summary>The object card for a row of this review.</summary>
     public ReviewCard Card(ReviewRow row)
     {
+        if (row.Card is { } made) return made;
         var r = Run.Result;
         string status = row.Status switch
         {
@@ -360,4 +389,153 @@ public sealed class Review
     }
 
     private static string Capital(string s) => s.Length == 0 ? s : char.ToUpperInvariant(s[0]) + s[1..];
+
+    // ---- The tally: a whole against its parts. ----
+
+    /// <summary>
+    /// The review of a tally (<see cref="Core.Tally"/>): rows for objects missing from every part, in two or more parts,
+    /// extra in a part, and changed, each grouped by layer (and by part); then the parts' table events, which never fail
+    /// it. The chips are Missing, In two parts, Extra, Changed and Events; the second tab is Accounted, one line per part.
+    /// The verdict is TALLY PASS or TALLY FAIL with the first reason (<see cref="PanelState.Verdict"/>).
+    /// </summary>
+    public static Review Tally(TallyResult t, string wholeLabel)
+    {
+        var rows = new List<ReviewRow>();
+        string Part(int k) => t.Parts[k].Name;
+        string Parts(IReadOnlyList<int> ks) => ks.Count switch
+        {
+            0 => "no part",
+            1 => Part(ks[0]),
+            2 => $"{Part(ks[0])} and {Part(ks[1])}",
+            _ => string.Join(", ", ks.Take(ks.Count - 1).Select(Part)) + " and " + Part(ks[^1]),
+        };
+        var whole = t.Diffs[0];
+        string NamesOf(IEnumerable<(ObjectRecord? Record, Guid Id)> objects, int count) => count > Names
+            ? Describe.Plural(count, "object")
+            : string.Join(", ", objects.Select(o => Describe.Object(o.Record, o.Id)).Order(StringComparer.OrdinalIgnoreCase));
+
+        foreach (var g in t.Missing.GroupBy(i => i.Layer).OrderBy(g => g.Key, StringComparer.OrdinalIgnoreCase))
+        {
+            var items = g.ToList();
+            string name = NamesOf(items.Select(i => (whole.ObjectA(i.Whole!.Value), i.Whole!.Value)), items.Count);
+            string text = $"{Describe.Plural(items.Count, "object")} of the whole in none of the {Describe.Plural(t.Parts.Count, "part")}";
+            rows.Add(TallyRow("missing:" + g.Key, ReviewGroupKind.Missing, ReviewStatus.Removed, RowFilter.Missing, name, text, g.Key,
+                [.. items.Select(i => new ObjectPair(i.Whole, null))], null,
+                new ReviewCard("Missing", name, "—", $"{GroupLabel(whole.Result, ReviewGroupKind.Missing)} · {Describe.Plural(items.Count, "object")}",
+                    [CardChange.Described("parts", $"in none of the {Describe.Plural(t.Parts.Count, "part")}"), CardChange.Described("layer", g.Key)], [], [])));
+        }
+        foreach (var g in t.Doubled.GroupBy(i => (i.Layer, Where: Parts(i.Parts))).OrderBy(g => g.Key.Layer, StringComparer.OrdinalIgnoreCase).ThenBy(g => g.Key.Where, StringComparer.Ordinal))
+        {
+            var items = g.ToList();
+            string name = NamesOf(items.Select(i => (whole.ObjectA(i.Whole!.Value), i.Whole!.Value)), items.Count);
+            rows.Add(TallyRow($"doubled:{g.Key.Layer}:{g.Key.Where}", ReviewGroupKind.Doubled, ReviewStatus.Modified, RowFilter.Doubled, name, $"In {g.Key.Where}", g.Key.Layer,
+                [.. items.Select(i => new ObjectPair(i.Whole, null))], null,
+                new ReviewCard("In two parts", name, "—", $"{GroupLabel(whole.Result, ReviewGroupKind.Doubled)} · {Describe.Plural(items.Count, "object")}",
+                    [CardChange.Described("parts", g.Key.Where), CardChange.Described("layer", g.Key.Layer)],
+                    ["Each object of the whole must be in exactly one part."], [])));
+        }
+        foreach (var g in t.Extra.GroupBy(i => (Part: i.Parts[0], i.Layer)).OrderBy(g => g.Key.Part).ThenBy(g => g.Key.Layer, StringComparer.OrdinalIgnoreCase))
+        {
+            var items = g.ToList();
+            var d = t.Diffs[g.Key.Part];
+            string name = NamesOf(items.Select(i => (d.ObjectB(i.PartObject!.Value), i.PartObject!.Value)), items.Count);
+            rows.Add(TallyRow($"extra:{g.Key.Part}:{g.Key.Layer}", ReviewGroupKind.Extra, ReviewStatus.Added, RowFilter.Extra, name,
+                $"In {Part(g.Key.Part)}, not in the whole", g.Key.Layer,
+                [.. items.Select(i => new ObjectPair(null, i.PartObject))], g.Key.Part,
+                new ReviewCard("Extra", name, "—", $"{GroupLabel(whole.Result, ReviewGroupKind.Extra)} · {Describe.Plural(items.Count, "object")}",
+                    [CardChange.Described("part", Part(g.Key.Part)), CardChange.Described("whole", $"not in {wholeLabel}")], [], [])));
+        }
+        foreach (var g in t.Changed.GroupBy(i => (Part: i.Parts[0], Set: i.Change!.Id)).OrderBy(g => g.Key.Part))
+        {
+            var items = g.ToList();
+            var d = t.Diffs[g.Key.Part];
+            var set = items[0].Change!;
+            var pairs = items.Select(i => new ObjectPair(i.Whole, i.PartObject)).ToList();
+            string name = NamesOf(items.Select(i => (d.ObjectA(i.Whole!.Value), i.Whole!.Value)), items.Count);
+            var single = pairs.Count == 1 ? pairs[0] : (ObjectPair?)null;
+            var geometry = single is { } p ? d.GeometryOf(p) : null;
+            string change = set.Change is { } c ? Describe.Change(c, geometry) : "changed";
+            string layers = Describe.Layers(items.Select(i => i.Layer).Distinct());
+            var line = set.Change is not { } cc ? CardChange.Described("object", "changed")
+                : cc.Property is PropertyKind.Transform or PropertyKind.Geometry ? CardChange.Described(Describe.Name(cc.Property), Describe.Change(cc, geometry, full: true))
+                : cc.Property == PropertyKind.UserText ? new CardChange($"user text {cc.Key}", cc.From, cc.To)
+                : new CardChange(Describe.Name(cc.Property), Describe.Value(cc.From, cc.FromSource), Describe.Value(cc.To, cc.ToSource));
+            var weakest = items.Select(i => d.MatchOfA(i.Whole!.Value)).OfType<Match>().OrderByDescending(m => m.By).FirstOrDefault();
+            rows.Add(TallyRow($"changed:{g.Key.Part}:{g.Key.Set}", ReviewGroupKind.Changed, ReviewStatus.Modified, RowFilter.Changed, name,
+                $"{Capital(change)} · in {Part(g.Key.Part)}", layers, pairs, g.Key.Part,
+                new ReviewCard("Changed", name, weakest is null ? "—" : Describe.Evidence(weakest),
+                    $"{GroupLabel(whole.Result, ReviewGroupKind.Changed)} · {Describe.Plural(items.Count, "object")} · {Part(g.Key.Part)}",
+                    [line], ["Splitting and merging never change an object: the whole and its part should hold it alike."], [])));
+        }
+        foreach (var e in t.Events)
+        {
+            var ev = e.Event;
+            rows.Add(new ReviewRow
+            {
+                Id = StableId.From("tally", "event", e.Part.ToString(System.Globalization.CultureInfo.InvariantCulture), ev.Id),
+                Group = ReviewGroupKind.TableEvents,
+                Status = ReviewStatus.Event,
+                Filter = RowFilter.Events,
+                Name = ev.Label,
+                Description = $"{Describe.Event(ev)} · in {Part(e.Part)}",
+                Layer = ev.Table.ToString().ToLowerInvariant() + " table",
+                Badge = "—",
+                Objects = [],
+                Event = ev,
+                Part = e.Part,
+                Card = new ReviewCard("Table event", ev.Label, "—", $"Table events · {Part(e.Part)}", EventChanges(ev),
+                    ["A table event never fails a tally: a rename from a prefix or a clash, say."], []),
+            });
+        }
+        var order = new[] { ReviewGroupKind.Missing, ReviewGroupKind.Doubled, ReviewGroupKind.Extra, ReviewGroupKind.Changed, ReviewGroupKind.TableEvents };
+        var groups = order.Select(k => new ReviewGroup(k, k == ReviewGroupKind.TableEvents ? "Table events · never fail a tally" : GroupLabel(whole.Result, k),
+            [.. rows.Where(r => r.Group == k)])).Where(g => g.Rows.Count > 0).ToList();
+        string parts = Describe.Plural(t.Parts.Count, "part");
+        string sentence = t.Pass
+            ? $"{wholeLabel} vs its {parts}: {(t.Checked == 1 ? "its object is" : $"each of its {Describe.Plural(t.Checked, "object")} is")} in exactly one part, nothing lost, nothing doubled, nothing changed."
+            : $"{wholeLabel} vs its {parts}: {string.Join("; ", t.Why)}.";
+        if (t.Gate.Count > 0) sentence += $" Limited to the Gate's layers ({string.Join(", ", t.Gate)}).";
+        string Accounted(TallyPart p) => string.Join(" · ", new[]
+        {
+            p.Source.Length > 0 && p.Source != p.Name ? p.Source : null,
+            p.Extra > 0 ? $"{Describe.Count(p.Extra)} extra" : null,
+        }.OfType<string>());
+        return new Review(whole)
+        {
+            Header = $"{wholeLabel} → {parts}",
+            Sentence = sentence,
+            Chips =
+            [
+                new(ChipKind.Missing, t.Missing.Count, $"{Describe.Count(t.Missing.Count)} missing"),
+                new(ChipKind.Doubled, t.Doubled.Count, $"{Describe.Count(t.Doubled.Count)} in two parts"),
+                new(ChipKind.Extra, t.Extra.Count, $"{Describe.Count(t.Extra.Count)} extra"),
+                new(ChipKind.Changed, t.Changed.Count, $"{Describe.Count(t.Changed.Count)} changed"),
+                new(ChipKind.Events, t.Events.Count, Describe.Plural(t.Events.Count, "table event")),
+                new(ChipKind.Accounted, t.Accounted, $"{Describe.Count(t.Accounted)} accounted"),
+            ],
+            Groups = groups,
+            Rows = [.. groups.SelectMany(g => g.Rows)],
+            UnchangedSummary = $"{Describe.Count(t.Accounted)} of {Describe.Plural(t.Checked, "object")} of the whole {(t.Accounted == 1 ? "is" : "are")} each in exactly one part, unchanged." +
+                (t.Notes.Count > 0 ? " " + string.Join(" ", t.Notes) : ""),
+            Unchanged = [.. t.Parts.Select(p => new UnchangedLayer(p.Name, p.Matched, p.Objects, 0, Accounted(p)))],
+            TallyResult = t,
+            Filters = TallyFilters,
+        };
+    }
+
+    private static ReviewRow TallyRow(string key, ReviewGroupKind group, ReviewStatus status, RowFilter filter, string name, string description,
+        string layer, IReadOnlyList<ObjectPair> objects, int? part, ReviewCard card) => new()
+        {
+            Id = StableId.From("tally", key),
+            Group = group,
+            Status = status,
+            Filter = filter,
+            Name = name,
+            Description = description,
+            Layer = layer,
+            Badge = card.Badge,
+            Objects = objects,
+            Part = part,
+            Card = card,
+        };
 }

@@ -29,6 +29,37 @@ internal sealed class ObjectMatcher
         return [.. m.pairs.OrderBy(p => p.A.Id)];
     }
 
+    /// <summary>
+    /// A tally's first stage (<see cref="Tally"/>): only the certain passes, and the GUID pass only for pairs whose geometry
+    /// hashes are also equal. A GUID shared by two different objects (two parts started from one template, so a merge gave
+    /// the later one a new id) can't then claim the wrong one: its object is found by its hash first. Finish with
+    /// <see cref="TallyFinish"/> once every part has run this stage.
+    /// </summary>
+    public static ObjectMatcher TallyFirst(DiffContext ctx)
+    {
+        var m = new ObjectMatcher(ctx);
+        m.ByStableKey();
+        if (ctx.Header.HashGridsMatch)
+        {
+            m.ByGuid((a, b) => a.Kind == b.Kind && a.Geometry.Hash == b.Geometry.Hash);
+            m.ByGeometryHash();
+        }
+        return m;
+    }
+
+    /// <summary>The A objects this matcher has paired so far.</summary>
+    public IReadOnlyCollection<Guid> ClaimedA => claimedA;
+
+    /// <summary>
+    /// A tally's last stage: the GUID pass for the rest (a changed object keeps its id), but only for A objects that
+    /// <paramref name="allowed"/> lets through: those no part paired in the first stage. Returns the pairs, as <see cref="Run"/>.
+    /// </summary>
+    public List<Pair> TallyFinish(Func<Guid, bool> allowed)
+    {
+        ByGuid((a, _) => allowed(a.Id));
+        return [.. pairs.OrderBy(p => p.A.Id)];
+    }
+
     private IEnumerable<ObjectRecord> FreeA => ctx.A.Objects.Where(o => !claimedA.Contains(o.Id));
     private IEnumerable<ObjectRecord> FreeB => ctx.B.Objects.Where(o => !claimedB.Contains(o.Id));
 
@@ -50,10 +81,10 @@ internal sealed class ObjectMatcher
     }
 
     /// <summary>Pass 2: the same Rhino object id, and the same kind family (an extrusion converted in place keeps its pair).</summary>
-    private void ByGuid()
+    private void ByGuid(Func<ObjectRecord, ObjectRecord, bool>? also = null)
     {
         foreach (var a in FreeA.ToList())
-            if (ctx.B.ObjectById.TryGetValue(a.Id, out var b) && !claimedB.Contains(b.Id) && SameFamily(a, b))
+            if (ctx.B.ObjectById.TryGetValue(a.Id, out var b) && !claimedB.Contains(b.Id) && SameFamily(a, b) && (also is null || also(a, b)))
                 Claim(a, b, MatchedBy.Guid, 1);
     }
 

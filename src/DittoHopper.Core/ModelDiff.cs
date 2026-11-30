@@ -27,7 +27,12 @@ public static class ModelDiff
     {
         var ctx = new DiffContext(a, b, settings ?? new DiffSettings(), geometry is not null);
         TableDiff.MatchTables(ctx);
-        var pairs = ObjectMatcher.Run(ctx);
+        return Finish(ctx, a, b, ObjectMatcher.Run(ctx), geometry);
+    }
+
+    /// <summary>The rest of <see cref="Match"/> once the tables are matched and the objects paired (the tally pairs its own).</summary>
+    internal static MatchedDiff Finish(DiffContext ctx, ModelSnapshot a, ModelSnapshot b, List<Pair> pairs, IGeometryService? geometry)
+    {
         TableDiff.InferLayers(ctx, pairs);
         TableDiff.MatchGroups(ctx, pairs);
         TableDiff.BuildEvents(ctx);
