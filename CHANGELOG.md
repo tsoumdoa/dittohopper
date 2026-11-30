@@ -296,6 +296,13 @@
       matched another's: only the id field the layout puts it in is cleared now, or the definitions differ;
     - an annotation's tolerance override was written unconverted, unlisted: every length an annotation overrides is
       set from the original's value and units, read back, and any mismatch listed.
+  - Fixed after Sol's fourth review (at 14ffe9d), each with its repro as a test that fails with the fix undone:
+    - a layer swap inside a nested definition passed across grids when the part's layer table was reordered (the
+      layer index in the bytes stayed the same): index-valued fields are references now, resolved and compared
+      through the tally's table maps, never bytes;
+    - a disposed file snapshot kept its copies of definition members' attributes: disposed with it;
+    - the own-id locator accepted an unrecognised chunk layout: every chunk type and version is required as
+      measured, or the definitions differ.
   - **Breaking:** several items on Model Diff's B are a tally, not "the first, with a warning" (several on A are still
     the first, with a warning).
   - **Fixed in the writer:** v3a passed a text's face name ("Regular") as its font to `AddText`, which made a style
