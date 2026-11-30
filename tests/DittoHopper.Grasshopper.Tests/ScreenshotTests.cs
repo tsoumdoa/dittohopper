@@ -251,6 +251,140 @@ public sealed class ScreenshotTests(RhinoHost host, ITestOutputHelper output)
         Save(shots, "write-zoomed-out", doc, write, 0.5f);
     });
 
+    /// <summary>
+    /// v3b on the canvas: Merge Models with its clash report in a Panel; Split Model with leftovers (the error, red, and the
+    /// Leftovers in a Panel, Write Model with nothing to write) and then with a catch-all (its parts' names, Write Model's four
+    /// new files); and Model Diff's tally, passing against the split parts and failing against two overlapping filters, with a
+    /// focused row and the Accounted tab. Files are generated into a temp folder; the .gh is never saved.
+    /// </summary>
+    [ScreenshotFact]
+    public void CaptureSplitMergeAndTallyOnTheCanvas() => host.Run(() =>
+    {
+        Gh.Load();
+        string shots = Directory.CreateDirectory(RhinoHost.ScreenshotFolder!).FullName;
+        string folder = Directory.CreateDirectory(Path.Combine(FixturePair.RunDirectory, "screenshot-v3b")).FullName;
+        string whole = AuthoringGhTests.Consultant(folder);
+        RectangleF Around(params IGH_DocumentObject[] objects) =>
+            objects.Select(o => o is GH_Component { Attributes: ReviewAttributes r } ? r.Extent : o.Attributes.Bounds).Aggregate(RectangleF.Union);
+        global::Grasshopper.Kernel.Special.GH_Panel Panel(GH_Document doc, IGH_Param from, float x, float y, float w, float h)
+        {
+            var panel = new global::Grasshopper.Kernel.Special.GH_Panel();
+            panel.CreateAttributes();
+            doc.AddObject(panel, false);
+            panel.AddSource(from);
+            panel.Attributes.Bounds = new RectangleF(x, y, w, h);
+            panel.Attributes.Pivot = new PointF(x, y);
+            return panel;
+        }
+
+        // Merge Models: two parts with a differing layer, renamed and reported.
+        string structure = AuthoringGhTests.Consultant(folder, "structure.3dm", loose: 1);
+        string facade = Path.Combine(folder, "facade.3dm");
+        using (var f = File3dm.Read(AuthoringGhTests.Consultant(folder, "facade-source.3dm", loose: 2)))
+        {
+            foreach (var l in f.AllLayers) if (l.Name == "Columns") l.Color = Color.SteelBlue;
+            Assert.True(f.Write(facade, 8));
+        }
+        using (var doc = new GH_Document { Enabled = true, FilePath = Path.Combine(folder, "merge.gh") })
+        {
+            var a = Gh.Add<OpenModelComponent>(doc);
+            Gh.Set(a.Params.Input[0], new GH_String(structure));
+            var b = Gh.Add<OpenModelComponent>(doc);
+            Gh.Set(b.Params.Input[0], new GH_String(facade));
+            var merge = Gh.Add<MergeModelsComponent>(doc);
+            Gh.Wire(a.Params.Output[0], merge.Params.Input[0]);
+            Gh.Wire(b.Params.Output[0], merge.Params.Input[0]);
+            Place(a, 40, 60);
+            Place(b, 40, 120);
+            Place(merge, 230, 90);
+            var report = Panel(doc, merge.Params.Output[1], 400, 40, 430, 190);
+            Gh.Solve(doc);
+            Save(shots, "merge-clash-report", doc, merge, 1.5f, Around(a, b, merge, report));
+        }
+
+        // Split Model with leftovers, then with a catch-all; Write Model and the tally downstream.
+        using (var doc = new GH_Document { Enabled = true, FilePath = Path.Combine(folder, "split.gh") })
+        {
+            var open = Gh.Add<OpenModelComponent>(doc);
+            Gh.Set(open.Params.Input[0], new GH_String(whole));
+            var names = new global::Grasshopper.Kernel.Parameters.Param_String { NickName = "Names" };
+            names.CreateAttributes();
+            doc.AddObject(names, false);
+            foreach (var n in new[] { "structure", "facade", "mep" }) names.PersistentData.Append(new GH_String(n));
+            var split = Gh.Add<SplitModelComponent>(doc);
+            Gh.Wire(open.Params.Output[0], split.Params.Input[0]);
+            Gh.Wire(names, split.Params.Input[1]);
+            var tree = new global::Grasshopper.Kernel.Data.GH_Structure<GH_String>();
+            string[][] patterns = [["Structure", "Structure::*"], ["Facade", "Facade::*"], ["MEP", "MEP::*"]];
+            for (int i = 0; i < patterns.Length; i++) foreach (var x in patterns[i]) tree.Append(new GH_String(x), new global::Grasshopper.Kernel.Data.GH_Path(i));
+            ((GH_PersistentParam<GH_String>)split.Params.Input[2]).SetPersistentData(tree);
+            var write = Gh.Add<WriteModelComponent>(doc);
+            Gh.Wire(split.Params.Output[0], write.Params.Input[0]);
+            Gh.Set(write.Params.Input[1], new GH_String("out/{Name}.3dm"));
+            Place(open, 40, 60);
+            Place(names, 40, 120);
+            Place(split, 230, 90);
+            Place(write, 470, 40);
+            var leftovers = Panel(doc, split.Params.Output[2], 230, 170, 200, 60);
+            Gh.Solve(doc);
+            Assert.NotEmpty(split.RuntimeMessages(GH_RuntimeMessageLevel.Error));
+            Save(shots, "split-leftovers-error", doc, write, 1.25f, Around(open, names, split, leftovers, write));
+
+            names.PersistentData.Append(new GH_String("rest"));
+            names.ExpireSolution(false);
+            tree.Append(new GH_String("*"), new global::Grasshopper.Kernel.Data.GH_Path(3));
+            ((GH_PersistentParam<GH_String>)split.Params.Input[2]).SetPersistentData(tree);
+            split.Params.Input[2].ExpireSolution(false);
+            var partNames = Panel(doc, split.Params.Output[1], 230, 170, 200, 80);
+            doc.RemoveObject(leftovers, false);
+            Gh.Solve(doc);
+            Assert.Empty(split.RuntimeMessages(GH_RuntimeMessageLevel.Error));
+            Assert.Equal(4, write.Files.Count);
+            Save(shots, "split-catch-all", doc, write, 1.25f, Around(open, names, split, partNames, write));
+
+            // The tally: the whole on A, the parts on B.
+            var tally = Gh.Add<ModelDiffComponent>(doc);
+            Gh.Wire(open.Params.Output[0], tally.Params.Input[0]);
+            Gh.Wire(split.Params.Output[0], tally.Params.Input[1]);
+            Place(tally, 470, 520);
+            Gh.Solve(doc);
+            Assert.Equal("TALLY PASS", tally.Verdict.Badge);
+            Save(shots, "tally-pass", doc, tally, 1.5f);
+            tally.SetTab(ReviewTab.Unchanged);
+            Save(shots, "tally-pass-accounted", doc, tally, 1.5f);
+        }
+
+        // A failing tally: two overlapping filters as the parts (Facade in both, Default in neither).
+        using (var doc = new GH_Document { Enabled = true, FilePath = Path.Combine(folder, "tally.gh") })
+        {
+            var open = Gh.Add<OpenModelComponent>(doc);
+            Gh.Set(open.Params.Input[0], new GH_String(whole));
+            FilterModelComponent Part(string[] layers, float y)
+            {
+                var f = Gh.Add<FilterModelComponent>(doc);
+                Gh.Wire(open.Params.Output[0], f.Params.Input[0]);
+                Gh.Set(f.Params.Input[1], [.. layers.Select(l => new GH_String(l))]);
+                Place(f, 230, y);
+                return f;
+            }
+            var one = Part(["Structure::*", "Facade::*"], 60);
+            var two = Part(["Facade::*", "MEP::*"], 130);
+            var tally = Gh.Add<ModelDiffComponent>(doc);
+            Gh.Wire(open.Params.Output[0], tally.Params.Input[0]);
+            Gh.Wire(one.Params.Output[0], tally.Params.Input[1]);
+            Gh.Wire(two.Params.Output[0], tally.Params.Input[1]);
+            Place(open, 40, 90);
+            Place(tally, 470, 40);
+            Gh.Solve(doc);
+            Assert.Equal("TALLY FAIL", tally.Verdict.Badge);
+            Save(shots, "tally-fail", doc, tally, 1.5f, Around(open, one, two, tally));
+            tally.Focus(tally.State.Review!.Rows.First(r => r.Filter == RowFilter.Doubled));
+            Gh.Solve(doc);
+            Save(shots, "tally-fail-focused", doc, tally, 1.5f);
+            Save(shots, "tally-fail-zoomed-out", doc, tally, 0.5f);
+        }
+    });
+
     private static void Place(IGH_DocumentObject o, float x, float y)
     {
         o.Attributes.Pivot = new PointF(x, y);

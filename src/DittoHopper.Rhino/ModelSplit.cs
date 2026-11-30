@@ -91,6 +91,12 @@ public static class ModelSplit
             b.Name = name;
             b.Label = name;
             b.Report.Add($"Part '{name}' of {(whole.Label.Length > 0 ? whole.Label : "the model")}: {Describe.Plural(objects.Count, "object")}.");
+            // A part can't keep a current layer it doesn't hold: it has none of its own, and the file written makes one current.
+            if (whole.Settings.CurrentLayer is Guid current && !model.Layers.Any(l => l.Id == current))
+            {
+                b.Settings = b.Settings with { CurrentLayer = null };
+                b.Report.Add($"The whole's current layer isn't in part '{name}', so the file written has its own current layer.");
+            }
             models.Add(b.Build());
         }
         foreach (var (g, inParts) in groupsIn.Where(kv => kv.Value.Count > 1).OrderBy(kv => kv.Key))

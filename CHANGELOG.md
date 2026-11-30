@@ -217,3 +217,49 @@
     - An open document's lights can't be written.
     - Render content, embedded files and other plug-ins' document data can't be carried, in the Model or in the file
       the write would replace.
+- v3b, version 0.3.0-beta.2: **Split Model, Merge Models and the tally check.** Both build Models in memory only:
+  nothing reaches disk until Write Model's Write button is clicked.
+  - **Merge Models** (Models, Prefix → Model, Report), on the Model panel. Models merge in list order; the first is
+    the base, whose settings, current layer and carried tables win. Prefix (none by default; one for all, or one per
+    model) puts text before each top-level layer, with `{File}`, `{Name}` and `{Index}`; `{File}::` nests a model's
+    layers under a layer named after its file, made with an id from its path. Same-named layers (the full path after
+    the prefix), block definitions (nested first), materials, linetypes, dimension styles and hatch patterns merge
+    when identical and are otherwise renamed `Name (file)` (then `(file 2)`, or `(2)` without a file), with what uses
+    them following; groups are never merged. A layer's visible, locked and expanded state is working state: the
+    earlier model's wins and the Report says so. Document user text keeps the base's value. Object ids two models
+    share (one template) get name-based ids for the later object; so do table ids taken under another name. A model
+    in other units is scaled about the origin into the base's (geometry, block definitions once and their placements,
+    hatch patterns, dimension styles, text height overrides), with a warning; linetype dash lengths and other
+    annotation overrides aren't scaled and are listed as losses. Named views and named construction planes merge into
+    the base's carried tables; another model's notes and lights are listed as lost. The Report travels on the Model,
+    and Write Model's rows show it.
+  - **Split Model** (Model and the rule's inputs → Models, Names, Leftovers), on the Model panel. Rules from the
+    right-click menu, saved in the `.gh` file and undoable: named layer patterns (the default: Names, and a Patterns
+    tree with one branch per name, one pattern per item; the first match wins; commas are part of names), top-level
+    layer, layer depth N, a user-text key. Objects that match no part are an error: no Models and no Names go out,
+    the error lists them by layer with counts (largest first, 12 shown) and suggests a catch-all part (`rest` ← `*`),
+    and names a leftover layer whose sublayers a pattern matches. Each part shares the whole's entries (ids kept) and
+    carries the layers its objects and their block definitions use with their parents, the definitions it uses at any
+    depth, and the materials, linetypes and groups they need; a group split across parts is in each, with a warning; a
+    definition no part uses is remarked.
+  - **The tally**: two or more Models (or paths) on Model Diff's B make a tally of A (the whole) against them (the
+    parts), one verdict per component. Each part is matched with the certain passes only, in two stages so an id two
+    parts share never claims the wrong object, and the tables are re-mapped by what the paired objects use. The panel
+    shows TALLY PASS or TALLY FAIL with the first reason, chips for Missing, In two parts, Extra, Changed and Events
+    (objects counted), the rows grouped by kind, layer and part, an Accounted tab per part, and the focused row drawn.
+    Pass is always set: every object of the whole in exactly one part, none extra, none changed. A Gate limits it to
+    layers; Scope isn't used. Diff Filter takes the kinds `missing`, `doubled`, `extra` and `changed`; Diff Preview
+    draws missing red, extra green, doubled and changed amber.
+  - **Breaking:** several items on Model Diff's B are a tally, not "the first, with a warning" (several on A are still
+    the first, with a warning).
+  - **Fixed in the writer:** v3a passed a text's face name ("Regular") as its font to `AddText`, which made a style
+    for a font of that name; the clean-up deleted it, and text came back at the default height, unlisted. It now
+    passes the font's name, and the audit compares each text's words, height, plane and style (a text whose style
+    RhinoCommon can't keep is listed).
+  - v3a follow-ups: Write Model reads a definition saved in an earlier input layout (Run, Backup, Version; Run, Version;
+    Run alone) by name, with defaults for absent inputs and Run dropped with its wire; an Undo or Redo drops a Write
+    click still queued, even with the plan unchanged.
+  - Limits (see design.md, "v3b as built"): with a prefix, a layer two parts share (the one their definitions'
+    members sit on) becomes one layer per part, so a diff of the merge against the original shows block content
+    changes for the definitions on the later copy (a tally passes); a tally can't confirm text and hatches scaled from
+    other units (the geometry ladder doesn't measure them): they show as changed.

@@ -7,8 +7,9 @@ description: >
   Compare two Rhino models in Grasshopper and see what changed, and just as
   clearly what did not. Each change is reported once, at its root cause; every
   matched pair says how it was matched. Model Diff is a review panel on the
-  canvas; a QA gate checks layers that must not change. Open Model and Write
-  Model author .3dm files with the diff as the check before every write.
+  canvas; a QA gate checks layers that must not change. Open Model, Merge
+  Models, Split Model and Write Model author .3dm files with the diff as the
+  check before every write, and a tally proves a split or merge lost nothing.
 url: https://github.com/tsoumdoa/dittohopper
 icon: icon.png
 keywords:

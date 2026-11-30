@@ -102,6 +102,17 @@ public sealed class ReviewPanel
 
     public static Color Rgb(int r, int g, int b) => Color.FromArgb(r, g, b);
 
+    /// <summary>A tally chip's count: the objects of that kind, or the table events.</summary>
+    private static int TallyCount(TallyResult t, RowFilter f) => f switch
+    {
+        RowFilter.Missing => t.Missing.Count,
+        RowFilter.Doubled => t.Doubled.Count,
+        RowFilter.Extra => t.Extra.Count,
+        RowFilter.Changed => t.Changed.Count,
+        RowFilter.Events => t.Events.Count,
+        _ => 0,
+    };
+
     public static Color ColorOf(ReviewStatus s) => s switch
     {
         ReviewStatus.Added => Added,
@@ -263,7 +274,8 @@ public sealed class ReviewPanel
         float chipH = 18;
         foreach (var f in review?.Filters ?? Review.DiffFilters)
         {
-            string text = Label(f), count = Describe.Count(review is null ? 0 : list.Count(f));
+            // A tally's chips count objects, as its verdict and footer do; a diff's count rows.
+            string text = Label(f), count = Describe.Count(review is null ? 0 : review.TallyResult is { } t ? TallyCount(t, f) : list.Count(f));
             float cw = 6 + 8 + 5 + Width(g, text, Small) + 4 + Width(g, count, Caps) + 8;
             if (cx > x + 10 && cx + cw > right - 10) { cx = x + 10; y += chipH + 5; }
             var rect = new RectangleF(cx, y, cw, chipH);
@@ -607,7 +619,9 @@ public sealed class ReviewPanel
         if (review is null) return items;
         if (review.Rows.Count == 0)
         {
-            items.Add(Message(g, "Nothing changed: every object and table entry in A is in B, identical.", width, ref y));
+            items.Add(Message(g, review.TallyResult is null
+                ? "Nothing changed: every object and table entry in A is in B, identical."
+                : "Nothing to report: every object of the whole is in exactly one part, unchanged, and no part has an extra one.", width, ref y));
             return items;
         }
         var focused = list.Focused;
@@ -804,7 +818,9 @@ public sealed class ReviewPanel
         var items = new List<Item>();
         if (review is null) return items;
         float y = 2;
-        items.Add(new Item { Top = y, Height = 20, Draw = (gg, x, yy, _) => Draw(gg, "UNCHANGED BY LAYER", Caps, Muted, x + 10, yy + 6) });
+        bool tally = review.TallyResult is not null;
+        string heading = tally ? "ACCOUNTED BY PART" : "UNCHANGED BY LAYER", word = tally ? "accounted" : "identical";
+        items.Add(new Item { Top = y, Height = 20, Draw = (gg, x, yy, _) => Draw(gg, heading, Caps, Muted, x + 10, yy + 6) });
         y += 20;
         string summary = review.UnchangedSummary;
         float sh = Wrapped(g, summary, Small, Muted, 0, 0, width - 20, maxLines: 4, draw: false);
@@ -813,7 +829,7 @@ public sealed class ReviewPanel
         y += sh + 6;
         foreach (var layer in review.Unchanged)
         {
-            string count = layer.Identical == layer.Objects ? $"{Describe.Count(layer.Identical)} identical" : $"{Describe.Count(layer.Identical)} of {Describe.Count(layer.Objects)} identical";
+            string count = layer.Identical == layer.Objects ? $"{Describe.Count(layer.Identical)} {word}" : $"{Describe.Count(layer.Identical)} of {Describe.Count(layer.Objects)} {word}";
             string? through = layer.ThroughTables > 0 ? $"{Describe.Count(layer.ThroughTables)} look different only through a layer, block, material or linetype they use" : null;
             float h = 5 + 15 + 13 + (through is null ? 0 : 13) + 4;
             float top = y;
@@ -834,7 +850,7 @@ public sealed class ReviewPanel
             y += h;
         }
         if (review.Unchanged.Count == 0)
-            items.Add(Message(g, "No object came through identical.", width, ref y));
+            items.Add(Message(g, tally ? "No part." : "No object came through identical.", width, ref y));
         return items;
     }
 
