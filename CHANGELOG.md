@@ -303,6 +303,11 @@
     - a disposed file snapshot kept its copies of definition members' attributes: disposed with it;
     - the own-id locator accepted an unrecognised chunk layout: every chunk type and version is required as
       measured, or the definitions differ.
+  - Fixed after Sol's fifth review (at 49177d2), each with its repro as a test that fails with the fix undone: built-in
+    hatch patterns (Solid against Hatch1) and system linetypes (Continuous against ByParent) compared alike across
+    grids, each resolved to one placeholder; every reference is now an entry, a special index compared as itself, or
+    unresolved (never verified), with an annotation's font resolved by name and a clipping plane never verified across
+    grids (design.md lists the audit). The own-id locator requires version 1.0 exactly.
   - **Breaking:** several items on Model Diff's B are a tally, not "the first, with a warning" (several on A are still
     the first, with a warning).
   - **Fixed in the writer:** v3a passed a text's face name ("Regular") as its font to `AddText`, which made a style
