@@ -45,7 +45,12 @@ public sealed class TallyRun
             for (int k = 2; names.Contains(unique, StringComparer.OrdinalIgnoreCase); k++) unique = $"{n} #{k}";
             names.Add(unique);
         }
-        var inputs = parts.Select((p, k) => new TallyInput(names[k], p.Part.Model) { Provenance = ProvenanceOf(whole, wholeModel, p.Part, p.Model) }).ToList();
+        // A Model listed twice is two inputs (round 2, item 7): its n-th occurrence among the parts is the merge's n-th input of it.
+        var inputs = parts.Select((p, k) =>
+        {
+            int occurrence = parts.Take(k).Count(q => ReferenceEquals(q.Part, p.Part));
+            return new TallyInput(names[k], p.Part.Model) { Provenance = ProvenanceOf(whole, wholeModel, p.Part, p.Model, occurrence) };
+        }).ToList();
         var result = Tally.Run(whole.Model, inputs, settings, k => new RhinoGeometryService(whole, parts[k].Part), gate);
         return new TallyRun(result, whole, [.. parts.Select(p => p.Part)], names);
     }
@@ -56,7 +61,7 @@ public sealed class TallyRun
     /// the id each of the part's entries has in it. "This very" is the same snapshot, so a whole or a part read again from
     /// a file has no provenance and is matched instead.
     /// </summary>
-    internal static TallyProvenance? ProvenanceOf(RhinoSnapshot whole, Model? wholeModel, RhinoSnapshot part, Model? partModel)
+    internal static TallyProvenance? ProvenanceOf(RhinoSnapshot whole, Model? wholeModel, RhinoSnapshot part, Model? partModel, int occurrence = 0)
     {
         if (partModel?.Lineage?.SplitOf is { } splitOf && ReferenceEquals(splitOf.Snapshot, whole))
         {
@@ -72,7 +77,7 @@ public sealed class TallyRun
             };
         }
         if (wholeModel is not null && ReferenceEquals(wholeModel.Snapshot, whole)
-            && wholeModel.Lineage?.MergedFrom.FirstOrDefault(i => ReferenceEquals(i.Input.Snapshot, part)) is { } input)
+            && wholeModel.Lineage?.MergedFrom.Where(i => ReferenceEquals(i.Input.Snapshot, part)).ElementAtOrDefault(occurrence) is { } input)
         {
             var map = input.Map;
             return new TallyProvenance(input.How)

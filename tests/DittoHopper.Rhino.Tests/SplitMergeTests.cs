@@ -904,11 +904,157 @@ public sealed class SplitMergeTests(RhinoHost host, ITestOutputHelper output)
         // A named view can't be rewritten in other units through RhinoCommon: left out, and listed, never carried in metres.
         Assert.DoesNotContain(back.AllNamedViews, v => v.Name == "Gate");
         Assert.Contains(merged.Model.Losses, l => l == "site.3dm: 1 named view can't be converted into the merged units (RhinoCommon can't rewrite a view's camera in a file): left out");
-        // The block member's annotation is scaled, and its length override is listed.
+        // The block member's annotation is scaled, and its length override with it (round 2, item 6: kept, not listed).
         var scaledMember = merged.Model.Blocks.Single(x => x.Name == "Sign").Members.Select(e => e.Shared).OfType<TextEntity>().Single();
         Assert.Equal(new Point3d(1, 0, 0), scaledMember.Plane.Origin); // 0.001 m, as 1 mm
-        Assert.Contains(merged.Model.Losses, l => l.StartsWith("site.3dm: 1 annotation overrides a length of its style", StringComparison.Ordinal));
+        Assert.True(scaledMember.IsPropertyOverridden(DimensionStyle.Field.TextGap));
+        Assert.DoesNotContain(merged.Model.Losses, l => l.Contains("annotation", StringComparison.Ordinal));
         Assert.Contains(CarriedTables.ConvertedOnMerge, c => c.StartsWith("named construction plane", StringComparison.Ordinal));
+    });
+
+    /// <summary>
+    /// Sol's review round 2, item 6: a block member's text overrides its text height and a length of its style, in a model
+    /// in metres merged into millimetres. The scaled style is renamed, and pointing the member at it dropped the scaled
+    /// height. Overrides are captured first now and set again, scaled, on the merged style: height 0.5 m is 500 mm, the gap
+    /// 0.25 m is 250 mm, both still overrides, and nothing is listed.
+    /// </summary>
+    [RhinoFact]
+    public void ReviewAMemberAnnotationsScaledOverridesSurviveItsRestyle() => host.Run(() =>
+    {
+        string folder = Folder("review-member-overrides");
+        var mm = Read(folder, "base.3dm", f => { Model.Setup(f); Model.Add(f, new Point(Point3d.Origin), Model.Layer(f, "A"), "origin"); });
+        var site = Read(folder, "site.3dm", f =>
+        {
+            Model.Setup(f);
+            f.Settings.ModelUnitSystem = global::Rhino.UnitSystem.Meters;
+            f.Settings.ModelAbsoluteTolerance = 0.001;
+            int layer = Model.Layer(f, "Site");
+            var text = TextEntity.Create("Gate", new Plane(new Point3d(1, 0, 0), Vector3d.ZAxis), new DimensionStyle(), false, 0, 0);
+            Model.Block(f, "Sign", [text], [new ObjectAttributes { LayerIndex = layer }]);
+            Model.Add(f, new InstanceReferenceGeometry(f.AllInstanceDefinitions.FindName("Sign")!.Id, Transform.Identity), layer, "sign");
+        });
+        var edit = site.Edit();
+        var sign = edit.Blocks.Single(x => x.Name == "Sign");
+        var member = sign.Members.Single();
+        var text = (TextEntity)member.Geometry;
+        var style = site.DimStyles.Single(d => d.Id == text.DimensionStyleId);
+        var own = style.Duplicate();
+        own.TextHeight = 0.5;
+        own.TextGap = 0.25;
+        own.SetFieldOverride(DimensionStyle.Field.TextHeight);
+        own.SetFieldOverride(DimensionStyle.Field.TextGap);
+        Assert.True(text.SetOverrideDimStyle(own));
+        Assert.True(text.IsPropertyOverridden(DimensionStyle.Field.TextHeight));
+        edit.Blocks[edit.Blocks.IndexOf(sign)] = sign with { Members = [new ObjectEntry(member.Id, text, member.Attributes)] };
+        site = edit.Build();
+        // One template: the base's style has the site's id, so the scaled (renamed) style gets a new id and the member is restyled.
+        var baseEdit = mm.Edit();
+        var baseStyle = baseEdit.DimStyles[0].Duplicate();
+        baseStyle.Id = style.Id;
+        baseStyle.Name = style.Name;
+        baseEdit.DimStyles[0] = baseStyle;
+        mm = baseEdit.Build();
+
+        var merged = ModelMerge.Merge([mm, site], []);
+        var result = merged.Model.Blocks.Single(x => x.Name == "Sign").Members.Select(e => e.Shared).OfType<TextEntity>().Single();
+        var mergedStyle = merged.Model.DimStyles.Single(d => d.Id == result.DimensionStyleId);
+        Assert.NotEqual(style.Id, mergedStyle.Id); // restyled: the scaled style is another entry
+        Assert.True(result.IsPropertyOverridden(DimensionStyle.Field.TextHeight));
+        Assert.True(result.IsPropertyOverridden(DimensionStyle.Field.TextGap));
+        using var seen = result.GetDimensionStyle(mergedStyle);
+        Assert.Equal(500, seen.TextHeight, 6);
+        Assert.Equal(250, seen.TextGap, 6);
+        Assert.DoesNotContain(merged.Model.Losses, l => l.Contains("annotation", StringComparison.Ordinal));
+    });
+
+    /// <summary>
+    /// Sol's review round 2, item 5: a block member leader overrides its arrow block, a definition listed after the leader's
+    /// own and given a new id by the merge (another model's definition of that name and id differs). The member was
+    /// remapped before the arrow was in the block map, so it kept naming the other model's arrow. It follows now, and still
+    /// does when its style is reassigned too.
+    /// </summary>
+    [RhinoTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ReviewABlockMemberLeadersArrowFollowsTheMerge(bool restyled) => host.Run(() =>
+    {
+        string folder = Folder("review-member-arrow-" + restyled);
+        Guid arrowId = Model.NameGuid("arrow");
+        var first = Read(folder, "base.3dm", f =>
+        {
+            Model.Setup(f);
+            int layer = Model.Layer(f, "A");
+            Model.Block(f, "Arrow", [new LineCurve(Point3d.Origin, new Point3d(1, 1, 0))], [new ObjectAttributes { LayerIndex = layer }]);
+            f.AllInstanceDefinitions.FindName("Arrow")!.Id = arrowId;
+            Model.Add(f, new Point(Point3d.Origin), layer, "origin");
+        });
+        var tags = Read(folder, "tags.3dm", f =>
+        {
+            Model.Setup(f);
+            int layer = Model.Layer(f, "A");
+            var leader = Leader.Create("Tag", Plane.WorldXY, new DimensionStyle(), [new Point3d(0, 0, 0), new Point3d(100, 100, 0)]);
+            Model.Block(f, "Tag", [leader], [new ObjectAttributes { LayerIndex = layer }]); // listed before the arrow
+            Model.Block(f, "Arrow", [new LineCurve(Point3d.Origin, new Point3d(2, -1, 0))], [new ObjectAttributes { LayerIndex = layer }]);
+            f.AllInstanceDefinitions.FindName("Arrow")!.Id = arrowId;
+            Model.Add(f, new InstanceReferenceGeometry(f.AllInstanceDefinitions.FindName("Tag")!.Id, Transform.Identity), layer, "tag");
+        });
+        // The leader's arrow block override, set in memory (a file written by File3dm doesn't keep it).
+        var tagEdit = tags.Edit();
+        var tag = tagEdit.Blocks.Single(x => x.Name == "Tag");
+        var entry = tag.Members.Single();
+        var member = (Leader)entry.Geometry;
+        member.LeaderArrowBlockId = arrowId;
+        tagEdit.Blocks[tagEdit.Blocks.IndexOf(tag)] = tag with { Members = [new ObjectEntry(entry.Id, member, entry.Attributes)] };
+        tags = tagEdit.Build();
+        Assert.Equal(arrowId, member.LeaderArrowBlockId); // the repro's premise
+        Assert.True(tags.Blocks.ToList().FindIndex(x => x.Name == "Tag") < tags.Blocks.ToList().FindIndex(x => x.Name == "Arrow"));
+        if (restyled)
+        {
+            // Its style differs from the base's of the same name, so the merge renames it and points the leader at the copy.
+            var edit = tags.Edit();
+            int k = edit.DimStyles.FindIndex(d => d.Id == member.DimensionStyleId);
+            var other = edit.DimStyles[k].Duplicate();
+            other.TextHeight *= 3;
+            edit.DimStyles[k] = other;
+            tags = edit.Build();
+            // One template: the base's style has the same id, so the differing one gets a new id and the leader is restyled.
+            var baseEdit = first.Edit();
+            var baseStyle = baseEdit.DimStyles[0].Duplicate();
+            baseStyle.Id = other.Id;
+            baseStyle.Name = other.Name;
+            baseEdit.DimStyles[0] = baseStyle;
+            first = baseEdit.Build();
+        }
+        var merged = ModelMerge.Merge([first, tags], []);
+        var renamed = merged.Model.Blocks.Single(x => x.Name == "Arrow (tags)");
+        Assert.NotEqual(arrowId, renamed.Id);
+        var leaderNow = (Leader)merged.Model.Blocks.Single(x => x.Name == "Tag").Members.Single().Shared;
+        Assert.Equal(renamed.Id, leaderNow.LeaderArrowBlockId);
+        if (restyled) Assert.NotEqual(member.DimensionStyleId, leaderNow.DimensionStyleId);
+        Assert.DoesNotContain(merged.Model.Losses, l => l.Contains("annotation", StringComparison.Ordinal));
+    });
+
+    /// <summary>
+    /// Sol's review round 2, item 7: a Model merged with itself is two inputs, the second given new ids. Its two
+    /// occurrences on the tally shared the first input's map, so the second copy's objects were missing and the first's
+    /// doubled. Each occurrence is its own input now, and the tally passes by provenance.
+    /// </summary>
+    [RhinoFact]
+    public void ReviewAModelMergedWithItselfTalliesByEachOccurrence() => host.Run(() =>
+    {
+        string folder = Folder("review-repeated-input");
+        var a = Read(folder, "a.3dm", f =>
+        {
+            Model.Setup(f);
+            int layer = Model.Layer(f, "A");
+            for (int k = 0; k < 3; k++) Model.Add(f, new Point(new Point3d(k, 0, 0)), layer, $"p{k}");
+        });
+        var merged = ModelMerge.Merge([a, a], []).Model;
+        Assert.Equal(6, merged.Objects.Count);
+        var t = Tally(merged, [a, a]).Result;
+        Assert.True(t.Pass, string.Join("; ", t.Why));
+        Assert.All(t.Parts, p => Assert.True(p.ByProvenance));
+        Assert.Equal(6, t.Accounted);
     });
 
     /// <summary>Item 11: a part in the same units with a tighter tolerance is warned about too.</summary>

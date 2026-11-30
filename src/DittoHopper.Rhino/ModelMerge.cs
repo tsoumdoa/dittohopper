@@ -493,6 +493,9 @@ public static class ModelMerge
             var map = new Dictionary<Guid, Guid>();
             remap.Blocks = map;
             int idClashes = 0;
+            // Member annotations wait for FixMembers, once every definition and style of this model is in the merged tables
+            // (round 2, item 5): an arrow block can be a definition added after the one the annotation sits in.
+            remap.DeferAnnotations = true;
             foreach (var blk in Ordered(model.Blocks))
             {
                 var members = blk.Members.Select(e => remap.Entry(e, e.Id)).ToList();
@@ -515,6 +518,7 @@ public static class ModelMerge
                 blockByName[name] = entry;
                 map[blk.Id] = id;
             }
+            remap.DeferAnnotations = false;
             if (idClashes > 0) Warn($"{Tag(i)}: {Describe.Plural(idClashes, "block definition id")} {(idClashes == 1 ? "was" : "were")} taken by another model's definition: given new ids; {(idClashes == 1 ? "its" : "their")} instances follow.");
             return map;
         }
@@ -603,7 +607,10 @@ public static class ModelMerge
             return map;
         }
 
-        /// <summary>The model's definitions added in this merge, their member annotations pointed at the merged styles.</summary>
+        /// <summary>
+        /// The model's definitions added in this merge, their member annotations remapped now that the block and style maps
+        /// are whole (round 2, items 5 and 6): scaled, pointed at the merged style and arrow blocks, their overrides kept.
+        /// </summary>
         private void FixMembers(int i, Dictionary<Guid, Guid> blocks, Remapper remap)
         {
             var added = blocks.Values.ToHashSet();
@@ -611,7 +618,8 @@ public static class ModelMerge
             {
                 var blk = b.Blocks[k];
                 if (!added.Contains(blk.Id) || !blk.Members.Any(e => e.Shared is AnnotationBase)) continue;
-                var members = blk.Members.Select(e => e.Shared is AnnotationBase ? remap.Restyle(e) : e).ToList();
+                var members = blk.Members.Select(e => e.Shared is AnnotationBase a && remap.Annotation(a) is var c && !ReferenceEquals(c, a)
+                    ? new ObjectEntry(e.Id, c, e.SharedAttributes.Duplicate(), owned: true) : e).ToList();
                 if (members.Zip(blk.Members).All(z => ReferenceEquals(z.First, z.Second))) continue;
                 var fixedEntry = blk with { Members = members };
                 b.Blocks[k] = fixedEntry;
@@ -677,7 +685,10 @@ public static class ModelMerge
         public Dictionary<Guid, Guid> Styles { get; set; } = [];
         public Func<Guid, DimensionStyle?> MergedStyles { get; set; } = _ => null;
 
-        private int lengthOverrides, arrowOverrides, fields, userData, scaledAnnotations;
+        private int unrestored, fields, userData, scaledAnnotations;
+
+        /// <summary>While definitions are added: annotations are left as they are, for <see cref="Annotation"/> once the maps are whole.</summary>
+        public bool DeferAnnotations { get; set; }
 
         public ObjectEntry Entry(ObjectEntry o, Guid id)
         {
@@ -687,23 +698,13 @@ public static class ModelMerge
             return new ObjectEntry(id, ReferenceEquals(g, o.Shared) ? g.Duplicate() : g, ReferenceEquals(a, o.SharedAttributes) ? a.Duplicate() : a, owned: true);
         }
 
-        /// <summary>A block member annotation (already scaled) pointed at its merged style.</summary>
-        public ObjectEntry Restyle(ObjectEntry e)
-        {
-            if (e.Shared is not AnnotationBase ann || !Styles.TryGetValue(ann.DimensionStyleId, out var style) || style == ann.DimensionStyleId) return e;
-            var c = (AnnotationBase)ann.Duplicate();
-            c.DimensionStyleId = style;
-            return new ObjectEntry(e.Id, c, e.SharedAttributes.Duplicate(), owned: true);
-        }
 
         /// <summary>Lists what this model's objects and members couldn't carry.</summary>
         public void Report(string tag, double s, Action<string> lose)
         {
             static string S(int n) => n == 1 ? "" : "s";
-            if (lengthOverrides > 0)
-                lose($"{tag}: {Describe.Plural(lengthOverrides, "annotation")} override{(lengthOverrides == 1 ? "s" : "")} a length of {(lengthOverrides == 1 ? "its" : "their")} style (arrow size, gaps, extension lengths…), which isn't scaled ×{s.ToString("0.######", System.Globalization.CultureInfo.InvariantCulture)} with the model");
-            if (arrowOverrides > 0)
-                lose($"{tag}: {Describe.Plural(arrowOverrides, "annotation")} override{(arrowOverrides == 1 ? "s" : "")} an arrow block that the merge renamed or gave a new id: the override still names the old one");
+            if (unrestored > 0)
+                lose($"{tag}: {Describe.Plural(unrestored, "annotation")} override{(unrestored == 1 ? "s" : "")} {(unrestored == 1 ? "its" : "their")} style (a length, an arrow block, text height…) in a way RhinoCommon didn't keep once the merge restyled{(s == 1 ? "" : " or scaled")} {(unrestored == 1 ? "it" : "them")}: {(unrestored == 1 ? "it follows" : "they follow")} the merged style there");
             if (fields > 0)
                 lose($"{tag}: {Describe.Plural(fields, "text")} {(fields == 1 ? "has a field" : "have fields")} naming an object the merge gave a new id: the field{S(fields)} still name{(fields == 1 ? "s" : "")} the old one");
             if (userData > 0)
@@ -737,6 +738,88 @@ public static class ModelMerge
 
         private Guid Block(Guid id) => id == Guid.Empty ? id : Blocks.TryGetValue(id, out var n) ? n : id;
 
+        /// <summary>Every field of a dimension style an annotation can override.</summary>
+        private static readonly DimensionStyle.Field[] AllFields =
+            [.. Enum.GetValues<DimensionStyle.Field>().Where(f => f is not DimensionStyle.Field.Unset and not DimensionStyle.Field.Count)];
+
+        /// <summary>
+        /// An annotation into the merged model (Sol's review round 2, items 5 and 6): scaled, pointed at its merged style, its
+        /// own arrow blocks (a leader's, a centre mark's) at the merged definitions, and every style property it overrides
+        /// kept. Assigning a style drops an annotation's overrides, and a transform doesn't scale them, so they are captured
+        /// from the original first (its style as it sees it, parent and overrides), scaled when the model is, their arrow
+        /// blocks mapped, and set again as overrides of the new style. Any override RhinoCommon doesn't keep is listed. The
+        /// annotation itself when nothing changes.
+        /// </summary>
+        public GeometryBase Annotation(AnnotationBase ann)
+        {
+            var overridden = ann.HasPropertyOverrides ? AllFields.Where(ann.IsPropertyOverridden).ToList() : [];
+            Guid style = Styles.TryGetValue(ann.DimensionStyleId, out var merged) ? merged : ann.DimensionStyleId;
+            bool restyle = style != ann.DimensionStyleId;
+            bool arrowsMove = References.ArrowBlocks(ann, id => ownStyles.FirstOrDefault(d => d.Id == id)).Any(id => Block(id) != id);
+            if (References.FieldIds(ann).Any(id => objects.TryGetValue(id, out var n) && n != id)) fields++;
+            if (!restyle && scale == 1 && !arrowsMove) return ann;
+
+            var c = (AnnotationBase)ann.Duplicate();
+            if (scale != 1)
+            {
+                scaledAnnotations++;
+                c.Transform(x);
+            }
+            if (restyle) c.DimensionStyleId = style;
+            if (c is Leader l && Block(l.LeaderArrowBlockId) is var la && la != l.LeaderArrowBlockId) l.LeaderArrowBlockId = la;
+            if (c is Centermark cm)
+            {
+                if (Block(cm.ArrowBlockId1) is var a1 && a1 != cm.ArrowBlockId1) cm.ArrowBlockId1 = a1;
+                if (Block(cm.ArrowBlockId2) is var a2 && a2 != cm.ArrowBlockId2) cm.ArrowBlockId2 = a2;
+            }
+            if (overridden.Count == 0) return c;
+
+            // The overrides, as the original sees them, scaled and their arrow blocks mapped, set again on the new style.
+            if (ownStyles.FirstOrDefault(d => d.Id == ann.DimensionStyleId) is not { } parent)
+            {
+                unrestored++;
+                return c;
+            }
+            using var effective = ann.GetDimensionStyle(parent);
+            var wanted = effective.Duplicate();
+            if (scale != 1) wanted.ScaleLengthValues(scale);
+            if (Block(wanted.ArrowBlockId1) is var w1 && w1 != wanted.ArrowBlockId1) wanted.ArrowBlockId1 = w1;
+            if (Block(wanted.ArrowBlockId2) is var w2 && w2 != wanted.ArrowBlockId2) wanted.ArrowBlockId2 = w2;
+            if (Block(wanted.LeaderArrowBlockId) is var wl && wl != wanted.LeaderArrowBlockId) wanted.LeaderArrowBlockId = wl;
+            wanted.ClearAllFieldOverrides();
+            foreach (var f in overridden) wanted.SetFieldOverride(f);
+            bool set = c.SetOverrideDimStyle(wanted);
+            // Kept: every field still overridden, with the value wanted (lengths and arrow blocks checked by value).
+            var target = MergedStyles(style) ?? parent;
+            using var now = c.GetDimensionStyle(target);
+            if (!set || overridden.Any(f => !c.IsPropertyOverridden(f)) || !SameOverrides(now, wanted, overridden)) unrestored++;
+            return c;
+        }
+
+        /// <summary>Whether <paramref name="now"/> has <paramref name="wanted"/>'s values in the overridden lengths, text height and arrow blocks.</summary>
+        private static bool SameOverrides(DimensionStyle now, DimensionStyle wanted, IReadOnlyList<DimensionStyle.Field> overridden)
+        {
+            static bool Near(double p, double q) => Math.Abs(p - q) <= 1e-9 * Math.Max(1, Math.Max(Math.Abs(p), Math.Abs(q)));
+            foreach (var f in overridden)
+            {
+                bool ok = f switch
+                {
+                    DimensionStyle.Field.TextHeight => Near(now.TextHeight, wanted.TextHeight),
+                    DimensionStyle.Field.Arrowsize => Near(now.ArrowLength, wanted.ArrowLength),
+                    DimensionStyle.Field.LeaderArrowsize => Near(now.LeaderArrowLength, wanted.LeaderArrowLength),
+                    DimensionStyle.Field.TextGap => Near(now.TextGap, wanted.TextGap),
+                    DimensionStyle.Field.ExtensionLineExtension => Near(now.ExtensionLineExtension, wanted.ExtensionLineExtension),
+                    DimensionStyle.Field.ExtensionLineOffset => Near(now.ExtensionLineOffset, wanted.ExtensionLineOffset),
+                    DimensionStyle.Field.ArrowBlockId1 => now.ArrowBlockId1 == wanted.ArrowBlockId1,
+                    DimensionStyle.Field.ArrowBlockId2 => now.ArrowBlockId2 == wanted.ArrowBlockId2,
+                    DimensionStyle.Field.LeaderArrowBlock => now.LeaderArrowBlockId == wanted.LeaderArrowBlockId,
+                    _ => true,
+                };
+                if (!ok) return false;
+            }
+            return true;
+        }
+
         private GeometryBase Geometry(GeometryBase g)
         {
             switch (g)
@@ -764,40 +847,7 @@ public static class ModelMerge
                     return made;
                 }
                 case AnnotationBase ann:
-                {
-                    var c = (AnnotationBase)ann.Duplicate();
-                    bool changed = false;
-                    if (Styles.TryGetValue(ann.DimensionStyleId, out var style) && style != ann.DimensionStyleId)
-                    {
-                        c.DimensionStyleId = style;
-                        changed = true;
-                    }
-                    if (c is Leader l && Block(l.LeaderArrowBlockId) is var la && la != l.LeaderArrowBlockId)
-                    {
-                        l.LeaderArrowBlockId = la;
-                        changed = true;
-                    }
-                    if (c is Centermark cm)
-                    {
-                        if (Block(cm.ArrowBlockId1) is var a1 && a1 != cm.ArrowBlockId1) { cm.ArrowBlockId1 = a1; changed = true; }
-                        if (Block(cm.ArrowBlockId2) is var a2 && a2 != cm.ArrowBlockId2) { cm.ArrowBlockId2 = a2; changed = true; }
-                    }
-                    // An arrow block an annotation overrides can't be re-pointed through RhinoCommon: listed when it moved.
-                    if (References.OverriddenArrows(ann).Any() && References.ArrowBlocks(ann, id => ownStyles.FirstOrDefault(d => d.Id == id)).Any(id => Block(id) != id))
-                        arrowOverrides++;
-                    if (References.FieldIds(ann).Any(id => objects.TryGetValue(id, out var n) && n != id)) fields++;
-                    if (scale != 1)
-                    {
-                        scaledAnnotations++;
-                        if (ann.HasPropertyOverrides && References.LengthFields.Any(ann.IsPropertyOverridden)) lengthOverrides++;
-                        bool overridden = ann.IsPropertyOverridden(DimensionStyle.Field.TextHeight);
-                        double height = ann.TextHeight;
-                        c.Transform(x);
-                        if (overridden) c.TextHeight = height * scale;
-                        changed = true;
-                    }
-                    return changed ? c : g;
-                }
+                    return DeferAnnotations ? g : Annotation(ann);
                 case Hatch h:
                 {
                     int pattern = Map(hatches, h.PatternIndex);
