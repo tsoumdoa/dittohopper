@@ -125,9 +125,18 @@ internal static class SnapshotReader
         var definitions = src.Blocks.Where(b => !b.Linked).ToDictionary(b => b.Id,
             b => (IReadOnlyList<GeometryBase>)[.. b.Members.Where(m => m.Geometry is not null)
                 .Select(m => shared ? Normalised(m.Geometry!) : Owned(m.Geometry!))]);
+        // Each member's attributes (the Model's own for a Model's snapshot, shared; else copies this snapshot owns and
+        // disposes) and its resolved references, for a tally across grids or units (round 4).
         var attributes = src.Blocks.Where(b => !b.Linked).ToDictionary(b => b.Id,
-            b => (IReadOnlyList<ObjectAttributes>)[.. b.Members.Where(m => m.Geometry is not null).Select(m => m.Attributes.Duplicate())]);
-        return new RhinoSnapshot(model, geometry, names, definitions, owns: !shared) { DefinitionAttributes = attributes };
+            b => (IReadOnlyList<ObjectAttributes>)[.. b.Members.Where(m => m.Geometry is not null).Select(m => shared ? m.Attributes : m.Attributes.Duplicate())]);
+        var references = src.Blocks.Where(b => !b.Linked).ToDictionary(b => b.Id,
+            b => (IReadOnlyList<DefinitionMember>)[.. b.Members.Where(m => m.Geometry is not null).Select(m => new DefinitionMember("",
+                Lookup(layerIds, m.Attributes.LayerIndex), Lookup(materialIds, m.Attributes.MaterialIndex), Lookup(linetypeIds, m.Attributes.LinetypeIndex),
+                [.. (m.Attributes.GetGroupList() ?? []).Select(i => Lookup(groupIds, i))],
+                (m.Geometry as InstanceReferenceGeometry)?.ParentIdefId,
+                m.Geometry is AnnotationBase a ? src.DimStyles.GetValueOrDefault(a.DimensionStyleId, a.DimensionStyleId.ToString()) : null,
+                m.Geometry is Hatch h ? src.HatchPatterns.GetValueOrDefault(h.PatternIndex, "?") : null))]);
+        return new RhinoSnapshot(model, geometry, names, definitions, owns: !shared) { DefinitionAttributes = attributes, DefinitionReferences = references };
     }
 
     private static Dictionary<int, Guid> IndexToId(IEnumerable<ModelComponent> items)

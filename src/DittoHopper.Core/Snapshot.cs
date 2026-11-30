@@ -188,3 +188,13 @@ public sealed record GeometrySignature
     /// <summary>Disconnected pieces of a mesh; 0 for other types.</summary>
     public int Components { get; init; }
 }
+
+/// <summary>
+/// A block definition's member as a tally compares it across grids or units (round 4): its full content, as opennurbs
+/// serialises it and normalised, with every index-valued reference set aside (layer, material, linetype, groups, a
+/// hatch's pattern), and those references resolved: table entries by id, compared through the tally's table maps (id,
+/// path, name, provenance); a nested definition by id, through the block map; a dimension style and a hatch pattern by
+/// name and content key. Two members are the same only when all of it is.
+/// </summary>
+public sealed record DefinitionMember(string Content, Guid Layer, Guid Material, Guid Linetype, IReadOnlyList<Guid> Groups,
+    Guid? Nested, string? Style, string? Pattern);

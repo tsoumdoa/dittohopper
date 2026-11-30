@@ -131,12 +131,13 @@ public static class Tally
     /// <param name="gate">Layer patterns: the tally checks only objects on matching layers (the whole's for missing, doubled,
     /// changed and ambiguous objects; the part's for extra ones). Empty: every object.</param>
     /// <param name="definitions">
-    /// A block definition's exact content key: its members' normalised serialization (<c>null</c> part: the whole's; else
-    /// the part's), or null when it can't be read. Where the whole and a part hash on different grids or units, a definition
-    /// an instance uses is verified only by equal keys (round 3).
+    /// A block definition's members, each its full normalised content and its resolved references (<c>null</c> part: the
+    /// whole's; else the part's), or null when they can't be read. Where the whole and a part hash on different grids or
+    /// units, a definition an instance uses is verified only when they are the same (rounds 3 and 4).
     /// </param>
     public static TallyResult Run(ModelSnapshot whole, IReadOnlyList<TallyInput> parts, DiffSettings? settings = null,
-        Func<int, IGeometryService?>? geometry = null, IReadOnlyList<string>? gate = null, Func<int?, Guid, string?>? definitions = null)
+        Func<int, IGeometryService?>? geometry = null, IReadOnlyList<string>? gate = null,
+        Func<int?, Guid, IReadOnlyList<DefinitionMember>?>? definitions = null)
     {
         if (parts.Count == 0) throw new ArgumentException("A tally needs at least one part.", nameof(parts));
         settings ??= new DiffSettings();
@@ -405,6 +406,35 @@ public static class Tally
             }
     }
 
+    /// <summary>
+    /// Whether two definitions' members are the same (round 4): as multisets, each member's full content equal, and each
+    /// reference the whole's member makes mapped through the tally's table maps to the part's member's. A reference that
+    /// doesn't map can't be verified, so they aren't. Index-valued fields are references here, never content: a layer
+    /// table reordered in the part leaves the bytes alike while the layers differ.
+    /// </summary>
+    internal static bool SameMembers(DiffContext ctx, IReadOnlyList<DefinitionMember> a, IReadOnlyList<DefinitionMember> b)
+    {
+        if (a.Count != b.Count) return false;
+        static Guid? Through(TableMap map, Guid id) => id == Guid.Empty ? Guid.Empty : map.Map(id);
+        static string Key(DefinitionMember m, Guid layer, Guid material, Guid linetype, IEnumerable<Guid> groups, Guid? nested) =>
+            string.Join("\u001f", m.Content, layer, material, linetype, string.Join(",", groups.Order()), nested?.ToString() ?? "-",
+                m.Style ?? "-", m.Pattern ?? "-");
+        var keysA = new List<string>(a.Count);
+        foreach (var m in a)
+        {
+            var groups = m.Groups.Select(g => Through(ctx.Groups, g)).ToList();
+            Guid? nested = m.Nested is Guid n ? ctx.Blocks.Map(n) : null;
+            if (Through(ctx.Layers, m.Layer) is not Guid layer || Through(ctx.Materials, m.Material) is not Guid material
+                || Through(ctx.Linetypes, m.Linetype) is not Guid linetype || groups.Any(g => g is null) || m.Nested is not null && nested is null)
+                return false;
+            keysA.Add(Key(m, layer, material, linetype, groups.Select(g => g!.Value), nested));
+        }
+        var keysB = b.Select(m => Key(m, m.Layer, m.Material, m.Linetype, m.Groups, m.Nested)).ToList();
+        keysA.Sort(StringComparer.Ordinal);
+        keysB.Sort(StringComparer.Ordinal);
+        return keysA.SequenceEqual(keysB, StringComparer.Ordinal);
+    }
+
     /// <summary>A definition and every definition nested in it, at any depth.</summary>
     private static HashSet<Guid> Closure(IReadOnlyDictionary<Guid, BlockRecord> blocks, Guid def)
     {
@@ -427,7 +457,8 @@ public static class Tally
     /// Any other case, a difference or a key that can't be read, makes the instance ambiguous: "can't verify block X
     /// (different tolerance or units)".
     /// </summary>
-    private static List<(Pair Pair, string Name)> VerifyDefinitions(DiffContext ctx, List<Pair> pairs, Func<Guid, string?> keyA, Func<Guid, string?> keyB)
+    private static List<(Pair Pair, string Name)> VerifyDefinitions(DiffContext ctx, List<Pair> pairs,
+        Func<Guid, IReadOnlyList<DefinitionMember>?> keyA, Func<Guid, IReadOnlyList<DefinitionMember>?> keyB)
     {
         var unverified = new List<(Pair, string)>();
         if (ctx.Header.HashGridsMatch) return unverified;
@@ -440,7 +471,7 @@ public static class Tally
         {
             if (verdicts.TryGetValue(db, out bool v)) return v;
             // A definition with no partner in the whole is a table event (added) the diff reports, and its instances' block differs.
-            v = !wholeOf.TryGetValue(db, out var da) || keyA(da) is { } a && keyB(db) is { } b && a == b;
+            v = !wholeOf.TryGetValue(db, out var da) || keyA(da) is { } a && keyB(db) is { } b && SameMembers(ctx, a, b);
             return verdicts[db] = v;
         }
         foreach (var p in pairs.Where(p => p.A.BlockDefinitionId is not null && p.B.BlockDefinitionId is Guid))

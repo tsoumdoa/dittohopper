@@ -267,12 +267,24 @@ public static class ModelFingerprint
         return fp;
     }
 
-    /// <summary>A block member's exact key: its geometry (a settled copy) and attributes without its own id, normalised, as hex.</summary>
-    internal static string MemberKey(GeometryBase g, ObjectAttributes a)
+    /// <summary>
+    /// A block member's full content (round 4): its type, its geometry (a settled copy) and its attributes as opennurbs
+    /// serialises them, normalised, in full (never a hash), with its own id and every index-valued reference set aside: the
+    /// attributes' layer, material and linetype indices and groups, a hatch's pattern index. Those are references, which
+    /// the tally resolves and compares beside this (<see cref="DefinitionMember"/>); in the bytes they'd be the same
+    /// numbers for different entries once a table is reordered.
+    /// </summary>
+    internal static string MemberContent(GeometryBase g, ObjectAttributes a)
     {
         using var copy = g.Duplicate();
+        if (copy is Hatch h) h.PatternIndex = 0;
         Settle(copy);
-        return new ExactHash("member").Add(copy.GetType().Name).Add(Normalised(copy)).Add(Normalised(Anonymous(a))).Finish().ToString("x32");
+        using var attributes = Anonymous(a);
+        attributes.LayerIndex = 0;
+        attributes.MaterialIndex = 0;
+        attributes.LinetypeIndex = 0;
+        attributes.RemoveFromAllGroups();
+        return copy.GetType().Name + ":" + Convert.ToBase64String(Normalised(copy)) + ":" + Convert.ToBase64String(Normalised(attributes));
     }
 
     private static UInt128 Entry(GeometryBase g, ObjectAttributes a)

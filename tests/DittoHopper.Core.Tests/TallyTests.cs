@@ -241,7 +241,9 @@ public sealed class TallyTests
         var part = w.Clone();
         part.Info = part.Info with { AbsoluteTolerance = 0.001, HashGrid = 0.001 };
 
-        TallyResult With(Func<int?, Guid, string?>? keys) => Tally.Run(w.Build(), [new TallyInput("B", part.Build())], definitions: keys);
+        static IReadOnlyList<DefinitionMember> Members(string content) => [new DefinitionMember(content, Guid.Empty, Guid.Empty, Guid.Empty, [], null, null, null)];
+        TallyResult With(Func<int?, Guid, string?>? keys) => Tally.Run(w.Build(), [new TallyInput("B", part.Build())],
+            definitions: keys is null ? null : (k, id) => keys(k, id) is { } c ? Members(c) : null);
         var none = With(null);
         Assert.False(none.Pass);
         var item = Assert.Single(none.Ambiguous);
@@ -259,6 +261,66 @@ public sealed class TallyTests
         Assert.False(nested.Pass);
         Assert.Contains("Inner", Assert.Single(nested.Ambiguous).Detail, StringComparison.Ordinal);
         Assert.False(With((k, id) => k is null ? "key:" + id : null).Pass); // a key that can't be read
+    }
+
+    /// <summary>
+    /// Sol's review round 4, item 1: two members swapped between Red and Blue, and those layers' order reversed in the
+    /// part's table: the layer indices in the bytes are the same, the layers aren't. Index-valued fields are references,
+    /// resolved and compared through the table maps, never content: the swap fails; the reordering alone passes; a
+    /// reference that doesn't map can't be verified.
+    /// </summary>
+    [Fact]
+    public void ADefinitionsMembersAreComparedByTheirResolvedLayers()
+    {
+        var w = new SnapshotBuilder();
+        var red = w.Layer("Red");
+        var blue = w.Layer("Blue");
+        var door = w.Block("Door", 1);
+        var placed = w.Instance(red, door);
+        var part = w.Clone();
+        part.Info = part.Info with { AbsoluteTolerance = 0.001, HashGrid = 0.001 };
+        var orphan = Guid.NewGuid();
+        TallyResult With(Guid leaf, Guid frame) => Tally.Run(w.Build(), [new TallyInput("B", part.Build())], definitions: (k, id) =>
+            k is null
+                ? [new DefinitionMember("leaf", red, Guid.Empty, Guid.Empty, [], null, null, null), new DefinitionMember("frame", blue, Guid.Empty, Guid.Empty, [], null, null, null)]
+                : [new DefinitionMember("leaf", leaf, Guid.Empty, Guid.Empty, [], null, null, null), new DefinitionMember("frame", frame, Guid.Empty, Guid.Empty, [], null, null, null)]);
+        Assert.True(With(red, blue).Pass);
+        var swapped = With(blue, red);
+        Assert.False(swapped.Pass);
+        Assert.Equal(placed, Assert.Single(swapped.Ambiguous).Whole);
+        Assert.False(With(orphan, blue).Pass); // a layer the whole doesn't have
+    }
+
+    /// <summary>
+    /// Sol's review round 4, item 3: a definition's own id is found only in the layout opennurbs writes, every chunk type
+    /// and version as measured. A changed chunk type (or version) is not guessed at: the field isn't found, nothing is
+    /// cleared, and the definitions count as different.
+    /// </summary>
+    [Fact]
+    public void ADefinitionsOwnIdIsFoundOnlyInTheLayoutItIsWrittenIn()
+    {
+        var own = Guid.NewGuid();
+        static byte[] Int(int v) => BitConverter.GetBytes(v);
+        static byte[] Chunk(uint tcode, params byte[][] content)
+        {
+            var body = content.SelectMany(c => c).ToArray();
+            return [.. BitConverter.GetBytes(tcode), .. BitConverter.GetBytes((long)body.Length), .. body];
+        }
+        byte[] Definition(uint inner = ArchiveNormaliser.AnonymousChunk, uint attributes = ArchiveNormaliser.AttributesChunk, int version = 1)
+        {
+            var attributesChunk = Chunk(attributes, Int(version), Int(0), [0, 1], own.ToByteArray(), [5, 0, 0, 0], new byte[4]);
+            var innerChunk = Chunk(inner, Int(1), Int(0), attributesChunk, Int(0), new byte[4]);
+            var data = Chunk(ArchiveNormaliser.ClassData, innerChunk, new byte[4]);
+            var id = Chunk(ArchiveNormaliser.ClassId, Guid.NewGuid().ToByteArray(), new byte[4]);
+            return Chunk(ArchiveNormaliser.ClassChunk, id, data);
+        }
+        Assert.True(ArchiveNormaliser.OwnIdField(Definition(), own, out int at, out var crcs));
+        Assert.True(Definition().AsSpan(at, 16).SequenceEqual(own.ToByteArray()));
+        Assert.Equal(3, crcs.Count);
+        Assert.False(ArchiveNormaliser.OwnIdField(Definition(attributes: 0x40008004), own, out _, out _)); // Sol's changed chunk type
+        Assert.False(ArchiveNormaliser.OwnIdField(Definition(inner: 0x40008001), own, out _, out _));
+        Assert.False(ArchiveNormaliser.OwnIdField(Definition(version: 2), own, out _, out _));
+        Assert.Null(ArchiveNormaliser.NormaliseDefinition(Definition(attributes: 0x40008004), [], own));
     }
 
     /// <summary>A GUID pairing whose geometry is exactly another object's is ambiguous, not a change.</summary>

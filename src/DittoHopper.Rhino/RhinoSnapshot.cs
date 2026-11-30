@@ -63,25 +63,32 @@ public sealed class RhinoSnapshot : IDisposable
     /// <summary>A live origin has changed or closed since, looked up now.</summary>
     public bool LiveOutOfDate => LiveOrigins.Any(o => o.OutOfDate);
 
-    /// <summary>Each definition's members' attributes (copies), index by index with <see cref="DefinitionGeometry"/>.</summary>
+    /// <summary>
+    /// Each definition's members' attributes, index by index with <see cref="DefinitionGeometry"/>: a Model's own (shared,
+    /// its to dispose) for a Model's snapshot, else copies this snapshot owns and disposes with its geometry (round 4).
+    /// </summary>
     internal IReadOnlyDictionary<Guid, IReadOnlyList<ObjectAttributes>> DefinitionAttributes { get; set; } = new Dictionary<Guid, IReadOnlyList<ObjectAttributes>>();
 
-    private readonly System.Collections.Concurrent.ConcurrentDictionary<Guid, string?> definitionKeys = new();
+    /// <summary>Each definition's members' references, resolved when it was read, index by index (round 4).</summary>
+    internal IReadOnlyDictionary<Guid, IReadOnlyList<DefinitionMember>> DefinitionReferences { get; set; } = new Dictionary<Guid, IReadOnlyList<DefinitionMember>>();
+
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<Guid, IReadOnlyList<DefinitionMember>?> definitionKeys = new();
 
     /// <summary>
-    /// A block definition's exact content key (round 3): each member's geometry and attributes (its own id aside) as
-    /// opennurbs serialises them, normalised (<see cref="ModelFingerprint"/>), as a sorted multiset. Equal keys mean the
-    /// members are byte for byte the same; null when the definition's members can't all be read (a linked one, say).
-    /// Computed on first use, for a tally across grids or units.
+    /// A block definition's members as a tally compares them across grids or units (rounds 3 and 4): each member's full
+    /// content, its geometry and attributes as opennurbs serialises them, normalised, with its own id and every
+    /// index-valued reference set aside (<see cref="ModelFingerprint.MemberContent"/>), and those references resolved (its
+    /// layer, material, linetype and groups by id, a nested definition by id, a style or hatch pattern by name). Null when
+    /// the members can't all be read (a linked definition, say). Computed on first use.
     /// </summary>
-    internal string? DefinitionKey(Guid definitionId) => (owner ?? this).definitionKeys.GetOrAdd(definitionId, id =>
+    internal IReadOnlyList<DefinitionMember>? DefinitionKey(Guid definitionId) => (owner ?? this).definitionKeys.GetOrAdd(definitionId, id =>
     {
         var geometry = DefinitionGeometry(id);
-        if (!DefinitionAttributes.TryGetValue(id, out var attributes) || attributes.Count != geometry.Count
+        if (!DefinitionAttributes.TryGetValue(id, out var attributes) || !DefinitionReferences.TryGetValue(id, out var references)
+            || attributes.Count != geometry.Count || references.Count != geometry.Count
             || Model.Blocks.FirstOrDefault(b => b.Id == id) is not { } record || record.Members.Count != geometry.Count)
             return null;
-        var keys = geometry.Select((g, i) => ModelFingerprint.MemberKey(g, attributes[i])).Order(StringComparer.Ordinal);
-        return string.Join("|", keys);
+        return [.. geometry.Select((g, i) => references[i] with { Content = ModelFingerprint.MemberContent(g, attributes[i]) })];
     });
 
     /// <summary>Owned copies of the top-level geometry, by object id.</summary>
@@ -101,6 +108,8 @@ public sealed class RhinoSnapshot : IDisposable
         disposed = true;
         foreach (var e in geometry.Values) e.Geometry.Dispose();
         foreach (var g in definitions.Values.SelectMany(d => d)) g.Dispose();
+        // The member attributes it copied (round 4): only a snapshot that owns its geometry made copies.
+        foreach (var a in DefinitionAttributes.Values.SelectMany(d => d)) a.Dispose();
     }
 
     internal HashNames Names { get; }
@@ -117,7 +126,7 @@ public sealed class RhinoSnapshot : IDisposable
     /// the view does nothing, and it is unusable once this snapshot is disposed.
     /// </summary>
     public RhinoSnapshot WithModel(ModelSnapshot model) =>
-        new(model, Geometry, Names, definitions, owner ?? this, owns) { DocumentSerialNumber = DocumentSerialNumber, DocumentVersion = DocumentVersion, LiveOrigins = LiveOrigins, DefinitionAttributes = DefinitionAttributes };
+        new(model, Geometry, Names, definitions, owner ?? this, owns) { DocumentSerialNumber = DocumentSerialNumber, DocumentVersion = DocumentVersion, LiveOrigins = LiveOrigins, DefinitionAttributes = DefinitionAttributes, DefinitionReferences = DefinitionReferences };
 
     /// <summary>
     /// A block definition's member geometry, in definition space (empty for a linked or unknown definition). Nested

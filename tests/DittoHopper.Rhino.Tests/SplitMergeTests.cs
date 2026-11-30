@@ -666,12 +666,14 @@ public sealed class SplitMergeTests(RhinoHost host, ITestOutputHelper output)
     {
         string folder = Folder("review-block-grid");
         DModel Make(string name, double tolerance, double offset = 0, global::Rhino.UnitSystem units = global::Rhino.UnitSystem.Millimeters,
-            double nestedScale = 1, bool swapLayers = false) => Read(folder, name, f =>
+            double nestedScale = 1, bool swapLayers = false, bool reverseLayers = false) => Read(folder, name, f =>
         {
             Model.Setup(f);
             f.Settings.ModelUnitSystem = units;
             f.Settings.ModelAbsoluteTolerance = tolerance;
-            int red = Model.Layer(f, "Red"), blue = Model.Layer(f, "Blue");
+            int red, blue;
+            if (reverseLayers) (blue, red) = (Model.Layer(f, "Blue"), Model.Layer(f, "Red"));
+            else (red, blue) = (Model.Layer(f, "Red"), Model.Layer(f, "Blue"));
             var leaf = Brep.CreateFromBox(new BoundingBox(new Point3d(offset, 0, 0), new Point3d(offset + 400, 50, 2000)));
             var frame = new LineCurve(new Point3d(0, 0, 0), new Point3d(0, 0, 2000));
             f.AllInstanceDefinitions.Add("Handle", "", Point3d.Origin, [leaf, frame],
@@ -705,6 +707,12 @@ public sealed class SplitMergeTests(RhinoHost host, ITestOutputHelper output)
         // Two members' layers swapped inside the nested definition, on a finer grid.
         var swapped = Matched(whole, [Make("swapped.3dm", 0.001, swapLayers: true)]).Result;
         Assert.True(Fails(swapped), string.Join("; ", swapped.Why));
+        // Sol's round 4 repro: the swap with the two layers' order reversed in the part's table, so each member's layer index
+        // is what it was. Layer references are resolved, never compared as bytes: it fails; the reordering alone passes.
+        var hidden = Matched(whole, [Make("hidden.3dm", 0.001, swapLayers: true, reverseLayers: true)]).Result;
+        Assert.True(Fails(hidden), string.Join("; ", hidden.Why));
+        var reordered = Matched(whole, [Make("reordered.3dm", 0.001, reverseLayers: true)]).Result;
+        Assert.True(reordered.Pass, string.Join("; ", reordered.Why));
     });
 
     /// <summary>
@@ -1160,6 +1168,38 @@ public sealed class SplitMergeTests(RhinoHost host, ITestOutputHelper output)
         Assert.True(t.Pass, string.Join("; ", t.Why));
         Assert.All(t.Parts, p => Assert.True(p.ByProvenance));
         Assert.Equal(6, t.Accounted);
+    });
+
+    /// <summary>
+    /// Sol's review round 4, item 2: a file's snapshot copies its definitions' member attributes; disposing it disposed the
+    /// geometry and kept those native copies. They are disposed with it now. A Model's snapshot shares the Model's own
+    /// attributes, which stay the Model's: never copied, never disposed by the snapshot.
+    /// </summary>
+    [RhinoFact]
+    public void ReviewADisposedSnapshotDisposesTheMemberAttributesItOwns() => host.Run(() =>
+    {
+        string folder = Folder("review-snapshot-dispose");
+        string path = Path.Combine(folder, "blocks.3dm");
+        using (var f = new File3dm())
+        {
+            Model.Setup(f);
+            int layer = Model.Layer(f, "Blocks");
+            Model.Block(f, "Door", [new LineCurve(Point3d.Origin, new Point3d(0, 0, 2000)), new LineCurve(Point3d.Origin, new Point3d(900, 0, 0))],
+                [Model.Attr(layer, "a"), Model.Attr(layer, "b")]);
+            Assert.True(f.WriteWithLog(path, new File3dmWriteOptions(), out var log), log);
+        }
+        var snapshot = RhinoSnapshot.FromFile(path);
+        var owned = snapshot.DefinitionAttributes.Values.SelectMany(a => a).ToList();
+        Assert.Equal(2, owned.Count);
+        Assert.All(owned, a => Assert.False(a.Disposed));
+        snapshot.Dispose();
+        Assert.All(owned, a => Assert.True(a.Disposed));
+
+        var model = ModelReader.FromFile(path);
+        var shared = model.Snapshot.DefinitionAttributes.Values.SelectMany(a => a).ToList();
+        Assert.Equal(model.Blocks.Single().Members.Select(e => e.SharedAttributes), shared); // the Model's own, by reference
+        model.Snapshot.Dispose(); // a Model's snapshot owns nothing
+        Assert.All(shared, a => Assert.False(a.Disposed));
     });
 
     /// <summary>Item 11: a part in the same units with a tighter tolerance is warned about too.</summary>
