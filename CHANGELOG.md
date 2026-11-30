@@ -243,13 +243,35 @@
     depth, and the materials, linetypes and groups they need; a group split across parts is in each, with a warning; a
     definition no part uses is remarked.
   - **The tally**: two or more Models (or paths) on Model Diff's B make a tally of A (the whole) against them (the
-    parts), one verdict per component. Each part is matched with the certain passes only, in two stages so an id two
-    parts share never claims the wrong object, and the tables are re-mapped by what the paired objects use. The panel
-    shows TALLY PASS or TALLY FAIL with the first reason, chips for Missing, In two parts, Extra, Changed and Events
+    parts), one verdict per component. A part Split Model or Merge Models made from this whole is matched by its
+    recorded provenance (the whole's id of each of its objects and table entries, every reassignment included); a
+    part without it (read from a file) by the certain passes only, and any pairing the evidence disagrees about (a
+    GUID one way, the geometry another) is **ambiguous**, a failure. An instance is changed when a definition it uses,
+    its own or a nested one, changed. The panel
+    shows TALLY PASS or TALLY FAIL with the first reason, chips for Missing, In two parts, Extra, Changed, Ambiguous and Events
     (objects counted), the rows grouped by kind, layer and part, an Accounted tab per part, and the focused row drawn.
-    Pass is always set: every object of the whole in exactly one part, none extra, none changed. A Gate limits it to
-    layers; Scope isn't used. Diff Filter takes the kinds `missing`, `doubled`, `extra` and `changed`; Diff Preview
-    draws missing red, extra green, doubled and changed amber.
+    Pass is always set: every object of the whole in exactly one part, none extra, none changed, none ambiguous, and
+    False when any live document the whole or a part came from has changed since. A Gate limits it to
+    layers; Scope isn't used. Diff Filter takes the kinds `missing`, `doubled`, `extra`, `changed` and `ambiguous`;
+    Diff Preview draws missing red, extra green, doubled, changed and ambiguous amber.
+  - Fixed after review (Sol, PR #13 at 9eff4dc), each with its repro as a test that fails with the fix undone:
+    1. a tally passed an object moved to another existing layer (the tables were re-mapped by a vote of the paired
+       objects): provenance decides now, and the vote is gone;
+    2. a duplicate moved into a missing object's place stood in for it: provenance, and an ambiguous pairing fails;
+    3. an edit inside a placed block's own definition passed: its instances are changed;
+    4. a custom hatch pattern replaced at the same index passed (patterns read from a file report index -1): a Model
+       carries each pattern's index, used by snapshots, fingerprints, Merge and the writer;
+    5. a stale tally kept Pass True: Model Diff watches every live source of a tally;
+    6. same-named layers merged though their user text differed: every table entry is compared whole, after mapping,
+       with only its identity (and a layer's working state) set aside;
+    7. Split dropped dimension styles' arrow blocks and Merge didn't re-point them: carried and remapped, with leader
+       and centre mark arrows (every id-valued reference audited: design.md);
+    8. merging a merge again could reuse a generated id: a counter retries until the id is free;
+    9. a re-pointed instance lost its user dictionary: kept, and other plug-in data is listed as lost;
+    10. named construction planes and block members' text heights weren't converted between units: converted; a
+        named view from other units is left out and listed, as are annotation length overrides (every carried length
+        audited: design.md);
+    11. a tighter tolerance in the same units wasn't warned: it is.
   - **Breaking:** several items on Model Diff's B are a tally, not "the first, with a warning" (several on A are still
     the first, with a warning).
   - **Fixed in the writer:** v3a passed a text's face name ("Regular") as its font to `AddText`, which made a style

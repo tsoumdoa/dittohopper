@@ -100,8 +100,8 @@ document.
 | Split Model | Model, and the rule's inputs | Models, Names, Leftovers | One Model per part, by named layer patterns (the default), top-level layer, layer depth or a user-text key; objects that match no part are an error (below) |
 | Diff Settings | Key, Tolerance, Ignore | Settings | Optional: the user-text key that identifies objects, the shape tolerance (empty = auto), and properties to ignore |
 | Model Diff | A, B, Settings, Scope, Gate | Result, Changes, Focus, Pass | Diffs A (before) against B (after) and is the review panel (above). A and B: Models or `.3dm` paths; B empty is the open document, live. Two or more Models on B are a tally of A against them (below) |
-| Diff Filter | Result, Kind, Layers | Objects, Info, Events | Changed objects by kind (`added`, `removed`, `modified`, `placement`/`moved`, `layer`, `color`, `needs look`, `review`, a detector such as `tiny-nudge`…; for a tally `missing`, `doubled`, `extra`, `changed`) and layer, in the Rhino document's units; Info says what changed, what didn't and how each was matched; Events lists the table events |
-| Diff Preview | Result, Ghost A | | Draws the diff: added green, removed red, modified amber, unchanged grey, blue where only a layer, block, material or linetype the object uses changed. A tally: missing red, extra green, doubled and changed amber |
+| Diff Filter | Result, Kind, Layers | Objects, Info, Events | Changed objects by kind (`added`, `removed`, `modified`, `placement`/`moved`, `layer`, `color`, `needs look`, `review`, a detector such as `tiny-nudge`…; for a tally `missing`, `doubled`, `extra`, `changed`, `ambiguous`) and layer, in the Rhino document's units; Info says what changed, what didn't and how each was matched; Events lists the table events |
+| Diff Preview | Result, Ghost A | | Draws the diff: added green, removed red, modified amber, unchanged grey, blue where only a layer, block, material or linetype the object uses changed. A tally: missing red, extra green, doubled, changed and ambiguous amber |
 | Write Model | Model, Path, Settings, Scope, Gate, Backup, Version | Result, Paths, Written | Writes each Model to a `.3dm` file; its body is the review of each write (below) |
 | Stamp IDs | Objects, Key, Run | Objects | Writes a `diff:uid` into objects that lack one, once per press of a Button on Run. The only component that changes the model |
 
@@ -127,8 +127,8 @@ layer and carried tables win. **Prefix** (none by default) puts text before each
 for every model or one per model: `{File}::` nests a model's layers under a layer named after its file, `{File}-`
 renames them (`{Name}` and `{Index}` work too). Entries with the same name in two models (layers by full path, block
 definitions, materials, linetypes, dimension styles) merge when they're identical; otherwise the later one is
-renamed `Walls (facade)` and what uses it follows. A layer's visible, locked and expanded state doesn't count: the
-earlier model's is kept. Groups are never merged. An object id two models share (files from one template) gets a new
+renamed `Walls (facade)` and what uses it follows. Identical means every property, user text included; only a
+layer's visible, locked and expanded state doesn't count: the earlier model's is kept. Groups are never merged. An object id two models share (files from one template) gets a new
 id for the later object, derived from its inputs, so a rerun gives the same ids. A model in other units is scaled
 into the base's. The **Report** lists every clash, rename, conversion and id change; it travels on the Model, so Write
 Model shows it too. What a merge can't carry (another model's notes and lights, linetype dash lengths in a scaled
@@ -152,9 +152,14 @@ that uses them), and the materials, linetypes and groups they need.
 **The tally:** connect the whole to Model Diff's A and the parts (Split Model's Models, or the files a merge was made
 from) to B. Two or more Models on B make a tally, not several diffs. The panel says **TALLY PASS** when every object of
 the whole is in exactly one part, no part has an extra object and nothing changed; otherwise **TALLY FAIL** with the
-first reason, and rows for objects missing from every part, in two or more parts, extra in a part, and changed. Table
-events (a layer renamed by a prefix or a clash) are listed and never fail a tally. Pass is always set; a Gate limits
-the tally to layers.
+first reason, and rows for objects missing from every part, in two or more parts, extra in a part, changed, and
+ambiguous. Parts straight from Split Model, or the Models a merge was made from, are matched by what DittoHopper
+recorded when it made them (each object's and table entry's id in the whole), so a move to another layer or a
+duplicate in a missing object's place always shows. Parts read from files are matched by id, stable key and geometry;
+where those disagree (an id points at one object, the geometry at another) the row is **ambiguous** and the tally
+fails. An instance whose block definition changed, its own or a nested one, is changed. Table events (a layer renamed
+by a prefix or a clash) are listed and never fail a tally. Pass is always set, and turns False when a live document
+the whole or a part came from changes; a Gate limits the tally to layers.
 
 ## Writing models: Write Model
 
