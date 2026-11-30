@@ -611,13 +611,38 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
     /// read with the active-document switch count then. It runs only if all of them still hold.
     /// </summary>
     private sealed record WriteRequest(GH_Document Document, long Generation, string Key, IReadOnlyList<string>? Only,
-        IReadOnlyList<uint> LiveDocuments, long ActiveEpoch);
+        IReadOnlyList<uint> LiveDocuments, long ActiveEpoch)
+    {
+        /// <summary>The Undo and Redo count of the definition when it was asked for: any since drops it, plan unchanged or not.</summary>
+        public long Undos { get; init; }
+    }
+
+    /// <summary>
+    /// How many Undos and Redos this component's definition has seen (v3b follow-up). An Undo or Redo drops a click still
+    /// waiting for its solution to end and a write already posted, even when the plan is unchanged (a display-only undo):
+    /// the user is going back, so the click no longer stands for what is on the canvas.
+    /// </summary>
+    private long undos;
+
+    protected override void UndoneOrRedone(GH_Document document)
+    {
+        undos++;
+        if (pendingClick is not null)
+        {
+            pendingClick = null;
+            Say("The write was dropped: an Undo or Redo happened before it ran. Check the review and press Write again.");
+        }
+    }
 
     /// <summary>Moves on every expiry, input change, edit, removal and unload: a write asked for before it is dropped.</summary>
     private long generation;
 
+    /// <summary>How many times this component expired: for tests.</summary>
+    internal long Expiries { get; private set; }
+
     public override void ExpireSolution(bool recompute)
     {
+        Expiries++;
         generation++;
         base.ExpireSolution(recompute);
     }
@@ -628,7 +653,7 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
         if (OnPingDocument() is not { } doc) return;
         PostedWrites++;
         var live = Files.Select(f => f.Model.LiveSource?.Document).OfType<uint>().Distinct().ToList();
-        var request = new WriteRequest(doc, generation, key, only, live, UiQueue.ActiveDocumentEpoch);
+        var request = new WriteRequest(doc, generation, key, only, live, UiQueue.ActiveDocumentEpoch) { Undos = undos };
         UiQueue.Post(() => Commit(request), why =>
         {
             Say($"The write was dropped: {why}. Check the review and press Write again.");
@@ -641,6 +666,7 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
     {
         if (!ReferenceEquals(OnPingDocument(), r.Document) || r.Document.Context is GH_DocumentContext.Unloaded or GH_DocumentContext.Close)
             return "its definition was closed, or the component removed";
+        if (r.Undos != undos) return "an Undo or Redo happened after it was asked for";
         if (r.Generation != generation) return "the definition changed after it was asked for";
         if (r.LiveDocuments.Count > 0 && (r.ActiveEpoch != UiQueue.ActiveDocumentEpoch
             || r.LiveDocuments.Any(sn => RhinoDoc.FromRuntimeSerialNumber(sn) is null)
@@ -923,28 +949,45 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
         {
             expandedPath = null;
         }
-        // Saved by an earlier v3a head with the Run input (round 13: removed): inputs Model … Gate, Run, Backup, Version.
-        // Grasshopper reads inputs by index, so its chunk would land on Backup (and Backup's on Version): those inputs are
-        // read again from the chunks that are theirs, and the Run input is ignored (nothing reads it), with a remark.
-        int run = LegacyRunInput(reader);
-        if (run >= 0) LegacyAutoIgnored = true;
+        // Saved by an earlier v3a head in another input layout (Run, Backup, Version; Run, Version; Run alone…). Grasshopper
+        // reads inputs by index, so the saved input chunks are put in this version's order by name first: absent inputs get
+        // their defaults, and Run, with its wire, is dropped. No input ever reads another input's value or source.
+        if (NormaliseInputs(reader)) LegacyAutoIgnored = true;
         Attributes?.ExpireLayout();
-        bool read = base.Read(reader);
-        if (run >= 0)
-            for (int i = run; i < Params.Input.Count; i++)
-                if (reader.FindChunk("param_input", i + 1) is { } own)
-                {
-                    Params.Input[i].RemoveAllSources();
-                    read &= Params.Input[i].Read(own);
-                }
-        return read;
+        return base.Read(reader);
     }
 
-    /// <summary>The index of a saved Run input (an earlier v3a head's), or -1.</summary>
-    private static int LegacyRunInput(GH_IReader reader)
+    /// <summary>
+    /// Puts the saved input chunks (<c>param_input</c>) in this version's order, by each chunk's saved Name, before
+    /// Grasshopper reads them by index: an input saved elsewhere moves to its own index, an input not saved gets a chunk of
+    /// its default (Backup False, Version 8: what a new component has), and a chunk of an input this version doesn't have
+    /// (Run) is dropped, with its source. Returns whether a Run input was saved. An archive whose input chunks don't all
+    /// have names is read as it is.
+    /// </summary>
+    internal bool NormaliseInputs(GH_IReader reader)
     {
-        for (int i = 0; reader.ChunkExists("param_input", i); i++)
-            if (reader.FindChunk("param_input", i) is { } input && input.ItemExists("Name") && input.GetString("Name") == "Run") return i;
-        return -1;
+        if (reader is not GH_Chunk root) return false;
+        var saved = root.Chunks.OfType<GH_Chunk>().Where(c => c.Name == "param_input").ToList();
+        static string? NameOf(GH_Chunk c) => c.ItemExists("Name") ? c.GetString("Name") : null;
+        bool run = saved.Any(c => NameOf(c) == "Run");
+        var current = Params.Input.Select(p => p.Name).ToList();
+        bool inOrder = saved.Count == current.Count && saved.OrderBy(c => c.Index).Select(c => (c.Index, NameOf(c)))
+            .SequenceEqual(current.Select((n, i) => (i, (string?)n)));
+        if (inOrder || saved.Any(c => NameOf(c) is null)) return run;
+        var byName = new Dictionary<string, GH_Chunk>(StringComparer.Ordinal);
+        foreach (var c in saved.OrderBy(c => c.Index)) byName.TryAdd(NameOf(c)!, c);
+        WriteModelComponent? defaults = null; // a new component's inputs: their defaults, and no source
+        var chunks = new List<GH_LooseChunk>();
+        for (int i = 0; i < current.Count; i++)
+        {
+            var copy = new GH_LooseChunk("param_input");
+            if (byName.TryGetValue(current[i], out var own)) copy.CopyValuesFromChunk(own);
+            else if (!(defaults ??= new WriteModelComponent()).Params.Input[i].Write(copy)) return run;
+            chunks.Add(copy);
+        }
+        foreach (var c in saved) root.RemoveChunk(c);
+        for (int i = 0; i < chunks.Count; i++) ((GH_Chunk)root.CreateChunk("param_input", i)).CopyValuesFromChunk(chunks[i]);
+        return run;
     }
+
 }
