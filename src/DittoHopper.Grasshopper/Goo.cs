@@ -72,6 +72,12 @@ public abstract class DittoComponent(string name, string nickname, string descri
     /// <summary>The end of a solution of this component's document: no solution is running any more (Write Model writes here).</summary>
     protected virtual void SolutionEnded(GH_Document document) { }
 
+    /// <summary>
+    /// An Undo or Redo in this component's document. Grasshopper raises it inside <c>PerformUndo</c>/<c>PerformRedo</c>,
+    /// before the solution that undo starts (measured in v3a), whether or not the undo touches this component.
+    /// </summary>
+    protected virtual void UndoneOrRedone(GH_Document document) { }
+
     private void Bind(GH_Document? document)
     {
         if (ReferenceEquals(bound, document)) return;
@@ -79,12 +85,19 @@ public abstract class DittoComponent(string name, string nickname, string descri
         {
             bound.SolutionStart -= OnSolutionStart;
             bound.SolutionEnd -= OnSolutionEnd;
+            bound.UndoStateChanged -= OnUndoStateChanged;
         }
         bound = document;
         InRecordedSolution = false;
         if (document is null) return;
         document.SolutionStart += OnSolutionStart;
         document.SolutionEnd += OnSolutionEnd;
+        document.UndoStateChanged += OnUndoStateChanged;
+    }
+
+    private void OnUndoStateChanged(object sender, GH_DocUndoEventArgs e)
+    {
+        if (ReferenceEquals(sender, bound) && e.Operation is GH_UndoOperation.Undo or GH_UndoOperation.Redo) UndoneOrRedone(bound!);
     }
 
     private void OnSolutionStart(object sender, GH_SolutionEventArgs e)
@@ -166,6 +179,19 @@ public sealed class ResultGoo : GH_Goo<DiffRun>
     public override string TypeDescription => "What changed between two models, and what did not";
     public override IGH_Goo Duplicate() => new ResultGoo(Value);
     public override string ToString() => Value?.ToString() ?? "No result";
+}
+
+/// <summary>A tally (Model Diff with two or more Models on B): the whole against its parts. Diff Filter and Diff Preview take it.</summary>
+public sealed class TallyGoo : GH_Goo<TallyRun>
+{
+    public TallyGoo() { }
+    public TallyGoo(TallyRun value) : base(value) { }
+
+    public override bool IsValid => Value is not null;
+    public override string TypeName => "Tally Result";
+    public override string TypeDescription => "A whole against its parts: missing, in two parts, extra and changed objects";
+    public override IGH_Goo Duplicate() => new TallyGoo(Value);
+    public override string ToString() => Value?.ToString() ?? "No tally";
 }
 
 /// <summary>Turns snapshot geometry into Grasshopper geometry.</summary>

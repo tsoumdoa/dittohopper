@@ -1,6 +1,7 @@
 using DittoHopper.Core;
 using DittoHopper.Rhino;
 using Grasshopper.Kernel;
+using Grasshopper.Kernel.Types;
 
 namespace DittoHopper.Grasshopper;
 
@@ -18,6 +19,9 @@ public sealed class DiffFilterComponent : DittoComponent
     ];
 
     public static IEnumerable<string> Kinds => ObjectKinds.Concat(Vocabulary.Names).Concat(DetectorIds);
+
+    /// <summary>A tally's kinds: objects of the whole in no part, in two or more, objects only a part has, and changed ones.</summary>
+    public static readonly string[] TallyKinds = ["missing", "doubled", "extra", "changed", "ambiguous"];
 
     public DiffFilterComponent()
         : base("Diff Filter", "Filter",
@@ -38,7 +42,8 @@ public sealed class DiffFilterComponent : DittoComponent
             $"Kinds of change to keep: added, removed, modified; a property ({string.Join(", ", Vocabulary.Names)}; moved is placement); " +
             $"flagged (any detector), needs look (flagged and not yet intended) or a detector ({string.Join(", ", DetectorIds)}); " +
             "review (fuzzy pairings to check; a pairing alone is not a change). Several: any of them. Empty: every change and pairing to review. " +
-            "Table events, such as a block definition edited directly or a layer renamed, are not objects: they are in Events.",
+            "Table events, such as a block definition edited directly or a layer renamed, are not objects: they are in Events. " +
+            "For a tally (Model Diff with parts on B): missing, doubled (in two or more parts), extra, changed or ambiguous.",
             GH_ParamAccess.list);
         p[1].Optional = true;
         p.AddTextParameter("Layers", "Layers",
@@ -62,6 +67,12 @@ public sealed class DiffFilterComponent : DittoComponent
 
     protected override void SolveInstance(IGH_DataAccess da)
     {
+        IGH_Goo? goo = null;
+        if (da.GetData(0, ref goo) && Unwrap<TallyRun>(goo) is { } tally)
+        {
+            SolveTally(da, tally);
+            return;
+        }
         var run = Input<DiffRun>(da, 0, "a Model Diff Result");
         if (run is null) return;
         var layers = new LayerPatterns(Texts(da, 2));
@@ -88,6 +99,67 @@ public sealed class DiffFilterComponent : DittoComponent
         da.SetDataList(1, rows.Select(r => r.Info));
         da.SetDataList(2, run.Result.TableEvents.Where(e => layers.MatchesAll || Gate.Touches(run, e, layers)).Select(Describe.Event));
         Message = Describe.Plural(rows.Count, "object");
+    }
+
+    /// <summary>A tally's findings by kind and layer: missing and doubled as the whole has them, extra and changed as the part does.</summary>
+    private void SolveTally(IGH_DataAccess da, TallyRun tally)
+    {
+        var layers = new LayerPatterns(Texts(da, 2));
+        var kinds = new List<string>();
+        var unknown = new List<string>();
+        foreach (var raw in Texts(da, 1).Where(k => !string.IsNullOrWhiteSpace(k)))
+        {
+            string k = Vocabulary.Normalize(raw) switch { "intwoparts" => "doubled", var x => x };
+            if (TallyKinds.Contains(k)) kinds.Add(k);
+            else unknown.Add(raw.Trim());
+        }
+        if (unknown.Count > 0)
+            AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, $"Unknown kind {string.Join(", ", unknown)} for a tally. Use: {string.Join(", ", TallyKinds)}.");
+        var rows = kinds.Count == 0 && unknown.Count > 0 ? [] : SelectTally(tally, kinds, layers);
+        var doc = OnPingDocument()?.RhinoDocument ?? global::Rhino.RhinoDoc.ActiveDoc;
+        da.SetDataList(0, rows.Select(r =>
+        {
+            var g = tally.GeometryOf(r.Part, r.Id);
+            double s = tally.Scale(r.Part, doc);
+            return Geometry.ToGoo(g, s);
+        }));
+        da.SetDataList(1, rows.Select(r => r.Info));
+        da.SetDataList(2, tally.Result.Events.Where(e => layers.MatchesAll || Gate.Touches(tally.Result.Diffs[e.Part], e.Event, layers))
+            .Select(e => $"{Describe.Event(e.Event)} · in {tally.Names[e.Part]}"));
+        Message = Describe.Plural(rows.Count, "object");
+    }
+
+    /// <summary>One tally finding: the object (in the whole, or in part <see cref="Part"/>) and a line saying what it is.</summary>
+    public sealed record TallyRow(int? Part, Guid Id, string Info);
+
+    public static List<TallyRow> SelectTally(TallyRun tally, IReadOnlyCollection<string> kinds, LayerPatterns layers)
+    {
+        var r = tally.Result;
+        var whole = r.Diffs[0];
+        bool Want(string kind) => kinds.Count == 0 || kinds.Contains(kind);
+        string Parts(IReadOnlyList<int> ks) => string.Join(", ", ks.Select(k => tally.Names[k]));
+        var rows = new List<TallyRow>();
+        if (Want("missing"))
+            foreach (var i in r.Missing.Where(i => layers.Matches(i.Layer)))
+                rows.Add(new(null, i.Whole!.Value, $"{Describe.Object(whole.ObjectA(i.Whole.Value), i.Whole.Value)} · missing: in no part · {i.Layer}"));
+        if (Want("doubled"))
+            foreach (var i in r.Doubled.Where(i => layers.Matches(i.Layer)))
+                rows.Add(new(null, i.Whole!.Value, $"{Describe.Object(whole.ObjectA(i.Whole.Value), i.Whole.Value)} · in {Parts(i.Parts)} · {i.Layer}"));
+        if (Want("extra"))
+            foreach (var i in r.Extra.Where(i => layers.Matches(i.Layer)))
+                rows.Add(new(i.Parts[0], i.PartObject!.Value, $"{Describe.Object(r.Diffs[i.Parts[0]].ObjectB(i.PartObject.Value), i.PartObject.Value)} · extra: in {tally.Names[i.Parts[0]]}, not in the whole · {i.Layer}"));
+        if (Want("changed"))
+            foreach (var i in r.Changed.Where(i => layers.Matches(i.Layer)))
+            {
+                var d = r.Diffs[i.Parts[0]];
+                var pair = new ObjectPair(i.Whole, i.PartObject);
+                string change = i.Change?.Change is { } c ? Describe.Change(c, d.GeometryOf(pair)) : "changed";
+                rows.Add(new(i.Parts[0], i.PartObject!.Value, $"{Describe.Object(d.ObjectB(i.PartObject.Value), i.PartObject.Value)} · changed in {tally.Names[i.Parts[0]]}: {change} · {i.Layer}"));
+            }
+        if (Want("ambiguous"))
+            foreach (var i in r.Ambiguous.Where(i => layers.Matches(i.Layer)))
+                rows.Add(new(i.Parts[0], i.PartObject!.Value, $"{Describe.Object(r.Diffs[i.Parts[0]].ObjectB(i.PartObject.Value), i.PartObject.Value)} · ambiguous in {tally.Names[i.Parts[0]]}: {i.Detail} · {i.Layer}"));
+        return rows;
     }
 
     public sealed record Row(ObjectPair Pair, string Info);

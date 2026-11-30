@@ -19,7 +19,8 @@ public sealed class DiffRun(DiffResult result, RhinoSnapshot a, RhinoSnapshot b)
     public bool BDocumentClosed => B.DocumentSerialNumber is not null && BDocument is null;
 
     /// <summary>B is a live snapshot and its document has changed since: the diff no longer describes it.</summary>
-    public bool BOutOfDate => B.DocumentVersion is long v && BDocument is { } doc && DocumentChanges.Count(doc) != v;
+    public bool BOutOfDate => B.DocumentVersion is long v && BDocument is { } doc && DocumentChanges.Count(doc) != v
+        || B.LiveOrigins.Any(o => o.Document != B.DocumentSerialNumber && o.OutOfDate);
 
     /// <summary>Multiplies lengths in <paramref name="from"/> into the units of a Rhino document; 1 without one.</summary>
     public static double Scale(Core.UnitSystem from, RhinoDoc? doc) =>

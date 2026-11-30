@@ -851,54 +851,70 @@ public sealed class WriteSafetyGhTests(RhinoHost host, ITestOutputHelper output)
     });
 
     /// <summary>
-    /// A definition as an earlier v3a head saved it, with Write Model's Run input (index 5, before Backup and Version) wired
-    /// to a Boolean Toggle set True: the current definition's XML with that input put back, from the chunk those heads wrote.
+    /// A definition as an earlier v3a head saved it: Write Model's inputs after Gate in <paramref name="layout"/>'s order,
+    /// "Run" being the removed Run input wired to a Boolean Toggle set True, and any other name the current definition's
+    /// own chunk for that input. Inputs left out of the layout weren't saved (an earlier head without them).
     /// </summary>
-    private static string WithLegacyRun(string xml, Guid toggle)
+    private static string WithLayout(string xml, Guid toggle, IReadOnlyList<string> layout)
     {
         var x = System.Xml.Linq.XDocument.Parse(xml);
         var write = x.Descendants("chunk").Single(c => (string?)c.Attribute("name") == "Container"
             && c.Element("items")!.Elements("item").Any(i => (string?)i.Attribute("name") == "Name" && i.Value == "Write Model"));
         var chunks = write.Element("chunks")!;
         var inputs = chunks.Elements("chunk").Where(c => (string?)c.Attribute("name") == "param_input").ToList();
-        foreach (var input in inputs.Where(c => (int)c.Attribute("index")! >= 5)) input.SetAttributeValue("index", (int)input.Attribute("index")! + 1);
-        var run = System.Xml.Linq.XElement.Parse($"""
-            <chunk name="param_input" index="5">
-              <items count="7">
-                <item name="Description" type_name="gh_string" type_code="10">True (a Button) writes the plan of that solution once it ends, if Write Model had no error in it.</item>
-                <item name="InstanceGuid" type_name="gh_guid" type_code="9">{Guid.NewGuid()}</item>
-                <item name="Name" type_name="gh_string" type_code="10">Run</item>
-                <item name="NickName" type_name="gh_string" type_code="10">Run</item>
-                <item name="Optional" type_name="gh_bool" type_code="1">false</item>
-                <item name="Source" index="0" type_name="gh_guid" type_code="9">{toggle}</item>
-                <item name="SourceCount" type_name="gh_int32" type_code="3">1</item>
-              </items>
-              <chunks count="1">
-                <chunk name="Attributes">
-                  <items count="1">
-                    <item name="Bounds" type_name="gh_drawing_rectanglef" type_code="35"><X>0</X><Y>0</Y><W>150</W><H>20</H></item>
+        static string NameOf(System.Xml.Linq.XElement c) =>
+            c.Element("items")!.Elements("item").Single(i => (string?)i.Attribute("name") == "Name").Value;
+        var tail = inputs.Where(c => (int)c.Attribute("index")! >= 5).ToDictionary(NameOf);
+        foreach (var c in tail.Values) c.Remove();
+        var after = inputs.Single(c => (int)c.Attribute("index")! == 4);
+        for (int k = layout.Count - 1; k >= 0; k--)
+        {
+            var chunk = layout[k] == "Run" ? System.Xml.Linq.XElement.Parse($"""
+                <chunk name="param_input" index="5">
+                  <items count="7">
+                    <item name="Description" type_name="gh_string" type_code="10">True (a Button) writes the plan of that solution once it ends, if Write Model had no error in it.</item>
+                    <item name="InstanceGuid" type_name="gh_guid" type_code="9">{Guid.NewGuid()}</item>
+                    <item name="Name" type_name="gh_string" type_code="10">Run</item>
+                    <item name="NickName" type_name="gh_string" type_code="10">Run</item>
+                    <item name="Optional" type_name="gh_bool" type_code="1">false</item>
+                    <item name="Source" index="0" type_name="gh_guid" type_code="9">{toggle}</item>
+                    <item name="SourceCount" type_name="gh_int32" type_code="3">1</item>
                   </items>
+                  <chunks count="1">
+                    <chunk name="Attributes">
+                      <items count="1">
+                        <item name="Bounds" type_name="gh_drawing_rectanglef" type_code="35"><X>0</X><Y>0</Y><W>150</W><H>20</H></item>
+                      </items>
+                    </chunk>
+                  </chunks>
                 </chunk>
-              </chunks>
-            </chunk>
-            """);
-        inputs.Single(c => (int)c.Attribute("index")! == 4).AddAfterSelf(run);
+                """) : new System.Xml.Linq.XElement(tail[layout[k]]);
+            chunk.SetAttributeValue("index", 5 + k);
+            after.AddAfterSelf(chunk);
+        }
         chunks.SetAttributeValue("count", chunks.Elements("chunk").Count());
         return x.ToString();
     }
 
     /// <summary>
-    /// Round 13 (coordinator decision): the Run input is removed. A definition saved by an earlier head with Run wired to
-    /// a True toggle loads without error: the extra input is ignored, nothing is written, a remark says so, Backup and
-    /// Version keep their saved values (Backup off, not wired to Run's toggle; Version 7), and the Write button still
-    /// writes, once.
+    /// Round 13 (coordinator decision): the Run input is removed. v3b follow-up: a definition saved by an earlier head in
+    /// any input layout (Run, Backup, Version; Run, Version with no Backup; Run alone; or another order) loads without
+    /// error, its input chunks normalised by name before Grasshopper reads them by index: the Run input and its wire to a
+    /// True toggle are dropped, nothing is written, a remark says so, each input keeps its own saved value (Backup True,
+    /// Version 7) or gets its default when it wasn't saved (Backup False, Version 8), no input is wired to Run's toggle, and
+    /// the Write button still writes, once.
     /// </summary>
-    [RhinoFact]
-    public void ADefinitionSavedWithARunInputLoadsAndWritesNothing() => host.Run(() =>
+    [RhinoTheory]
+    [InlineData("Run", "Backup", "Version")]
+    [InlineData("Run", "Version")]
+    [InlineData("Run")]
+    [InlineData("Version", "Run", "Backup")]
+    [InlineData("Backup", "Version")]
+    public void ADefinitionSavedInAnotherInputLayoutLoadsAndWritesNothing(params string[] layout) => host.Run(() =>
     {
         Gh.Load();
         Gh.Register();
-        string folder = Folder("legacy-run");
+        string folder = Folder("legacy-" + string.Join("-", layout).ToLowerInvariant());
         string source = Small(folder, "a.3dm"), target = Small(folder, "b.3dm", z: 100);
         byte[] before = File.ReadAllBytes(target);
         string gh = Path.Combine(folder, "definition.gh");
@@ -910,34 +926,77 @@ public sealed class WriteSafetyGhTests(RhinoHost host, ITestOutputHelper output)
             toggle.CreateAttributes();
             d.Doc.AddObject(toggle, false);
             toggleId = toggle.InstanceGuid;
-            Gh.Set(d.Write.Params.Input[5], new GH_Boolean(false)); // Backup off (the Run input's True toggle must not reach it)
+            Gh.Set(d.Write.Params.Input[5], new GH_Boolean(true)); // Backup on, where it was saved
             Gh.Set(d.Write.Params.Input[6], new GH_Integer(7)); // Version
             var archive = new GH_Archive();
             Assert.True(archive.AppendObject(d.Doc, "Definition"));
             xml = archive.Serialize_Xml();
         }
         var legacy = new GH_Archive();
-        Assert.True(legacy.Deserialize_Xml(WithLegacyRun(xml, toggleId)));
+        Assert.True(legacy.Deserialize_Xml(WithLayout(xml, toggleId, layout)));
         using var doc = new GH_Document { Enabled = true, FilePath = gh };
         Assert.True(legacy.ExtractObject(doc, "Definition"));
         var write = doc.Objects.OfType<WriteModelComponent>().Single();
-        Assert.Equal(7, write.Params.Input.Count);
+        Assert.Equal(["Model", "Path", "Settings", "Scope", "Gate", "Backup", "Version"], write.Params.Input.Select(p => p.Name));
         doc.NewSolution(true, GH_SolutionMode.Silent); // (the queue isn't drained: what is posted stays visible)
         Assert.Empty(write.RuntimeMessages(GH_RuntimeMessageLevel.Error));
-        Assert.Contains(WriteModelComponent.LegacyAutoNote, write.RuntimeMessages(GH_RuntimeMessageLevel.Remark));
+        Assert.Equal(layout.Contains("Run"), write.RuntimeMessages(GH_RuntimeMessageLevel.Remark).Contains(WriteModelComponent.LegacyAutoNote));
         Assert.True(write.Summary.CanWrite, write.Summary.Blocked);
         Assert.Equal(0, UiQueue.Pending);
         Assert.Equal(0, write.PostedWrites);
         Gh.Idle();
         Assert.Equal(before, File.ReadAllBytes(target));
-        // Backup and Version kept their saved values, not the Run input's.
-        Assert.Contains("no backup", write.View.Files!.Bar.Note);
-        Assert.Empty(write.Params.Input[5].Sources); // Backup isn't wired to Run's toggle
-        Assert.Equal(7, ((GH_Integer)write.Params.Input[6].VolatileData.AllData(true).Single()).Value);
+        // Each input has its own saved value, or its default; none is wired to Run's toggle.
+        Assert.All(write.Params.Input, p => Assert.DoesNotContain(p.Sources, s => s.InstanceGuid == toggleId));
+        Assert.Single(write.Params.Input[0].Sources); // the Model wire is still there
+        bool backup = layout.Contains("Backup");
+        Assert.Equal(backup, ((GH_Boolean)write.Params.Input[5].VolatileData.AllData(true).Single()).Value);
+        Assert.Contains(backup ? "keeps name.bak.3dm" : "no backup", write.View.Files!.Bar.Note);
+        Assert.Equal(layout.Contains("Version") ? 7 : 8, ((GH_Integer)write.Params.Input[6].VolatileData.AllData(true).Single()).Value);
         write.ClickWrite(); // the button still works
         Gh.Idle();
         Assert.Equal(1, write.FilesWritten);
-        Assert.False(File.Exists(Path.Combine(folder, "b.bak.3dm")));
+        Assert.Equal(backup, File.Exists(Path.Combine(folder, "b.bak.3dm")));
+    });
+
+    /// <summary>
+    /// v3b follow-up: a Write click still queued is dropped when an Undo or Redo happens in the definition, even when the
+    /// plan is unchanged (here the undo only moves a component on the canvas). The bar says why; a click after it writes.
+    /// </summary>
+    [RhinoFact]
+    public void AnUndoOrRedoDropsAQueuedWriteEvenWithThePlanUnchanged() => host.Run(() =>
+    {
+        Gh.Load();
+        string folder = Folder("undo-drop");
+        string source = Small(folder, "a.3dm"), target = Small(folder, "b.3dm", z: 100);
+        byte[] before = File.ReadAllBytes(target);
+        using var d = Build(folder, source, target);
+        Assert.True(d.Write.Summary.CanWrite, d.Write.Summary.Blocked);
+        string plan = d.Write.PlanKey;
+        // Something on the canvas wired to nothing, so undoing its edit expires nothing Write Model depends on.
+        var note = new global::Grasshopper.Kernel.Special.GH_Scribble { Text = "issue" };
+        note.CreateAttributes();
+        d.Doc.AddObject(note, false);
+        foreach (bool redo in new[] { false, true })
+        {
+            long expiries = d.Write.Expiries;
+            // A display-only edit, recorded for undo as a drag is: it moves the note, and changes no plan.
+            d.Doc.UndoUtil.RecordGenericObjectEvent("Move", note);
+            note.Attributes.Pivot = new System.Drawing.PointF(note.Attributes.Pivot.X + 40, note.Attributes.Pivot.Y);
+            if (redo) d.Doc.UndoServer.PerformUndo(); // so there is something to redo
+            d.Write.ClickWrite(); // queued: posted to the UI thread, not yet run
+            Assert.Equal(1, UiQueue.Pending);
+            if (redo) d.Doc.UndoServer.PerformRedo(); else d.Doc.UndoServer.PerformUndo();
+            Gh.Solve(d.Doc); // whatever solution the undo started, then the queue
+            Assert.Equal(plan, d.Write.PlanKey); // the plan didn't change
+            Assert.Equal(0, d.Write.FilesWritten);
+            Assert.Equal(before, File.ReadAllBytes(target));
+            Assert.Contains("Undo or Redo", d.Write.Status);
+            Assert.Equal(expiries, d.Write.Expiries); // nothing expired Write Model: only the Undo or Redo dropped the write
+        }
+        d.Write.ClickWrite();
+        Gh.Idle();
+        Assert.Equal(1, d.Write.FilesWritten);
     });
 
     /// <summary>

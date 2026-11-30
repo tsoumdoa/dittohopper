@@ -51,6 +51,126 @@ public sealed class CarriedTables
     /// <summary>The ids of the lights carried, with their attributes, ready to write.</summary>
     internal IReadOnlySet<Guid> Lights { get; }
 
+    /// <summary>These carried tables with <paramref name="more"/> listed as lost too (a merge's or split's losses).</summary>
+    internal CarriedTables WithLost(IEnumerable<string> more) => new(archive, [.. Lost, .. more], Lights);
+
+    /// <summary>
+    /// Merge Models' carried tables: the base's, with the other models' named views and named construction planes added
+    /// (one with a name the base has, and other content, is renamed <c>Name (file)</c>; an identical one is merged), and
+    /// everything else the base's: notes, the earth anchor, the file settings, render settings, the preview image and
+    /// lights. What another model has differently is reported; what that drops (its notes, its lights, render content and
+    /// embedded files it couldn't carry anyway) is listed as lost, so Write Model shows it before Write.
+    /// </summary>
+    /// <summary>A merged model's carried tables, the scale into the base's units, and the ids its objects got.</summary>
+    internal sealed record MergePart(CarriedTables Carried, string Tag, double Scale, IReadOnlyDictionary<Guid, Guid> Objects);
+
+    /// <summary>
+    /// Length-valued carried fields (v3b review, item 10), each converted or listed. Only another model's named views and
+    /// named construction planes come into a merge's carried tables. A construction plane from a part in other units is
+    /// converted: its origin, grid spacing and snap spacing. A named view from such a part can't be: a view in a file table
+    /// hands out a copy of its viewport, and adding a view whose viewport was changed resets its camera (measured on Rhino
+    /// 8), so its camera, target, frustum and focal blur distance can't be rewritten; it is left out and listed, never
+    /// carried in the other units. Everything else carried (the base point, the earth anchor, render settings with the
+    /// ground plane and sun, the linetype display scale, grid defaults, page tolerances) is the base's, already in the merged
+    /// model's units; another model's are not carried (reported). A merged-in view's clipping planes are named by object ids:
+    /// when the merge gave one of them a new id, the view is listed.
+    /// </summary>
+    public static readonly IReadOnlyList<string> ConvertedOnMerge =
+    [
+        "named construction plane: origin, grid spacing, snap spacing (converted)",
+        "named view: camera location and direction, target point, frustum, focal blur distance (RhinoCommon can't rewrite them in a file: such a view is left out and listed)",
+        "the base point, earth anchor, render settings (ground plane altitude, sun), linetype display scale, grid defaults, page tolerances: the base's, already in the merged units; another model's are not carried (reported)",
+    ];
+
+    internal static CarriedTables Merge(CarriedTables first, IReadOnlyList<MergePart> others, List<string> report, List<string> warnings)
+    {
+        if (others.Count == 0) return first;
+        var lost = new List<string>(first.Lost);
+        using var carrier = first.archive is null ? new File3dm() : File3dm.FromByteArray(first.archive) ?? new File3dm();
+        var views = new Dictionary<string, UInt128>(StringComparer.OrdinalIgnoreCase);
+        foreach (var v in carrier.AllNamedViews) views[v.Name ?? ""] = ModelFingerprint.Of(v);
+        var planes = new Dictionary<string, UInt128>(StringComparer.OrdinalIgnoreCase);
+        foreach (var c in carrier.AllNamedConstructionPlanes) planes[c.Name ?? ""] = ModelFingerprint.Of(c);
+        void Say(string line, bool warn = false)
+        {
+            report.Add(line);
+            if (warn) warnings.Add(line);
+        }
+        foreach (var (carried, tag, scale, objects) in others)
+        {
+            lost.AddRange(carried.Lost.Select(l => $"{tag}: {l}"));
+            if (carried.archive is null) continue;
+            using var other = File3dm.FromByteArray(carried.archive);
+            if (other is null) continue;
+            string file = Path.GetFileNameWithoutExtension(tag);
+            int clipped = 0, unconverted = 0;
+            foreach (var v in other.AllNamedViews)
+            {
+                if (scale != 1)
+                {
+                    unconverted++;
+                    continue;
+                }
+                if (v.ClippingPlanesIds is { Length: > 0 } clips && clips.Any(id => objects.TryGetValue(id, out var n) && n != id)) clipped++;
+                string name = v.Name ?? "";
+                var hash = ModelFingerprint.Of(v);
+                if (views.TryGetValue(name, out var kept))
+                {
+                    if (kept == hash) continue;
+                    string renamed = MergeNames.Rename(name, file, views.ContainsKey);
+                    Say($"Named view '{name}' in {tag} differs from an earlier model's: renamed '{renamed}'.", warn: true);
+                    v.Name = renamed;
+                    name = renamed;
+                    hash = ModelFingerprint.Of(v);
+                }
+                carrier.AllNamedViews.Add(v);
+                views[name] = hash;
+            }
+            if (unconverted > 0) lost.Add($"{tag}: {Describe.Plural(unconverted, "named view")} can't be converted into the merged units (RhinoCommon can't rewrite a view's camera in a file): left out");
+            if (clipped > 0) lost.Add($"{tag}: {Describe.Plural(clipped, "named view")} name{(clipped == 1 ? "s" : "")} clipping planes the merge gave new ids, and keep{(clipped == 1 ? "s" : "")} the old ones");
+            foreach (var c in other.AllNamedConstructionPlanes)
+            {
+                if (scale != 1)
+                {
+                    var p = c.Plane;
+                    p.Origin = new Point3d(p.Origin.X * scale, p.Origin.Y * scale, p.Origin.Z * scale);
+                    c.Plane = p;
+                    c.GridSpacing *= scale;
+                    c.SnapSpacing *= scale;
+                }
+                string name = c.Name ?? "";
+                var hash = ModelFingerprint.Of(c);
+                if (planes.TryGetValue(name, out var kept))
+                {
+                    if (kept == hash) continue;
+                    string renamed = MergeNames.Rename(name, file, planes.ContainsKey);
+                    Say($"Named construction plane '{name}' in {tag} differs from an earlier model's: renamed '{renamed}'.", warn: true);
+                    c.Name = renamed;
+                    name = renamed;
+                    hash = ModelFingerprint.Of(c);
+                }
+                carrier.AllNamedConstructionPlanes.Add(c);
+                planes[name] = hash;
+            }
+            if (other.Notes is { } notes && !string.IsNullOrEmpty(notes.Notes) && notes.Notes != carrier.Notes?.Notes)
+                lost.Add($"{tag}'s notes aren't carried: the base's are");
+            var differ = Carried().Where(p =>
+            {
+                try { return ModelFingerprint.Value(p.GetValue(carrier.Settings)) != ModelFingerprint.Value(p.GetValue(other.Settings)); }
+                catch (TargetInvocationException) { return true; }
+            }).Select(p => p.Name).ToList();
+            if (differ.Count > 0)
+                Say($"{tag}'s file settings differ from the base's ({string.Join(", ", differ.Take(4))}{(differ.Count > 4 ? $" and {Describe.Count(differ.Count - 4)} more" : "")}): the base's are kept.");
+            if (other.Settings.RenderSettings is { } rs && carrier.Settings.RenderSettings is { } mine && !ModelFingerprint.Same(rs, mine))
+                Say($"{tag}'s render settings differ from the base's: the base's are kept.");
+            if (other.EarthAnchorPoint is { } earth && ModelFingerprint.Of(earth) != ModelFingerprint.Of(carrier.EarthAnchorPoint ?? new EarthAnchorPoint()))
+                Say($"{tag}'s earth anchor differs from the base's: the base's is kept.");
+            int lights = carried.Lights.Count;
+            if (lights > 0) lost.Add($"{tag}: {Describe.Plural(lights, "light")} can't be merged (RhinoCommon writes lights only from the file they were read from): left out");
+        }
+        return new CarriedTables(Bytes(carrier), lost, first.Lights);
+    }
+
     /// <summary>Copies the carried tables of an open file.</summary>
     internal static CarriedTables From(File3dm file)
     {

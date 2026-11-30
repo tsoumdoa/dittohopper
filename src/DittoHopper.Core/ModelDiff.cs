@@ -27,7 +27,12 @@ public static class ModelDiff
     {
         var ctx = new DiffContext(a, b, settings ?? new DiffSettings(), geometry is not null);
         TableDiff.MatchTables(ctx);
-        var pairs = ObjectMatcher.Run(ctx);
+        return Finish(ctx, a, b, ObjectMatcher.Run(ctx), geometry);
+    }
+
+    /// <summary>The rest of <see cref="Match"/> once the tables are matched and the objects paired (the tally pairs its own).</summary>
+    internal static MatchedDiff Finish(DiffContext ctx, ModelSnapshot a, ModelSnapshot b, List<Pair> pairs, IGeometryService? geometry)
+    {
         TableDiff.InferLayers(ctx, pairs);
         TableDiff.MatchGroups(ctx, pairs);
         TableDiff.BuildEvents(ctx);
@@ -337,6 +342,21 @@ internal sealed class TableMap(TableKind kind)
     {
         byA.Add(a, new Entry(a, b, by, confidence));
         claimedB.Add(b);
+    }
+
+    /// <summary>
+    /// Pairs <paramref name="a"/> with <paramref name="b"/> instead of whatever either was paired with (the tally's
+    /// membership map overrules an id that two parts share).
+    /// </summary>
+    public void Reassign(Guid a, Guid b, TableMatchedBy by, double confidence)
+    {
+        if (byA.Remove(a, out var old)) claimedB.Remove(old.B);
+        foreach (var e in byA.Values.Where(e => e.B == b).ToList())
+        {
+            byA.Remove(e.A);
+            claimedB.Remove(b);
+        }
+        Add(a, b, by, confidence);
     }
 
     public bool HasA(Guid a) => byA.ContainsKey(a);

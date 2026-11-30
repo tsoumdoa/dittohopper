@@ -327,6 +327,70 @@ public static class ArchiveNormaliser
         }
     }
 
+    /// <summary>
+    /// A block definition's serialization normalised for comparing with another definition (round 3, item 1): its member
+    /// list cleared (<see cref="Normalise"/>), and its own id, found where the layout puts it, cleared with the CRCs of the
+    /// chunks around it. Nowhere else is an id touched: the same id in user data, say, is data and stays. Null when the
+    /// field isn't exactly where the layout says (<see cref="OwnIdField"/>): the caller then treats the definitions as
+    /// different. When in doubt, it differs.
+    /// </summary>
+    public static byte[]? NormaliseDefinition(byte[] data, IReadOnlyList<Guid> members, Guid own)
+    {
+        if (!OwnIdField(data, own, out int idAt, out var crcs)) return null;
+        var bytes = Normalise(data, members);
+        if (bytes.Length != data.Length || !bytes.AsSpan(idAt, 16).SequenceEqual(own.ToByteArray())) return null;
+        bytes.AsSpan(idAt, 16).Clear();
+        foreach (int c in crcs) bytes.AsSpan(c, 4).Clear();
+        return bytes;
+    }
+
+    /// <summary>
+    /// Where a block definition's own id is in its serialization (opennurbs 8, <c>ON_InstanceDefinition::Write</c>, measured
+    /// on Rhino 8): a class chunk that is the whole serialization, holding its class id chunk and then its class data chunk;
+    /// the class data is one anonymous chunk (<see cref="AnonymousChunk"/>, and the class data's CRC); that chunk's content
+    /// is its version as two ints, major and minor (exactly 1.0), then the model component attributes chunk
+    /// (<see cref="AttributesChunk"/>, <c>WriteModelComponentAttributes</c>), whose content is its version, two ints (exactly
+    /// 1 and 0), a bool (0 or 1), the "has an id" bool (1), then the 16-byte id, which must be <paramref name="own"/>. Every chunk type and
+    /// version is required as measured (round 4, item 3): an unrecognised layout is not guessed at. Every chunk is bounded by
+    /// its parent. <paramref name="crcs"/>: the CRCs of the attributes chunk and the chunks that enclose it. False anywhere
+    /// else, and then nothing is cleared.
+    /// </summary>
+    public const uint AnonymousChunk = 0x40008000, AttributesChunk = 0x40008002;
+
+    public static bool OwnIdField(ReadOnlySpan<byte> d, Guid own, out int idAt, out List<int> crcs)
+    {
+        idAt = -1;
+        crcs = [];
+        if (!Header(d, 0, out uint tcode, out int length) || tcode != ClassChunk || 12 + length != d.Length) return false;
+        int pos = 12, end = 12 + length;
+        if (!Header(d, pos, out tcode, out length) || tcode != ClassId || pos + 12 + length > end) return false;
+        pos += 12 + length;
+        if (!Header(d, pos, out tcode, out int dataLength) || tcode != ClassData || pos + 12 + dataLength > end) return false;
+        bool dataCrc = (tcode & CrcBit) != 0;
+        int dataStart = pos + 12, dataEnd = dataStart + dataLength;
+        if (!Header(d, dataStart, out uint inner, out int innerLength) || inner != AnonymousChunk
+            || 12 + innerLength + (dataCrc ? 4 : 0) != dataLength || innerLength < 8 + 12)
+            return false;
+        int innerStart = dataStart + 12, innerEnd = innerStart + innerLength;
+        // The definition chunk's version, major and minor, exactly as measured: 1.0 (round 5, item 3).
+        if (BinaryPrimitives.ReadInt32LittleEndian(d.Slice(innerStart, 4)) != 1 || BinaryPrimitives.ReadInt32LittleEndian(d.Slice(innerStart + 4, 4)) != 0)
+            return false;
+        int at = innerStart + 8;
+        if (!Header(d, at, out uint attributes, out int attributesLength) || attributes != AttributesChunk
+            || at + 12 + attributesLength > innerEnd || attributesLength < 10 + 16 + 4)
+            return false;
+        int content = at + 12;
+        if (BinaryPrimitives.ReadInt32LittleEndian(d.Slice(content, 4)) != 1 || BinaryPrimitives.ReadInt32LittleEndian(d.Slice(content + 4, 4)) != 0
+            || d[content + 8] > 1 || d[content + 9] != 1
+            || !d.Slice(content + 10, 16).SequenceEqual(own.ToByteArray()))
+            return false;
+        idAt = content + 10;
+        crcs.Add(content + attributesLength - 4);
+        if ((inner & CrcBit) != 0 && innerLength >= 4) crcs.Add(innerEnd - 4);
+        if (dataCrc) crcs.Add(dataEnd - 4);
+        return true;
+    }
+
     /// <summary>The CRC-32 opennurbs puts on its chunks (zlib's).</summary>
     public static class Crc32
     {

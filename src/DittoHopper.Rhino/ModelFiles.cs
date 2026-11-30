@@ -83,8 +83,17 @@ public static class ModelFilter
     public static Model Layers(Model m, LayerPatterns patterns)
     {
         if (patterns.MatchesAll) return m;
+        var paths = Paths(m);
+        var matching = m.Layers.Where(l => patterns.Matches(paths.GetValueOrDefault(l.Index))).Select(l => l.Index).ToHashSet();
+        var objects = m.Objects.Where(o => matching.Contains(o.SharedAttributes.LayerIndex)).ToList();
+        // The matching layers are kept even when empty: they were asked for.
+        return Keep(m, objects, matching, out _);
+    }
+
+    /// <summary>Every layer's full path, by its index in the Model (a cycle in a malformed file is cut).</summary>
+    internal static Dictionary<int, string> Paths(Model m)
+    {
         var byId = m.Layers.GroupBy(l => l.Id).ToDictionary(g => g.Key, g => g.First());
-        var byIndex = m.Layers.GroupBy(l => l.Index).ToDictionary(g => g.Key, g => g.First());
         var paths = new Dictionary<Guid, string>();
         string PathOf(global::Rhino.DocObjects.Layer l)
         {
@@ -94,44 +103,76 @@ public static class ModelFilter
             p = l.ParentLayerId != Guid.Empty && byId.TryGetValue(l.ParentLayerId, out var parent) ? PathOf(parent) + "::" + (l.Name ?? "") : l.Name ?? "";
             return paths[l.Id] = p;
         }
-        var matching = m.Layers.Where(l => patterns.Matches(PathOf(l))).Select(l => l.Index).ToHashSet();
-        var objects = m.Objects.Where(o => matching.Contains(o.SharedAttributes.LayerIndex)).ToList();
+        var result = new Dictionary<int, string>();
+        foreach (var l in m.Layers) result.TryAdd(l.Index, PathOf(l));
+        return result;
+    }
 
-        // Block definitions the kept objects use, nested ones at any depth.
-        var blocks = m.Blocks.GroupBy(b => b.Id).ToDictionary(g => g.Key, g => g.First());
+    /// <summary>
+    /// A Model of <paramref name="objects"/> (some of <paramref name="m"/>'s) with the tables they need: the layers they and
+    /// the definitions they use sit on, <paramref name="layers"/> too, and every parent of those; the block definitions they
+    /// use, nested ones at any depth (<paramref name="blocks"/>); the materials and linetypes those objects, layers and
+    /// definitions reference; and the groups they are in. Dimension styles (a file always has one, so an empty table would
+    /// gain Rhino's default on write), hatch patterns, units, tolerances, document user text and the carried tables are kept
+    /// whole. Every kept entry is shared with <paramref name="m"/>. Filter Model's and Split Model's carry rules.
+    /// </summary>
+    internal static Model Keep(Model m, List<ObjectEntry> objects, IEnumerable<int> layers, out HashSet<Guid> blocks)
+    {
+        var byId = m.Layers.GroupBy(l => l.Id).ToDictionary(g => g.Key, g => g.First());
+        var byIndex = m.Layers.GroupBy(l => l.Index).ToDictionary(g => g.Key, g => g.First());
+
+        // Block definitions the kept objects use, nested ones at any depth, and the arrow blocks of every kept style and
+        // annotation (v3b review, item 7: a style or a leader draws its arrows from a definition), with theirs.
+        var definitions = m.Blocks.GroupBy(b => b.Id).ToDictionary(g => g.Key, g => g.First());
+        var styles = m.DimStyles.GroupBy(d => d.Id).ToDictionary(g => g.Key, g => g.First());
         var usedBlocks = new HashSet<Guid>();
-        void Use(global::Rhino.Geometry.GeometryBase g)
+        void UseBlock(Guid id)
         {
-            if (g is global::Rhino.Geometry.InstanceReferenceGeometry i && usedBlocks.Add(i.ParentIdefId) && blocks.TryGetValue(i.ParentIdefId, out var b))
+            if (usedBlocks.Add(id) && definitions.TryGetValue(id, out var b))
                 foreach (var member in b.Members) Use(member.Shared);
         }
+        void Use(global::Rhino.Geometry.GeometryBase g)
+        {
+            if (g is global::Rhino.Geometry.InstanceReferenceGeometry i) UseBlock(i.ParentIdefId);
+            foreach (var arrow in References.ArrowBlocks(g, id => styles.GetValueOrDefault(id))) UseBlock(arrow);
+        }
+        foreach (var d in m.DimStyles) foreach (var arrow in References.ArrowBlocks(d)) UseBlock(arrow);
         foreach (var o in objects) Use(o.Shared);
+        blocks = usedBlocks;
         var keptBlocks = m.Blocks.Where(b => usedBlocks.Contains(b.Id)).ToList();
         var everything = objects.Concat(keptBlocks.SelectMany(b => b.Members)).ToList();
 
-        // The matching layers (empty ones too, as asked for), the layers the kept objects and definitions use, and parents.
-        var layers = everything.Select(o => o.SharedAttributes.LayerIndex).Concat(matching).ToHashSet();
-        foreach (int i in layers.ToList())
-            for (var l = byIndex.GetValueOrDefault(i); l is not null && l.ParentLayerId != Guid.Empty && byId.TryGetValue(l.ParentLayerId, out var parent) && layers.Add(parent.Index);)
+        // The layers the kept objects and definitions use, those asked for, and their parents.
+        var kept = everything.Select(o => o.SharedAttributes.LayerIndex).Concat(layers).ToHashSet();
+        foreach (int i in kept.ToList())
+            for (var l = byIndex.GetValueOrDefault(i); l is not null && l.ParentLayerId != Guid.Empty && byId.TryGetValue(l.ParentLayerId, out var parent) && kept.Add(parent.Index);)
                 l = parent;
-        var keptLayers = m.Layers.Where(l => layers.Contains(l.Index)).ToList();
+        var keptLayers = m.Layers.Where(l => kept.Contains(l.Index)).ToList();
         var materials = everything.Where(o => o.SharedAttributes.MaterialIndex >= 0).Select(o => o.SharedAttributes.MaterialIndex)
             .Concat(keptLayers.Select(l => l.RenderMaterialIndex)).ToHashSet();
         var linetypes = everything.Where(o => o.SharedAttributes.LinetypeIndex >= 0).Select(o => o.SharedAttributes.LinetypeIndex)
             .Concat(keptLayers.Select(l => l.LinetypeIndex)).ToHashSet();
         var groups = everything.SelectMany(o => o.SharedAttributes.GetGroupList() ?? []).ToHashSet();
 
-        var b = m.Edit();
-        b.Objects.Clear();
-        b.Objects.AddRange(objects);
-        b.Blocks.Clear();
-        b.Blocks.AddRange(keptBlocks);
-        b.Layers.Clear();
-        b.Layers.AddRange(keptLayers);
-        b.Materials.RemoveAll(x => !materials.Contains(x.Index));
-        b.Linetypes.RemoveAll(x => !linetypes.Contains(x.Index));
-        b.Groups.RemoveAll(x => !groups.Contains(x.Index));
-        return b.Build();
+        var builder = m.Edit();
+        builder.Objects.Clear();
+        builder.Objects.AddRange(objects);
+        builder.Blocks.Clear();
+        builder.Blocks.AddRange(keptBlocks);
+        builder.Layers.Clear();
+        builder.Layers.AddRange(keptLayers);
+        builder.Materials.RemoveAll(x => !materials.Contains(x.Index));
+        builder.Linetypes.RemoveAll(x => !linetypes.Contains(x.Index));
+        builder.Groups.RemoveAll(x => !groups.Contains(x.Index));
+        // References to objects left out can't be carried: a text field naming one, a clipping plane's participation list.
+        var keptIds = objects.Select(o => o.Id).ToHashSet();
+        int fields = everything.Count(o => References.FieldIds(o.Shared).Any(id => !keptIds.Contains(id) && m.Objects.Any(x => x.Id == id)));
+        int clips = everything.Count(o => References.Participation(o.Shared) is { } p && p.Objects.Any(id => !keptIds.Contains(id)));
+        var lost = new List<string>();
+        if (fields > 0) lost.Add($"{Describe.Plural(fields, "text")} {(fields == 1 ? "has a field" : "have fields")} naming an object this Model doesn't hold");
+        if (clips > 0) lost.Add($"{Describe.Plural(clips, "clipping plane")} list{(clips == 1 ? "s" : "")} objects this Model doesn't hold in {(clips == 1 ? "its" : "their")} participation");
+        if (lost.Count > 0) builder.Carried = builder.Carried.WithLost(lost);
+        return builder.Build();
     }
 }
 

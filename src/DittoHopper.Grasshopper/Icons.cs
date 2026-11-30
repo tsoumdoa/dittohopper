@@ -5,7 +5,7 @@ using System.Drawing.Drawing2D;
 namespace DittoHopper.Grasshopper;
 
 /// <summary>Component artwork, one glyph per component.</summary>
-public enum ComponentIcon { Snapshot, DiffSettings, ModelDiff, DiffFilter, DiffPreview, StampIds, OpenModel, FilterModel, WriteModel }
+public enum ComponentIcon { Snapshot, DiffSettings, ModelDiff, DiffFilter, DiffPreview, StampIds, OpenModel, FilterModel, WriteModel, MergeModels, SplitModel }
 
 /// <summary>
 /// Draws every icon in code on a 24-unit grid (the logo on a 64-unit grid), so they stay crisp at any size and no
@@ -118,6 +118,23 @@ public static class Icons
                 Line(g, Added, W * 1.1f, 12, 7, 12, 15);
                 Lines(g, Added, W * 1.1f, 8.8f, 12, 12, 15.4f, 15.2f, 12);
                 Line(g, Modified, W, 8, 18.2f, 16, 18.2f);
+                break;
+            case ComponentIcon.MergeModels: // Three parts joining into one model: their lines meet at the amber block.
+                foreach (float y in new[] { 5.5f, 12f, 18.5f })
+                {
+                    Outline(g, Ink, W * 0.8f, 3.5f, y - 2.2f, 4.4f, 4.4f, 1);
+                    Line(g, Unchanged, W * 0.8f, 8.4f, y, 13.2f, 12);
+                }
+                Fill(g, Modified, 13.5f, 7.5f, 7, 9, 1.6f);
+                break;
+            case ComponentIcon.SplitModel: // One model parting into three: lines from the white block to its parts, one amber.
+                Fill(g, Ink, 3.5f, 7.5f, 7, 9, 1.6f);
+                foreach (var (y, amber) in new[] { (5.5f, false), (12f, true), (18.5f, false) })
+                {
+                    Line(g, Unchanged, W * 0.8f, 10.8f, 12, 15.6f, y);
+                    if (amber) Fill(g, Modified, 16.1f, y - 2.2f, 4.4f, 4.4f, 1);
+                    else Outline(g, Ink, W * 0.8f, 16.1f, y - 2.2f, 4.4f, 4.4f, 1);
+                }
                 break;
             default:
                 throw new ArgumentOutOfRangeException(nameof(icon), icon, null);

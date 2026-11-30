@@ -30,6 +30,8 @@ internal sealed class ModelSource
     /// <summary>Pattern keys by index: see <see cref="GeometryHasher.PatternKey"/>.</summary>
     public Dictionary<int, string> HatchPatterns { get; } = [];
     public Dictionary<Guid, string> DimStyles { get; } = [];
+    /// <summary>The model's own dimension styles, by id: an annotation's parent, for its effective style (round 6).</summary>
+    public Dictionary<Guid, DimensionStyle> StyleObjects { get; } = [];
     public List<string> Skipped { get; } = [];
 }
 
@@ -125,7 +127,47 @@ internal static class SnapshotReader
         var definitions = src.Blocks.Where(b => !b.Linked).ToDictionary(b => b.Id,
             b => (IReadOnlyList<GeometryBase>)[.. b.Members.Where(m => m.Geometry is not null)
                 .Select(m => shared ? Normalised(m.Geometry!) : Owned(m.Geometry!))]);
-        return new RhinoSnapshot(model, geometry, names, definitions, owns: !shared);
+        // Each member's attributes (the Model's own for a Model's snapshot, shared; else copies this snapshot owns and
+        // disposes) and its resolved references, for a tally across grids or units (round 4).
+        var attributes = src.Blocks.Where(b => !b.Linked).ToDictionary(b => b.Id,
+            b => (IReadOnlyList<ObjectAttributes>)[.. b.Members.Where(m => m.Geometry is not null).Select(m => shared ? m.Attributes : m.Attributes.Duplicate())]);
+        // Round 5: a negative index is a special identity (a built-in hatch pattern, a system linetype, the default
+        // material), compared as itself; an index that resolves to nothing is unresolved; never a shared placeholder.
+        static MemberRef Ref(Dictionary<int, Guid> ids, int index) =>
+            index < 0 ? MemberRef.Special(index) : ids.TryGetValue(index, out var id) ? MemberRef.Entry(id) : MemberRef.Unresolved(index);
+        MemberRef Pattern(int index) =>
+            index < 0 ? MemberRef.Special(index) : src.HatchPatterns.TryGetValue(index, out var key) ? MemberRef.Keyed(key) : MemberRef.Unresolved(index);
+        // An annotation's style and font are what it shows (round 6): its parent, from this model's own style table, with
+        // its overrides applied. The style by name and its whole effective content (every field: font, heights, gaps,
+        // arrows, tolerances, units, colours…), normalised with its identity aside; the font from that effective style.
+        // A parent the model lacks: unresolved.
+        (MemberRef Style, MemberRef Font) Effective(AnnotationBase a)
+        {
+            if (!src.StyleObjects.TryGetValue(a.DimensionStyleId, out var parent) || !src.DimStyles.TryGetValue(a.DimensionStyleId, out var name))
+                return (MemberRef.Unresolved(-1), MemberRef.Unresolved(-1));
+            using var effective = a.GetDimensionStyle(parent);
+            var font = effective.Font is { } f ? MemberRef.Keyed($"{f.QuartetName}|{f.FaceName}|{f.Bold}|{f.Italic}") : MemberRef.Unresolved(-1);
+            using var aligned = effective.Duplicate();
+            aligned.Id = Guid.Empty;
+            aligned.Index = 0;
+            aligned.Name = "";
+            return (MemberRef.Keyed(name + "|" + Convert.ToBase64String(ModelFingerprint.Normalised(aligned))), font);
+        }
+        // A clipping plane's participation lists hold layer indices inside its geometry, which can't be resolved: checked on
+        // the member as read (round 6), never after normalising, which turns a clipping plane into a Brep.
+        var unverifiable = src.Blocks.Where(b => !b.Linked && b.Members.Any(m => m.Geometry is not null && References.Participation(m.Geometry) is not null))
+            .Select(b => b.Id).ToHashSet();
+        var references = src.Blocks.Where(b => !b.Linked).ToDictionary(b => b.Id,
+            b => (IReadOnlyList<DefinitionMember>)[.. b.Members.Where(m => m.Geometry is not null).Select(m =>
+            {
+                var (style, font) = m.Geometry is AnnotationBase a ? Effective(a) : ((MemberRef?)null, (MemberRef?)null);
+                return new DefinitionMember("",
+                    Ref(layerIds, m.Attributes.LayerIndex), Ref(materialIds, m.Attributes.MaterialIndex), Ref(linetypeIds, m.Attributes.LinetypeIndex),
+                    [.. (m.Attributes.GetGroupList() ?? []).Select(i => Ref(groupIds, i))],
+                    (m.Geometry as InstanceReferenceGeometry)?.ParentIdefId, style,
+                    m.Geometry is Hatch h ? Pattern(h.PatternIndex) : null, font);
+            })]);
+        return new RhinoSnapshot(model, geometry, names, definitions, owns: !shared) { DefinitionAttributes = attributes, DefinitionReferences = references, UnverifiableDefinitions = unverifiable };
     }
 
     private static Dictionary<int, Guid> IndexToId(IEnumerable<ModelComponent> items)

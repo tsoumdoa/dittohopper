@@ -217,3 +217,112 @@
     - An open document's lights can't be written.
     - Render content, embedded files and other plug-ins' document data can't be carried, in the Model or in the file
       the write would replace.
+- v3b, version 0.3.0-beta.2: **Split Model, Merge Models and the tally check.** Both build Models in memory only:
+  nothing reaches disk until Write Model's Write button is clicked.
+  - **Merge Models** (Models, Prefix → Model, Report), on the Model panel. Models merge in list order; the first is
+    the base, whose settings, current layer and carried tables win. Prefix (none by default; one for all, or one per
+    model) puts text before each top-level layer, with `{File}`, `{Name}` and `{Index}`; `{File}::` nests a model's
+    layers under a layer named after its file, made with an id from its path. Same-named layers (the full path after
+    the prefix), block definitions (nested first), materials, linetypes, dimension styles and hatch patterns merge
+    when identical and are otherwise renamed `Name (file)` (then `(file 2)`, or `(2)` without a file), with what uses
+    them following; groups are never merged. A layer's visible, locked and expanded state is working state: the
+    earlier model's wins and the Report says so. Document user text keeps the base's value. Object ids two models
+    share (one template) get name-based ids for the later object; so do table ids taken under another name. A model
+    in other units is scaled about the origin into the base's (geometry, block definitions once and their placements,
+    hatch patterns, dimension styles, and every annotation override), with a warning; linetype dash lengths aren't
+    scaled and are listed as losses. Named views and named construction planes merge into
+    the base's carried tables; another model's notes and lights are listed as lost. The Report travels on the Model,
+    and Write Model's rows show it.
+  - **Split Model** (Model and the rule's inputs → Models, Names, Leftovers), on the Model panel. Rules from the
+    right-click menu, saved in the `.gh` file and undoable: named layer patterns (the default: Names, and a Patterns
+    tree with one branch per name, one pattern per item; the first match wins; commas are part of names), top-level
+    layer, layer depth N, a user-text key. Objects that match no part are an error: no Models and no Names go out,
+    the error lists them by layer with counts (largest first, 12 shown) and suggests a catch-all part (`rest` ← `*`),
+    and names a leftover layer whose sublayers a pattern matches. Each part shares the whole's entries (ids kept) and
+    carries the layers its objects and their block definitions use with their parents, the definitions it uses at any
+    depth, and the materials, linetypes and groups they need; a group split across parts is in each, with a warning; a
+    definition no part uses is remarked.
+  - **The tally**: two or more Models (or paths) on Model Diff's B make a tally of A (the whole) against them (the
+    parts), one verdict per component. A part Split Model or Merge Models made from this whole is matched by its
+    recorded provenance (the whole's id of each of its objects and table entries, every reassignment included); a
+    part without it (read from a file) by the certain passes only, and any pairing the evidence disagrees about (a
+    GUID one way, the geometry another) is **ambiguous**, a failure. An instance is changed when a definition it uses,
+    its own or a nested one, changed. The panel
+    shows TALLY PASS or TALLY FAIL with the first reason, chips for Missing, In two parts, Extra, Changed, Ambiguous and Events
+    (objects counted), the rows grouped by kind, layer and part, an Accounted tab per part, and the focused row drawn.
+    Pass is always set: every object of the whole in exactly one part, none extra, none changed, none ambiguous, and
+    False when any live document the whole or a part came from has changed since. A Gate limits it to
+    layers; Scope isn't used. Diff Filter takes the kinds `missing`, `doubled`, `extra`, `changed` and `ambiguous`;
+    Diff Preview draws missing red, extra green, doubled, changed and ambiguous amber.
+  - Fixed after review (Sol, PR #13 at 9eff4dc), each with its repro as a test that fails with the fix undone:
+    1. a tally passed an object moved to another existing layer (the tables were re-mapped by a vote of the paired
+       objects): provenance decides now, and the vote is gone;
+    2. a duplicate moved into a missing object's place stood in for it: provenance, and an ambiguous pairing fails;
+    3. an edit inside a placed block's own definition passed: its instances are changed;
+    4. a custom hatch pattern replaced at the same index passed (patterns read from a file report index -1): a Model
+       carries each pattern's index, used by snapshots, fingerprints, Merge and the writer;
+    5. a stale tally kept Pass True: Model Diff watches every live source of a tally;
+    6. same-named layers merged though their user text differed: every table entry is compared whole, after mapping,
+       with only its identity (and a layer's working state) set aside;
+    7. Split dropped dimension styles' arrow blocks and Merge didn't re-point them: carried and remapped, with leader
+       and centre mark arrows (every id-valued reference audited: design.md);
+    8. merging a merge again could reuse a generated id: a counter retries until the id is free;
+    9. a re-pointed instance lost its user dictionary: kept, and other plug-in data is listed as lost;
+    10. named construction planes and block members' text heights weren't converted between units: converted; a
+        named view from other units is left out and listed, as are annotation length overrides (every carried length
+        audited: design.md);
+    11. a tighter tolerance in the same units wasn't warned: it is.
+  - Fixed after Sol's second review (at 7487bfd), each with its repro as a test that fails with the fix undone. The
+    tally passes only on positive verification: what it can't verify fails it, with a reason.
+    1. a merge of two open documents tallied True after the second changed: a Model's snapshot lists every live
+       document it came from, and Model Diff watches and checks each;
+    2. a name pairing hid a template's GUID after a round trip through disk: name pairings are evidence, apart from a
+       `diff:uid`, and one the GUID or geometry contradicts is ambiguous (every heuristic pass audited: design.md);
+    3. a block member edit passed when the whole and a part had other tolerances: one that can't be verified is
+       "can't verify block X" (round 3 replaced the comparison on a common grid: below);
+    4. same-named definitions merged though their own user data differed: compared whole now, identity aside; the
+       writer carries a definition's user dictionary;
+    5. a block member leader's arrow block didn't follow the merge when listed after its definition: member
+       annotations are remapped once every definition and style is in;
+    6. restyling a block member dropped its scaled text height override: every override is captured, scaled and set
+       again (length overrides are scaled now, not listed);
+    7. a Model merged with itself shared one provenance map on the tally: keyed by occurrence.
+  - Fixed after Sol's third review (at 9819a4a), each with its repro as a test that fails with the fix undone:
+    - no geometric verifier (coordinator decision): round 2's comparison on a common grid passed a 0.98 mm move, a
+      nested placement scaled ×1000 and a swap of members' layers. Across tolerances or units, a block definition is
+      verified only byte for byte; otherwise "can't verify block X (different tolerance or units)", and the tally
+      fails (a known limit for cross-unit merges with blocks);
+    - a definition's own id was set aside by replacing its bytes everywhere, so a dictionary entry holding the id
+      matched another's: only the id field the layout puts it in is cleared now, or the definitions differ;
+    - an annotation's tolerance override was written unconverted, unlisted: every length an annotation overrides is
+      set from the original's value and units, read back, and any mismatch listed.
+  - Fixed after Sol's fourth review (at 14ffe9d), each with its repro as a test that fails with the fix undone:
+    - a layer swap inside a nested definition passed across grids when the part's layer table was reordered (the
+      layer index in the bytes stayed the same): index-valued fields are references now, resolved and compared
+      through the tally's table maps, never bytes;
+    - a disposed file snapshot kept its copies of definition members' attributes: disposed with it;
+    - the own-id locator accepted an unrecognised chunk layout: every chunk type and version is required as
+      measured, or the definitions differ.
+  - Fixed after Sol's fifth review (at 49177d2), each with its repro as a test that fails with the fix undone: built-in
+    hatch patterns (Solid against Hatch1) and system linetypes (Continuous against ByParent) compared alike across
+    grids, each resolved to one placeholder; every reference is now an entry, a special index compared as itself, or
+    unresolved (never verified), with an annotation's font resolved by name and a clipping plane never verified across
+    grids (design.md lists the audit). The own-id locator requires version 1.0 exactly.
+  - Fixed after Sol's sixth review (at 8bf74be), each with its repro as a test that fails with the fix undone: a
+    block's clipping plane participation was checked after normalising it into a Brep (which has none), so a list
+    pointing at another layer passed across grids: checked as read now; a member annotation's font was read without
+    its parent style, so a style changing Arial to Courier New passed: its effective style (parent and overrides) is
+    compared whole, font included.
+  - **Breaking:** several items on Model Diff's B are a tally, not "the first, with a warning" (several on A are still
+    the first, with a warning).
+  - **Fixed in the writer:** v3a passed a text's face name ("Regular") as its font to `AddText`, which made a style
+    for a font of that name; the clean-up deleted it, and text came back at the default height, unlisted. It now
+    passes the font's name, and the audit compares each text's words, height, plane and style (a text whose style
+    RhinoCommon can't keep is listed).
+  - v3a follow-ups: Write Model reads a definition saved in an earlier input layout (Run, Backup, Version; Run, Version;
+    Run alone) by name, with defaults for absent inputs and Run dropped with its wire; an Undo or Redo drops a Write
+    click still queued, even with the plan unchanged.
+  - Limits (see design.md, "v3b as built"): with a prefix, a layer two parts share (the one their definitions'
+    members sit on) becomes one layer per part, so a diff of the merge against the original shows block content
+    changes for the definitions on the later copy (a tally passes); a tally can't confirm text and hatches scaled from
+    other units (the geometry ladder doesn't measure them): they show as changed.

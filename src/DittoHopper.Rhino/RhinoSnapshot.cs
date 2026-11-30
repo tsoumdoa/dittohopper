@@ -52,6 +52,49 @@ public sealed class RhinoSnapshot : IDisposable
     /// </summary>
     public long? DocumentVersion { get; internal set; }
 
+    /// <summary>
+    /// Every live document this snapshot's content was copied from, each with its <see cref="DocumentChanges.Count"/> when
+    /// it was copied (Sol's review round 2, item 1): one for a live snapshot, all of them for a Model built from several (a
+    /// merge of two open documents). The snapshot is out of date when any of them has changed or closed.
+    /// <see cref="DocumentSerialNumber"/> and <see cref="DocumentVersion"/> stay the first, the document a live B is.
+    /// </summary>
+    public IReadOnlyList<LiveOrigin> LiveOrigins { get; internal set; } = [];
+
+    /// <summary>A live origin has changed or closed since, looked up now.</summary>
+    public bool LiveOutOfDate => LiveOrigins.Any(o => o.OutOfDate);
+
+    /// <summary>
+    /// Each definition's members' attributes, index by index with <see cref="DefinitionGeometry"/>: a Model's own (shared,
+    /// its to dispose) for a Model's snapshot, else copies this snapshot owns and disposes with its geometry (round 4).
+    /// </summary>
+    internal IReadOnlyDictionary<Guid, IReadOnlyList<ObjectAttributes>> DefinitionAttributes { get; set; } = new Dictionary<Guid, IReadOnlyList<ObjectAttributes>>();
+
+    /// <summary>Each definition's members' references, resolved when it was read, index by index (round 4).</summary>
+    internal IReadOnlyDictionary<Guid, IReadOnlyList<DefinitionMember>> DefinitionReferences { get; set; } = new Dictionary<Guid, IReadOnlyList<DefinitionMember>>();
+
+    /// <summary>Definitions whose members can't be compared across grids: one holds a clipping plane's participation lists (round 6).</summary>
+    internal IReadOnlySet<Guid> UnverifiableDefinitions { get; set; } = new HashSet<Guid>();
+
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<Guid, IReadOnlyList<DefinitionMember>?> definitionKeys = new();
+
+    /// <summary>
+    /// A block definition's members as a tally compares them across grids or units (rounds 3 and 4): each member's full
+    /// content, its geometry and attributes as opennurbs serialises them, normalised, with its own id and every
+    /// index-valued reference set aside (<see cref="ModelFingerprint.MemberContent"/>), and those references resolved (its
+    /// layer, material, linetype and groups by id, a nested definition by id, a style or hatch pattern by name). Null when
+    /// the members can't all be read (a linked definition, say). Computed on first use.
+    /// </summary>
+    internal IReadOnlyList<DefinitionMember>? DefinitionKey(Guid definitionId) => (owner ?? this).definitionKeys.GetOrAdd(definitionId, id =>
+    {
+        var geometry = DefinitionGeometry(id);
+        if (UnverifiableDefinitions.Contains(id) || !DefinitionAttributes.TryGetValue(id, out var attributes) || !DefinitionReferences.TryGetValue(id, out var references)
+            || attributes.Count != geometry.Count || references.Count != geometry.Count
+            || Model.Blocks.FirstOrDefault(b => b.Id == id) is not { } record || record.Members.Count != geometry.Count
+            || geometry.Any(g => References.Participation(g) is not null)) // layer indices inside the geometry: unresolvable (round 5)
+            return null;
+        return [.. geometry.Select((g, i) => references[i] with { Content = ModelFingerprint.MemberContent(g, attributes[i]) })];
+    });
+
     /// <summary>Owned copies of the top-level geometry, by object id.</summary>
     internal IReadOnlyDictionary<Guid, Entry> Geometry
     {
@@ -69,6 +112,8 @@ public sealed class RhinoSnapshot : IDisposable
         disposed = true;
         foreach (var e in geometry.Values) e.Geometry.Dispose();
         foreach (var g in definitions.Values.SelectMany(d => d)) g.Dispose();
+        // The member attributes it copied (round 4): only a snapshot that owns its geometry made copies.
+        foreach (var a in DefinitionAttributes.Values.SelectMany(d => d)) a.Dispose();
     }
 
     internal HashNames Names { get; }
@@ -85,7 +130,7 @@ public sealed class RhinoSnapshot : IDisposable
     /// the view does nothing, and it is unusable once this snapshot is disposed.
     /// </summary>
     public RhinoSnapshot WithModel(ModelSnapshot model) =>
-        new(model, Geometry, Names, definitions, owner ?? this, owns) { DocumentSerialNumber = DocumentSerialNumber, DocumentVersion = DocumentVersion };
+        new(model, Geometry, Names, definitions, owner ?? this, owns) { DocumentSerialNumber = DocumentSerialNumber, DocumentVersion = DocumentVersion, LiveOrigins = LiveOrigins, DefinitionAttributes = DefinitionAttributes, DefinitionReferences = DefinitionReferences, UnverifiableDefinitions = UnverifiableDefinitions };
 
     /// <summary>
     /// A block definition's member geometry, in definition space (empty for a linked or unknown definition). Nested
@@ -119,8 +164,14 @@ public sealed class RhinoSnapshot : IDisposable
         foreach (var m in file.AllMaterials) src.Materials.Add(m);
         foreach (var l in file.AllLinetypes) src.Linetypes.Add(l);
         foreach (var g in file.AllGroups) src.Groups.Add(g);
-        foreach (var p in file.AllHatchPatterns) src.HatchPatterns[p.Index] = GeometryHasher.PatternKey(p);
-        foreach (var d in file.AllDimStyles) src.DimStyles[d.Id] = d.Name ?? "";
+        // A pattern read from a file reports Index -1: its index is its place in the table (v3b review, item 4).
+        int pattern = 0;
+        foreach (var p in file.AllHatchPatterns) src.HatchPatterns[pattern++] = GeometryHasher.PatternKey(p);
+        foreach (var d in file.AllDimStyles)
+        {
+            src.DimStyles[d.Id] = d.Name ?? "";
+            src.StyleObjects[d.Id] = d;
+        }
 
         var members = new Dictionary<Guid, SourceObject>();
         foreach (var o in file.Objects)
@@ -167,7 +218,12 @@ public sealed class RhinoSnapshot : IDisposable
         foreach (var l in doc.Linetypes) if (!l.IsDeleted) src.Linetypes.Add(l);
         foreach (var g in doc.Groups) if (!g.IsDeleted) src.Groups.Add(g);
         foreach (var p in doc.HatchPatterns) if (!p.IsDeleted) src.HatchPatterns[p.Index] = GeometryHasher.PatternKey(p);
-        foreach (var d in doc.DimStyles) if (!d.IsDeleted) src.DimStyles[d.Id] = d.Name ?? "";
+        foreach (var d in doc.DimStyles)
+            if (!d.IsDeleted)
+            {
+                src.DimStyles[d.Id] = d.Name ?? "";
+                src.StyleObjects[d.Id] = d;
+            }
         foreach (var d in doc.InstanceDefinitions)
         {
             if (d is null || d.IsDeleted) continue;
@@ -190,6 +246,7 @@ public sealed class RhinoSnapshot : IDisposable
         var snapshot = SnapshotReader.Read(src);
         snapshot.DocumentSerialNumber = doc.RuntimeSerialNumber;
         snapshot.DocumentVersion = version;
+        snapshot.LiveOrigins = [new LiveOrigin(doc.RuntimeSerialNumber, version)];
         return snapshot;
     }
 
@@ -228,4 +285,12 @@ public static class RhinoDiff
     /// <summary>The scope-free part of the diff (<see cref="ModelDiff.Match"/>), with Rhino answering the geometry ladder.</summary>
     public static MatchedDiff Match(RhinoSnapshot a, RhinoSnapshot b, DiffSettings? settings = null) =>
         ModelDiff.Match(a.Model, b.Model, settings, new RhinoGeometryService(a, b));
+}
+
+/// <summary>A live document a snapshot was copied from, and its <see cref="DocumentChanges.Count"/> then.</summary>
+public readonly record struct LiveOrigin(uint Document, long Version)
+{
+    /// <summary>The document has changed or closed since, looked up now.</summary>
+    public bool OutOfDate =>
+        DocumentChanges.IsClosed(Document) || RhinoDoc.FromRuntimeSerialNumber(Document) is not { } doc || DocumentChanges.Count(doc) != Version;
 }

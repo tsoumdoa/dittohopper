@@ -55,7 +55,11 @@ public static class ModelWriter
             f.Settings.ModelAngleToleranceRadians = s.AngleTolerance;
             f.Settings.ModelRelativeTolerance = s.RelativeTolerance;
 
-            var patterns = Add(f.AllHatchPatterns, m.HatchPatterns);
+            // Hatch patterns by the Model's index for each (a pattern from a file reports -1), to their place in this file.
+            int before = f.AllHatchPatterns.Count();
+            foreach (var p in m.HatchPatterns) f.AllHatchPatterns.Add(p);
+            if (f.AllHatchPatterns.Count() != before + m.HatchPatterns.Count) throw new InvalidDataException("A hatch pattern could not be added.");
+            var patterns = new IndexMap(m.HatchPatternIndices.Select((old, k) => (old, k)).GroupBy(x => x.old).ToDictionary(g => g.Key, g => before + g.First().k));
             var linetypes = Add(f.AllLinetypes, m.Linetypes);
             var materials = Add(f.AllMaterials, m.Materials);
             Add(f.AllDimStyles, m.DimStyles);
@@ -90,6 +94,9 @@ public static class ModelWriter
                 // nesting level: each definition is an entry of its own. Set before the id: a definition whose id was set
                 // can't be read in this file any more.
                 foreach (var (key, value) in b.UserText) d.SetUserString(key, value);
+                // Its user dictionary too (round 2, item 4): a file keeps it. What else a definition holds that this can't carry
+                // (another plug-in's user data, its units) the audit lists.
+                if (b.Definition?.UserDictionary is { Count: > 0 } dictionary) d.UserDictionary.ReplaceContentsWith(dictionary);
                 if (!b.Linked && d.GetObjectIds() is { } members && members.Length == b.Members.Count)
                     for (int i = 0; i < members.Length; i++)
                     {
@@ -125,7 +132,13 @@ public static class ModelWriter
                             // RhinoCommon's File3dm can't add a TextEntity: plain text with its plane, height, font, bold, italic
                             // and justification is what it can write.
                             text++;
-                            added = f.Objects.AddText(t.PlainText, t.Plane, t.TextHeight, t.Font?.FaceName ?? "Arial", t.Font?.Bold ?? false, t.Font?.Italic ?? false, t.Justification, a);
+                            // The font's name is its quartet name ("Arial"); FaceName is the face within it ("Regular"). v3a
+                            // passed FaceName, so AddText made a style for a font called "Regular", which the clean-up below
+                            // deleted, and the text came back at the default height, unlisted (found in v3b; the audit now
+                            // compares text's words, height, plane and style). With the font's name, AddText uses the
+                            // Model's own style for it, and the height asked for stays.
+                            string font = t.Font?.QuartetName is { Length: > 0 } q ? q : t.Font?.FamilyName is { Length: > 0 } fam ? fam : "Arial";
+                            added = f.Objects.AddText(t.PlainText, t.Plane, t.TextHeight, font, t.Font?.Bold ?? false, t.Font?.Italic ?? false, t.Justification, a);
                             break;
                         case LinearDimension d:
                             added = f.Objects.AddLinearDimension(d, a);

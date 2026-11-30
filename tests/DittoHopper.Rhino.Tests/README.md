@@ -82,7 +82,9 @@ empty), (`GH_Canvas.GenerateHiResImageTile`) into PNGs: a focused
 row with its card, chips filtered, the Unchanged tab, the minimum size, the zoomed-out summary, selected, a warning
 (two results), a stale review, and the input names alone with the card off screen (they must still draw). It
 also captures the Perspective view once, with Diff Preview's colours and the Review's focused row drawn by a test
-conduit (a headless Grasshopper runs no preview). Capture once per run: a second capture crashed Rhino. The windowed
+conduit (a headless Grasshopper runs no preview). Capture once per run: a second capture crashed Rhino. v3b adds Merge
+Models with its clash report in a Panel, Split Model with leftovers (and Write Model with nothing to write) and with a
+catch-all, and Model Diff's tally passing (and its Accounted tab) and failing (focused, zoomed out). The windowed
 test host can hang on shutdown; stop it (only that `testhost`, by its PID) once the run has passed.
 
 ```powershell
@@ -251,3 +253,27 @@ try {
     Remove-Item Env:DITTOHOPPER_RHINO_TESTS, Env:DITTOHOPPER_NOISE_REPORT -ErrorAction SilentlyContinue
 }
 ```
+
+## v3b: Merge, Split and the tally
+
+`BuildingModel` is the noise report's generated building (levels as asked, and optionally a `Zone` user-text key on
+every object), shared by the v3b tests. `SplitMergeTests` (Rhino) covers v3b's acceptance criteria on generated
+models:
+
+- a split of the building model tallies under each rule (A, B, C, D), with every part's layers holding their parents
+  and the definitions it uses (nested ones too);
+- the parts merged back change no object (with a prefix: table events and the block content changes of a layer two
+  parts share), and the merged model tallies against them;
+- a leftover lists every unmatched layer with its count, and nothing goes out;
+- every clash kind is merged when identical and renamed and reported when not, and what uses a renamed entry follows
+  it; the merged model written reads back as itself;
+- colliding object and layer ids get the same new ids on every rerun, and the tally still passes;
+- a part in metres is scaled into millimetres (curves, a block and its placement, a hatch pattern, text and its
+  style), with what the tally can't confirm (scaled text and hatches) checked to be the only thing it flags;
+- rerunning a merge or a split gives the same fingerprints, so a second write skips every file;
+- a merge's carried tables and listed losses.
+
+`AuthoringGhTests` (Grasshopper) solves real definitions: Split Model's leftover error reaching Write Model as nothing
+to write; a catch-all split tallied, written and then skipped; a failing tally's rows, focus, Changes, Diff Filter and
+Diff Preview; Merge Models' report, cache and tally, and a rerun merge skipping the file it wrote; and the rule menu,
+undone, saved and read back. `TallyTests` and `SplitMergeRulesTests` (Core) cover the tally and the rules without Rhino.

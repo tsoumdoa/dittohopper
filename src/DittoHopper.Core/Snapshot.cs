@@ -188,3 +188,37 @@ public sealed record GeometrySignature
     /// <summary>Disconnected pieces of a mesh; 0 for other types.</summary>
     public int Components { get; init; }
 }
+
+/// <summary>What a member's reference resolved to (round 5): a table entry, a special index, or nothing.</summary>
+public enum MemberRefKind
+{
+    /// <summary>An entry of the model's table: by id (compared through a table map), or by <see cref="MemberRef.Key"/>.</summary>
+    Entry,
+    /// <summary>A negative or special index (a built-in hatch pattern, a system linetype, the default material…): itself.</summary>
+    Special,
+    /// <summary>An index that resolves to nothing: it can't be verified.</summary>
+    Unresolved,
+}
+
+/// <summary>
+/// A reference a block member makes, resolved (round 5): an entry by id or by a key (a name, a content key), a special
+/// index as itself, or unresolved. Never a shared placeholder: two different references never resolve alike.
+/// </summary>
+public readonly record struct MemberRef(MemberRefKind Kind, Guid Id = default, int Index = 0, string? Key = null)
+{
+    public static MemberRef Entry(Guid id) => new(MemberRefKind.Entry, Id: id);
+    public static MemberRef Keyed(string key) => new(MemberRefKind.Entry, Key: key);
+    public static MemberRef Special(int index) => new(MemberRefKind.Special, Index: index);
+    public static MemberRef Unresolved(int index) => new(MemberRefKind.Unresolved, Index: index);
+}
+
+/// <summary>
+/// A block definition's member as a tally compares it across grids or units (rounds 4 and 5): its full content, as
+/// opennurbs serialises it and normalised, with every index-valued reference set aside (layer, material, linetype,
+/// groups, a hatch's pattern), and those references resolved: table entries by id, compared through the tally's table
+/// maps (id, path, name, provenance); a nested definition by id, through the block map; a dimension style and a font by
+/// name, a hatch pattern by its content key; a special index as itself. Two members are the same only when all of it is,
+/// and an unresolved reference is never the same as anything.
+/// </summary>
+public sealed record DefinitionMember(string Content, MemberRef Layer, MemberRef Material, MemberRef Linetype, IReadOnlyList<MemberRef> Groups,
+    Guid? Nested, MemberRef? Style, MemberRef? Pattern, MemberRef? Font = null);

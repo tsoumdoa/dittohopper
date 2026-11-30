@@ -140,6 +140,35 @@ internal sealed record BlockEntry(Guid Id, string Name, string Description, stri
 }
 
 /// <summary>
+/// Old id → new id for each table and the objects of one model that went into another (a Merge's input into the merged
+/// Model): every id, kept ones included, so a tally can tell which object of the merge each input object is.
+/// </summary>
+internal sealed class IdMap
+{
+    public Dictionary<Guid, Guid> Objects { get; } = [];
+    public Dictionary<Guid, Guid> Layers { get; } = [];
+    public Dictionary<Guid, Guid> Blocks { get; } = [];
+    public Dictionary<Guid, Guid> Materials { get; } = [];
+    public Dictionary<Guid, Guid> Linetypes { get; } = [];
+    public Dictionary<Guid, Guid> Groups { get; } = [];
+}
+
+/// <summary>One input of a Merge, with the ids its entries have in the merged Model.</summary>
+internal sealed record MergeInput(Model Input, IdMap Map, string How);
+
+/// <summary>
+/// Where a Model's identities come from (v3b review: provenance decides a tally). A Split part, and any Model filtered
+/// from one, is a part of <see cref="SplitOf"/>: its ids are the whole's. A merged Model, and any Model filtered from it,
+/// records each input and the id every input entry has in it. In memory only: a Model read from a file has none, and a
+/// tally of it falls back to matching.
+/// </summary>
+internal sealed record ModelLineage
+{
+    public Model? SplitOf { get; init; }
+    public IReadOnlyList<MergeInput> MergedFrom { get; init; } = [];
+}
+
+/// <summary>
 /// A whole .3dm in memory, immutable: objects (geometry and attributes, user text included), layers, block definitions,
 /// materials, linetypes, dimension styles, groups, hatch patterns, document user text, units and tolerances; the tables
 /// DittoHopper never edits carried from its one base source (<see cref="Carried"/>), with what couldn't be carried listed
@@ -166,6 +195,10 @@ public sealed class Model
         DimStyles = [.. b.DimStyles];
         Groups = [.. b.Groups];
         HatchPatterns = [.. b.HatchPatterns];
+        if (b.HatchIndices.Count != b.HatchPatterns.Count)
+            throw new InvalidOperationException($"A Model needs one index per hatch pattern ({b.HatchPatterns.Count} patterns, {b.HatchIndices.Count} indices).");
+        HatchPatternIndices = [.. b.HatchIndices];
+        Lineage = b.Lineage;
         Blocks = [.. b.Blocks];
         DocumentText = [.. b.DocumentText];
         Objects = [.. b.Objects];
@@ -195,6 +228,16 @@ public sealed class Model
     internal IReadOnlyList<DimensionStyle> DimStyles { get; }
     internal IReadOnlyList<Group> Groups { get; }
     internal IReadOnlyList<HatchPattern> HatchPatterns { get; }
+
+    /// <summary>
+    /// Each hatch pattern's index, the one a hatch's <c>PatternIndex</c> refers to (v3b review, item 4): a pattern read
+    /// from a file reports <c>Index</c> -1, so the index is its place in the file's table; a document's is its own (a
+    /// deleted pattern leaves a gap). The snapshot, the writer and Merge use this, never <c>HatchPattern.Index</c>.
+    /// </summary>
+    internal IReadOnlyList<int> HatchPatternIndices { get; }
+
+    /// <summary>Where this Model's identities come from: a Split's whole, a Merge's inputs; null for one read or made otherwise.</summary>
+    internal ModelLineage? Lineage { get; }
 
     /// <summary>Every layer's full path, in table order.</summary>
     public IReadOnlyList<string> LayerPaths => [.. DiffRun.LayerPaths(Snapshot.Model).Values];
@@ -272,6 +315,8 @@ internal sealed class ModelBuilder
         DimStyles.AddRange(m.DimStyles);
         Groups.AddRange(m.Groups);
         HatchPatterns.AddRange(m.HatchPatterns);
+        HatchIndices.AddRange(m.HatchPatternIndices);
+        Lineage = m.Lineage;
         Blocks.AddRange(m.Blocks);
         DocumentText.AddRange(m.DocumentText);
         Objects.AddRange(m.Objects);
@@ -290,6 +335,9 @@ internal sealed class ModelBuilder
     public List<DimensionStyle> DimStyles { get; } = [];
     public List<Group> Groups { get; } = [];
     public List<HatchPattern> HatchPatterns { get; } = [];
+    /// <summary>Each pattern's index (<see cref="Model.HatchPatternIndices"/>), one per pattern.</summary>
+    public List<int> HatchIndices { get; } = [];
+    public ModelLineage? Lineage { get; set; }
     public List<BlockEntry> Blocks { get; } = [];
     public List<KeyValuePair<string, string>> DocumentText { get; } = [];
     public List<ObjectEntry> Objects { get; } = [];
