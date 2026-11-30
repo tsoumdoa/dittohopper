@@ -51,6 +51,88 @@ public sealed class CarriedTables
     /// <summary>The ids of the lights carried, with their attributes, ready to write.</summary>
     internal IReadOnlySet<Guid> Lights { get; }
 
+    /// <summary>These carried tables with <paramref name="more"/> listed as lost too (a merge's or split's losses).</summary>
+    internal CarriedTables WithLost(IEnumerable<string> more) => new(archive, [.. Lost, .. more], Lights);
+
+    /// <summary>
+    /// Merge Models' carried tables: the base's, with the other models' named views and named construction planes added
+    /// (one with a name the base has, and other content, is renamed <c>Name (file)</c>; an identical one is merged), and
+    /// everything else the base's: notes, the earth anchor, the file settings, render settings, the preview image and
+    /// lights. What another model has differently is reported; what that drops (its notes, its lights, render content and
+    /// embedded files it couldn't carry anyway) is listed as lost, so Write Model shows it before Write.
+    /// </summary>
+    internal static CarriedTables Merge(CarriedTables first, IReadOnlyList<(CarriedTables Carried, string Tag)> others, List<string> report, List<string> warnings)
+    {
+        if (others.Count == 0) return first;
+        var lost = new List<string>(first.Lost);
+        using var carrier = first.archive is null ? new File3dm() : File3dm.FromByteArray(first.archive) ?? new File3dm();
+        var views = new Dictionary<string, UInt128>(StringComparer.OrdinalIgnoreCase);
+        foreach (var v in carrier.AllNamedViews) views[v.Name ?? ""] = ModelFingerprint.Of(v);
+        var planes = new Dictionary<string, UInt128>(StringComparer.OrdinalIgnoreCase);
+        foreach (var c in carrier.AllNamedConstructionPlanes) planes[c.Name ?? ""] = ModelFingerprint.Of(c);
+        void Say(string line, bool warn = false)
+        {
+            report.Add(line);
+            if (warn) warnings.Add(line);
+        }
+        foreach (var (carried, tag) in others)
+        {
+            lost.AddRange(carried.Lost.Select(l => $"{tag}: {l}"));
+            if (carried.archive is null) continue;
+            using var other = File3dm.FromByteArray(carried.archive);
+            if (other is null) continue;
+            string file = Path.GetFileNameWithoutExtension(tag);
+            foreach (var v in other.AllNamedViews)
+            {
+                string name = v.Name ?? "";
+                var hash = ModelFingerprint.Of(v);
+                if (views.TryGetValue(name, out var kept))
+                {
+                    if (kept == hash) continue;
+                    string renamed = MergeNames.Rename(name, file, views.ContainsKey);
+                    Say($"Named view '{name}' in {tag} differs from an earlier model's: renamed '{renamed}'.", warn: true);
+                    v.Name = renamed;
+                    name = renamed;
+                    hash = ModelFingerprint.Of(v);
+                }
+                carrier.AllNamedViews.Add(v);
+                views[name] = hash;
+            }
+            foreach (var c in other.AllNamedConstructionPlanes)
+            {
+                string name = c.Name ?? "";
+                var hash = ModelFingerprint.Of(c);
+                if (planes.TryGetValue(name, out var kept))
+                {
+                    if (kept == hash) continue;
+                    string renamed = MergeNames.Rename(name, file, planes.ContainsKey);
+                    Say($"Named construction plane '{name}' in {tag} differs from an earlier model's: renamed '{renamed}'.", warn: true);
+                    c.Name = renamed;
+                    name = renamed;
+                    hash = ModelFingerprint.Of(c);
+                }
+                carrier.AllNamedConstructionPlanes.Add(c);
+                planes[name] = hash;
+            }
+            if (other.Notes is { } notes && !string.IsNullOrEmpty(notes.Notes) && notes.Notes != carrier.Notes?.Notes)
+                lost.Add($"{tag}'s notes aren't carried: the base's are");
+            var differ = Carried().Where(p =>
+            {
+                try { return ModelFingerprint.Value(p.GetValue(carrier.Settings)) != ModelFingerprint.Value(p.GetValue(other.Settings)); }
+                catch (TargetInvocationException) { return true; }
+            }).Select(p => p.Name).ToList();
+            if (differ.Count > 0)
+                Say($"{tag}'s file settings differ from the base's ({string.Join(", ", differ.Take(4))}{(differ.Count > 4 ? $" and {Describe.Count(differ.Count - 4)} more" : "")}): the base's are kept.");
+            if (other.Settings.RenderSettings is { } rs && carrier.Settings.RenderSettings is { } mine && !ModelFingerprint.Same(rs, mine))
+                Say($"{tag}'s render settings differ from the base's: the base's are kept.");
+            if (other.EarthAnchorPoint is { } earth && ModelFingerprint.Of(earth) != ModelFingerprint.Of(carrier.EarthAnchorPoint ?? new EarthAnchorPoint()))
+                Say($"{tag}'s earth anchor differs from the base's: the base's is kept.");
+            int lights = carried.Lights.Count;
+            if (lights > 0) lost.Add($"{tag}: {Describe.Plural(lights, "light")} can't be merged (RhinoCommon writes lights only from the file they were read from): left out");
+        }
+        return new CarriedTables(Bytes(carrier), lost, first.Lights);
+    }
+
     /// <summary>Copies the carried tables of an open file.</summary>
     internal static CarriedTables From(File3dm file)
     {

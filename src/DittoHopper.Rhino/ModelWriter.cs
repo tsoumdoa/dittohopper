@@ -125,7 +125,13 @@ public static class ModelWriter
                             // RhinoCommon's File3dm can't add a TextEntity: plain text with its plane, height, font, bold, italic
                             // and justification is what it can write.
                             text++;
-                            added = f.Objects.AddText(t.PlainText, t.Plane, t.TextHeight, t.Font?.FaceName ?? "Arial", t.Font?.Bold ?? false, t.Font?.Italic ?? false, t.Justification, a);
+                            // The font's name is its quartet name ("Arial"); FaceName is the face within it ("Regular"). v3a
+                            // passed FaceName, so AddText made a style for a font called "Regular", which the clean-up below
+                            // deleted, and the text came back at the default height, unlisted (found in v3b; the audit now
+                            // compares text's words, height, plane and style). With the font's name, AddText uses the
+                            // Model's own style for it, and the height asked for stays.
+                            string font = t.Font?.QuartetName is { Length: > 0 } q ? q : t.Font?.FamilyName is { Length: > 0 } fam ? fam : "Arial";
+                            added = f.Objects.AddText(t.PlainText, t.Plane, t.TextHeight, font, t.Font?.Bold ?? false, t.Font?.Italic ?? false, t.Justification, a);
                             break;
                         case LinearDimension d:
                             added = f.Objects.AddLinearDimension(d, a);

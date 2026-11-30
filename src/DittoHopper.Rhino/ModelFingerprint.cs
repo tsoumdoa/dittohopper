@@ -125,7 +125,7 @@ public static class ModelFingerprint
         // What a write persists, read back as any reader would read the file: a table entry in a file being built can't
         // always be read (a block definition whose id was set is looked up by its old one).
         using var file = File3dm.FromByteArray(bytes) ?? throw new InvalidDataException("The built model could not be read back.");
-        Audit(m, file, written, losses);
+        Audit(m, file, written, losses, bytes);
         losses.AddRange(m.Carried.Uncarried(file.Settings));
         foreach (var (name, check) in SettingsChecks)
             if (check(m, file.Settings) is { } lost) losses.Add(lost);
@@ -161,13 +161,21 @@ public static class ModelFingerprint
     /// fingerprint. What differs is listed as a loss by kind, so Write never says "no change" for data it would drop.
     /// Text (its own loss) and SubD (whose data holds a runtime serial) aren't compared.
     /// </summary>
-    private static void Audit(Model m, File3dm back, IReadOnlyDictionary<Guid, (GeometryBase Geometry, ObjectAttributes Attributes)> written, List<string> losses)
+    private static void Audit(Model m, File3dm back, IReadOnlyDictionary<Guid, (GeometryBase Geometry, ObjectAttributes Attributes)> written, List<string> losses, byte[] bytes)
     {
         var kinds = new SortedDictionary<string, int>(StringComparer.Ordinal);
-        int attributes = 0;
+        int attributes = 0, texts = 0;
         foreach (var (id, (g, a)) in written)
         {
-            if (g is TextEntity || back.Objects.FindId(id) is not { } o) continue; // text: its own loss; left out: the build said so
+            if (back.Objects.FindId(id) is not { } o) continue; // left out: the build said so
+            if (g is TextEntity meantText)
+            {
+                // Text is written as plain text (its own loss), but its words, height, plane and style must come back as meant.
+                if (o.Geometry is not TextEntity got || got.PlainText != meantText.PlainText || got.TextHeight != meantText.TextHeight
+                    || got.Plane != meantText.Plane || got.DimensionStyleId != meantText.DimensionStyleId && back.AllDimStyles.Any(d => d.Id == meantText.DimensionStyleId))
+                    texts++;
+                continue;
+            }
             var meant = g.Duplicate();
             Settle(meant);
             Settle(o.Geometry);
@@ -179,16 +187,31 @@ public static class ModelFingerprint
         }
         foreach (var (kind, n) in kinds)
             losses.Add($"{Describe.Plural(n, kind + " object")} can't be written exactly: RhinoCommon's file writer drops some of {(n == 1 ? "its" : "their")} data (user data, say)");
+        if (texts > 0)
+            losses.Add($"{Describe.Plural(texts, "text object")} can't be written with {(texts == 1 ? "its" : "their")} words, height, plane or style as {(texts == 1 ? "it is" : "they are")}");
         if (attributes > 0)
             losses.Add($"{Describe.Plural(attributes, "object")} can't keep all {(attributes == 1 ? "its" : "their")} attributes: RhinoCommon's file writer drops some (user data, say)");
         var blocks = new List<string>();
-        foreach (var b in m.Blocks)
+        File3dm? renamed = null; // a definition renamed (or given a new id) on merge is compared under the name and id it was read with
+        try
         {
-            if (b.Linked || b.Definition is not { } meant) continue;
-            var d = back.AllInstanceDefinitions.FirstOrDefault(x => x.Id == b.Id);
-            if (d is null) continue;
-            if (!Normalised(meant, meant.GetObjectIds()).AsSpan().SequenceEqual(Normalised(d, d.GetObjectIds()))) blocks.Add($"'{b.Name}'");
+            foreach (var b in m.Blocks)
+            {
+                if (b.Linked || b.Definition is not { } meant) continue;
+                bool other = meant.Name != b.Name || meant.Id != b.Id;
+                var file = other ? renamed ??= File3dm.FromByteArray(bytes) ?? throw new InvalidDataException("The built model could not be read back.") : back;
+                var d = file.AllInstanceDefinitions.FirstOrDefault(x => x.Id == b.Id);
+                if (d is null) continue;
+                var ids = d.GetObjectIds();
+                if (other)
+                {
+                    d.Name = meant.Name;
+                    d.Id = meant.Id;
+                }
+                if (!Normalised(meant, meant.GetObjectIds()).AsSpan().SequenceEqual(Normalised(d, ids))) blocks.Add($"'{b.Name}'");
+            }
         }
+        finally { renamed?.Dispose(); }
         if (blocks.Count > 0)
             losses.Add($"block definition{(blocks.Count == 1 ? "" : "s")} {string.Join(", ", blocks)} can't be written exactly: RhinoCommon's file writer drops some of {(blocks.Count == 1 ? "its" : "their")} data (its units or user data, say)");
     }
@@ -251,7 +274,7 @@ public static class ModelFingerprint
     /// A block member's attributes without its own id, which every write reassigns (<c>AllInstanceDefinitions.Add</c>):
     /// members count by content. Set through the API on a copy, not found in the bytes.
     /// </summary>
-    private static ObjectAttributes Anonymous(ObjectAttributes a)
+    internal static ObjectAttributes Anonymous(ObjectAttributes a)
     {
         var copy = a.Duplicate();
         copy.ObjectId = Guid.Empty;
@@ -287,6 +310,9 @@ public static class ModelFingerprint
 
     /// <summary>One value's exact hash, as the settings fingerprint takes it: for checking settings one by one.</summary>
     internal static UInt128 Value(object? value) => Properties(new ExactHash("value"), new Box(value)).Finish();
+
+    /// <summary>An object's exact hash by every public property (as the settings fingerprint takes a settings object): a named view's, say.</summary>
+    internal static UInt128 Of(object o) => Properties(new ExactHash("object"), o).Finish();
 
     private sealed record Box(object? Value);
 

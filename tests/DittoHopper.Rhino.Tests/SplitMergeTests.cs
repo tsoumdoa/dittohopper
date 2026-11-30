@@ -1,0 +1,535 @@
+using System.Diagnostics;
+using System.Drawing;
+using DittoHopper.Core;
+using Rhino.DocObjects;
+using Rhino.FileIO;
+using Rhino.Geometry;
+using Xunit;
+using Xunit.Abstractions;
+using DModel = DittoHopper.Rhino.Model;
+
+namespace DittoHopper.Rhino.Tests;
+
+/// <summary>
+/// v3b on generated models: Split Model under rules A to D with the tally passing, the parts merged back with no object
+/// changes, the leftover error, every clash kind, colliding ids, a part in metres, and rerunning both for the same ids
+/// (so a second write skips every file). Fixtures are generated into temp folders at run time; no .3dm is committed.
+/// </summary>
+[Collection("Rhino")]
+[Trait("Category", "RhinoIntegration")]
+public sealed class SplitMergeTests(RhinoHost host, ITestOutputHelper output)
+{
+    private static string Folder(string name) =>
+        Directory.CreateDirectory(Path.Combine(FixturePair.RunDirectory, "v3b-" + name + "-" + Guid.NewGuid().ToString("N")[..6])).FullName;
+
+    private static DModel Read(string folder, string name, Action<File3dm> build)
+    {
+        string path = Path.Combine(folder, name);
+        using (var f = new File3dm())
+        {
+            build(f);
+            Assert.True(f.WriteWithLog(path, new File3dmWriteOptions(), out var log), log);
+        }
+        return ModelReader.FromFile(path);
+    }
+
+    private static DModel Building(string folder, int levels = 10, string? zone = null) =>
+        Read(folder, "building.3dm", f => BuildingModel.Build(f, levels, zone));
+
+    private static SplitRules Rule(string rule) => rule switch
+    {
+        "C" => SplitRules.ByPatterns(["structure", "facade", "rest"],
+            [["L*::Structure", "L*::Structure::*"], ["L*::Facade", "L*::Facade::*"], ["*"]]),
+        "A" => SplitRules.ByTopLevel(),
+        "B" => SplitRules.ByDepth(2),
+        _ => SplitRules.ByUserText("Zone"),
+    };
+
+    private static TallyRun Tally(DModel whole, IReadOnlyList<DModel> parts, IReadOnlyList<string>? gate = null) =>
+        TallyRun.Run(whole.Snapshot, [.. parts.Select(p => (p.Name, p.Snapshot))], gate: gate);
+
+    private static int ObjectChanges(DiffResult r) => r.ChangeSets.Count(s => !Describe.IsPairing(s));
+
+    /// <summary>Acceptance: split → tally passes on the noise report's building model under each rule.</summary>
+    [RhinoTheory]
+    [InlineData("C")]
+    [InlineData("A")]
+    [InlineData("B")]
+    [InlineData("D")]
+    public void ASplitTalliesUnderEachRule(string rule) => host.Run(() =>
+    {
+        var whole = Building(Folder("split-" + rule), zone: rule == "D" ? "Zone" : null);
+        var clock = Stopwatch.StartNew();
+        var split = ModelSplit.Split(whole, Rule(rule));
+        Assert.Null(split.Error);
+        Assert.Equal(split.Names.Count, split.Models.Count);
+        Assert.Equal(whole.Objects.Count, split.Models.Sum(m => m.Objects.Count));
+        Assert.Equal(split.Names, split.Models.Select(m => m.Name));
+        var tally = Tally(whole, split.Models);
+        output.WriteLine($"rule {rule}: {split.Models.Count} parts ({string.Join(", ", split.Names.Take(6))}…), {whole.Objects.Count} objects, split + tally {clock.ElapsedMilliseconds} ms");
+        Assert.True(tally.Result.Pass, string.Join("; ", tally.Result.Why));
+        Assert.Equal(whole.Objects.Count, tally.Result.Accounted);
+        // Parts keep the whole's ids and share its entries.
+        Assert.All(split.Models, m => Assert.All(m.Objects, o => Assert.Same(o, whole.Objects.Single(w => w.Id == o.Id))));
+        // Every part's layers hold their parents: the tree keeps its shape, and no layer is there for nothing.
+        foreach (var part in split.Models)
+        {
+            var ids = part.Layers.Select(l => l.Id).ToHashSet();
+            Assert.All(part.Layers, l => Assert.True(l.ParentLayerId == Guid.Empty || ids.Contains(l.ParentLayerId), $"{part.Name}: {l.Name}'s parent is missing"));
+        }
+        switch (rule)
+        {
+            case "C":
+                Assert.Equal(["structure", "facade", "rest"], split.Names);
+                // The facade part uses Window, which nests Mullion: both are in it; the structure part uses neither.
+                Assert.Contains("Window", split.Models[1].BlockNames);
+                Assert.Contains("Mullion", split.Models[1].BlockNames);
+                Assert.Empty(split.Models[0].BlockNames);
+                Assert.Contains("Workstation", split.Models[2].BlockNames);
+                Assert.Contains("Desk", split.Models[2].BlockNames);
+                Assert.DoesNotContain(split.Models[0].LayerPaths, p => p.EndsWith("::Facade", StringComparison.Ordinal)); // no empty siblings
+                break;
+            case "A":
+                Assert.Equal(["Site", "Grid", "L00"], split.Names.Take(3));
+                Assert.Equal(12, split.Names.Count); // Site, Grid and ten levels ("Blocks" holds only block members)
+                break;
+            case "B":
+                Assert.Contains("L03::Facade", split.Names);
+                Assert.Contains("L03::Walls", split.Names);
+                Assert.Contains("Site", split.Names);
+                break;
+            default:
+                Assert.Equal(["L00", "L01", "L02", "L03", "L04", "L05", "L06", "L07", "L08", "L09", "site"], split.Names);
+                break;
+        }
+    });
+
+    /// <summary>
+    /// Acceptance: merging the parts back gives a model whose diff against the original is 0 object changes; with a prefix,
+    /// table events only. And the merged model tallies against the parts.
+    /// </summary>
+    [RhinoFact]
+    public void MergingThePartsBackChangesNoObject() => host.Run(() =>
+    {
+        var whole = Building(Folder("merge-back"));
+        var parts = ModelSplit.Split(whole, Rule("C")).Models;
+        var merged = ModelMerge.Merge(parts, []);
+        Assert.Equal(whole.Objects.Count, merged.Model.Objects.Count);
+        var diff = RhinoDiff.Diff(whole.Snapshot, merged.Model.Snapshot);
+        foreach (var c in diff.ChangeSets) output.WriteLine($"set: {c.Kind} {c.Layer} {c.Change?.Property} {c.Change?.Key} {c.Change?.From} -> {c.Change?.To} x{c.Objects.Count}");
+        foreach (var l in merged.Report) output.WriteLine("report: " + l);
+        Assert.Equal(0, ObjectChanges(diff));
+        foreach (var e in diff.TableEvents) output.WriteLine($"no prefix: {e.Table} {e.Kind} {e.Label}");
+        Assert.True(Tally(merged.Model, parts).Result.Pass);
+        Assert.Equal(whole.Objects.Select(o => o.Id).Order(), merged.Model.Objects.Select(o => o.Id).Order());
+
+        var prefixed = ModelMerge.Merge(parts, ["{Name}::"]);
+        var diff2 = RhinoDiff.Diff(whole.Snapshot, prefixed.Model.Snapshot);
+        foreach (var c in diff2.ChangeSets) output.WriteLine($"set2: {c.Kind} {c.Layer} {c.Change?.Property} {c.Change?.Key} {c.Change?.From} -> {c.Change?.To} x{c.Objects.Count} flags {string.Join(",", c.Flags)}");
+        foreach (var e in diff2.TableEvents.Take(8)) output.WriteLine($"event2: {e.Table} {e.Kind} {e.Label} {e.From} {e.To}");
+        // With a prefix, a layer two parts share (Blocks: each part carries the layer its definitions' members sit on)
+        // becomes one layer per part, so the definitions whose members are on the later copy differ in content from the
+        // original: the only object changes, and the merge says why. Without a prefix there are none (above).
+        Assert.All(diff2.ChangeSets, c => Assert.Equal(PropertyKind.BlockContent, c.Change?.Property));
+        Assert.Equal(["Chair", "Desk"], diff2.ChangeSets.Select(c => c.Change!.Key).Order());
+        Assert.Contains(prefixed.Warnings, w => w.Contains("'Blocks' → 'rest::Blocks'", StringComparison.Ordinal));
+        Assert.NotEmpty(diff2.TableEvents);
+        Assert.All(diff2.TableEvents, e => Assert.True(e.Table == TableKind.Layer || e is { Table: TableKind.Block, Kind: TableEventKind.PropertyChanged }, $"{e.Table} {e.Kind} {e.Label}"));
+        Assert.Contains(prefixed.Model.LayerPaths, p => p.StartsWith("facade::L03::Facade", StringComparison.Ordinal));
+        var tally = Tally(prefixed.Model, parts);
+        Assert.True(tally.Result.Pass, string.Join("; ", tally.Result.Why));
+        Assert.NotEmpty(tally.Result.Events); // the prefix's reparents: table events, never a failure
+    });
+
+    /// <summary>Acceptance: a leftover lists every unmatched layer with the right counts, and nothing goes out.</summary>
+    [RhinoFact]
+    public void LeftoversListEveryUnmatchedLayerAndNothingGoesOut() => host.Run(() =>
+    {
+        var whole = Building(Folder("leftovers"), levels: 3);
+        var rules = SplitRules.ByPatterns(["structure", "facade"], [["L*::Structure::*"], ["L*::Facade::*"]]);
+        var split = ModelSplit.Split(whole, rules);
+        Assert.Empty(split.Models);
+        Assert.Empty(split.Names);
+        var paths = ModelFilter.Paths(whole);
+        var expected = whole.Objects.Select(o => paths[o.SharedAttributes.LayerIndex])
+            .Where(p => !rules.PartOf(p).HasValue())
+            .GroupBy(p => p).OrderByDescending(g => g.Count()).ThenBy(g => g.Key, StringComparer.OrdinalIgnoreCase)
+            .Select(g => $"{g.Key} ({g.Count()})").ToList();
+        Assert.Equal(expected, split.Leftovers);
+        Assert.Contains("Grid (14)", split.Leftovers);
+        Assert.Contains("Site (1)", split.Leftovers);
+        Assert.Contains("L00::Walls (20)", split.Leftovers);
+        output.WriteLine(split.Error);
+        Assert.StartsWith($"{whole.Objects.Count - whole.Objects.Count(o => rules.PartOf(paths[o.SharedAttributes.LayerIndex]) is not null)} objects match no part, so nothing was split:", split.Error);
+        Assert.Contains("Add a catch-all part as the last branch, e.g. Names \"rest\", Patterns \"*\".", split.Error);
+    });
+
+    /// <summary>A part that matches nothing is an empty Model with a warning, so Models stays aligned with Names.</summary>
+    [RhinoFact]
+    public void APartThatMatchesNothingIsEmptyWithAWarning() => host.Run(() =>
+    {
+        var whole = Building(Folder("empty-part"), levels: 1);
+        var split = ModelSplit.Split(whole, SplitRules.ByPatterns(["mep", "rest"], [["MEP::*"], ["*"]]));
+        Assert.Null(split.Error);
+        Assert.Empty(split.Models[0].Objects);
+        Assert.Contains(split.Warnings, w => w.Contains("'mep' matches no object", StringComparison.Ordinal));
+    });
+
+    /// <summary>The test plan's split-blocks: nested blocks in two parts; a definition used by no part; a group spanning parts.</summary>
+    [RhinoFact]
+    public void BlocksAreCopiedIntoEachPartThatUsesThemAndGroupsSpanningPartsAreNamed() => host.Run(() =>
+    {
+        var whole = Read(Folder("split-blocks"), "blocks.3dm", f =>
+        {
+            Model.Setup(f);
+            int a = Model.Layer(f, "A"), b = Model.Layer(f, "B"), blocks = Model.Layer(f, "Blocks"), unused = Model.Layer(f, "Unused");
+            int inner = Model.Block(f, "Inner", [new LineCurve(Point3d.Origin, new Point3d(10, 0, 0))], [new ObjectAttributes { LayerIndex = blocks }]);
+            var innerId = f.AllInstanceDefinitions.FindName("Inner")!.Id;
+            Model.Block(f, "Outer", [new InstanceReferenceGeometry(innerId, Transform.Identity)], [new ObjectAttributes { LayerIndex = blocks }]);
+            Model.Block(f, "Spare", [new global::Rhino.Geometry.Point(Point3d.Origin)], [new ObjectAttributes { LayerIndex = unused }]);
+            var outerId = f.AllInstanceDefinitions.FindName("Outer")!.Id;
+            int group = f.AllGroups.AddGroup();
+            f.AllGroups.FindIndex(group).Name = "Pair";
+            var x = Model.Attr(a, "x");
+            x.AddToGroup(group);
+            Model.Add(f, new InstanceReferenceGeometry(outerId, Transform.Translation(0, 0, 0)), x);
+            var y = Model.Attr(b, "y");
+            y.AddToGroup(group);
+            Model.Add(f, new InstanceReferenceGeometry(outerId, Transform.Translation(100, 0, 0)), y);
+            _ = inner;
+        });
+        var split = ModelSplit.Split(whole, SplitRules.ByTopLevel());
+        Assert.Null(split.Error);
+        Assert.Equal(["A", "B"], split.Names);
+        foreach (var part in split.Models)
+        {
+            Assert.Equal(["Inner", "Outer"], part.BlockNames.Order());
+            Assert.Contains("Blocks", part.LayerPaths); // the layer the definitions' members sit on
+            Assert.DoesNotContain("Unused", part.LayerPaths);
+            Assert.Single(part.Groups);
+        }
+        Assert.Contains(split.Warnings, w => w.Contains("Group 'Pair' has members in A, B", StringComparison.Ordinal));
+        Assert.Contains(split.Remarks, r => r.Contains("Spare", StringComparison.Ordinal));
+        Assert.True(Tally(whole, split.Models).Result.Pass);
+    });
+
+    private static void Parts(File3dm f, string name, Color walls, double shine, bool sameBlock, bool locked)
+    {
+        Model.Setup(f);
+        var steel = new Material { Name = "Steel", Shine = shine };
+        f.AllMaterials.Add(steel);
+        f.AllMaterials.Add(new Material { Name = "Glass", Transparency = 0.6 });
+        var dash = new Linetype { Name = "Dash" };
+        dash.AppendSegment(5, true);
+        dash.AppendSegment(sameBlock ? 2 : 3, false);
+        f.AllLinetypes.Add(dash);
+        var dot = new Linetype { Name = "Dot" };
+        dot.AppendSegment(0, true);
+        dot.AppendSegment(2, false);
+        f.AllLinetypes.Add(dot);
+        int grid = Model.Layer(f, "Grid", Color.Gray, keepId: false);
+        var gridLayer = f.AllLayers.FindIndex(grid);
+        gridLayer.IsLocked = locked;
+        int wallLayer = Model.Layer(f, "Walls", walls, keepId: false);
+        int blocks = Model.Layer(f, "Blocks", keepId: false);
+        Model.Block(f, "Frame", [new LineCurve(Point3d.Origin, new Point3d(0, 0, 2100))], [new ObjectAttributes { LayerIndex = blocks }]);
+        var frame = f.AllInstanceDefinitions.FindName("Frame")!.Id;
+        Model.Block(f, "Door-A", [new LineCurve(Point3d.Origin, new Point3d(sameBlock ? 900 : 1000, 0, 0)), new InstanceReferenceGeometry(frame, Transform.Identity)],
+            [new ObjectAttributes { LayerIndex = blocks }, new ObjectAttributes { LayerIndex = blocks }]);
+        var door = f.AllInstanceDefinitions.FindName("Door-A")!.Id;
+        int group = f.AllGroups.AddGroup();
+        f.AllGroups.FindIndex(group).Name = "Set";
+        var w = Model.Attr(wallLayer, name + "-wall");
+        w.AddToGroup(group);
+        w.MaterialSource = ObjectMaterialSource.MaterialFromObject;
+        w.MaterialIndex = 0;
+        w.LinetypeSource = ObjectLinetypeSource.LinetypeFromObject;
+        w.LinetypeIndex = 0;
+        Model.Add(f, new LineCurve(new Point3d(0, 0, 0), new Point3d(5000, 0, 0)), w);
+        Model.Add(f, new LineCurve(new Point3d(0, 100, 0), new Point3d(5000, 100, 0)), grid, name + "-grid");
+        Model.Add(f, new InstanceReferenceGeometry(door, Transform.Translation(1000, 0, 0)), Model.Attr(wallLayer, name + "-door"));
+        var dim = LinearDimension.Create(AnnotationType.Aligned, new DimensionStyle(), Plane.WorldXY, Vector3d.XAxis, new Point3d(0, 0, 0), new Point3d(5000, 0, 0), new Point3d(2500, -800, 0), 0);
+        Model.Add(f, dim!, Model.Attr(wallLayer, name + "-dim"));
+        f.Strings.SetString("Project", "Tower");
+        f.Strings.SetString("Author", name);
+    }
+
+    /// <summary>
+    /// Acceptance and the test plan's merge-clash: every clash kind (layer, block definition with a nested one, material,
+    /// linetype, dimension style, group, document user text, layer state) is merged when identical, and renamed and reported
+    /// when not; what uses a renamed entry follows it.
+    /// </summary>
+    [RhinoFact]
+    public void EveryClashKindMergesWhenIdenticalAndIsRenamedWhenNot() => host.Run(() =>
+    {
+        string folder = Folder("clash");
+        var a = Read(folder, "structure.3dm", f => Parts(f, "structure", Color.Firebrick, 0.4, sameBlock: true, locked: false));
+        var same = Read(folder, "copy.3dm", f => Parts(f, "copy", Color.Firebrick, 0.4, sameBlock: true, locked: true));
+        var differs = Read(folder, "facade.3dm", f => Parts(f, "facade", Color.SteelBlue, 0.9, sameBlock: false, locked: false));
+        // A dimension style of the same name with another text height. (A fresh File3dm keeps only its default style on
+        // write, so the clash is made on the Model, in memory.)
+        var edit = differs.Edit();
+        var restyled = edit.DimStyles[0].Duplicate();
+        restyled.TextHeight = 3.5;
+        edit.DimStyles[0] = restyled;
+        differs = edit.Build();
+        string styleName = restyled.Name!;
+
+        var identical = ModelMerge.Merge([a, same], []);
+        foreach (var line in identical.Report) output.WriteLine("identical: " + line);
+        var m = identical.Model;
+        Assert.Equal(a.Layers.Count, m.Layers.Count);
+        Assert.Equal(a.Blocks.Count, m.Blocks.Count);
+        Assert.Equal(a.Materials.Count, m.Materials.Count);
+        Assert.Equal(a.Linetypes.Count, m.Linetypes.Count);
+        Assert.Equal(a.DimStyles.Count, m.DimStyles.Count);
+        Assert.Equal(["Set", "Set (copy)"], m.Groups.Select(g => g.Name)); // groups are never merged
+        Assert.Contains(identical.Report, l => l.Contains("only in visible, locked or expanded (Grid)", StringComparison.Ordinal));
+        Assert.Contains(identical.Report, l => l.Contains("Document user text 'Author'", StringComparison.Ordinal));
+        Assert.Equal("structure", m.DocumentText.Single(kv => kv.Key == "Author").Value);
+        Assert.False(m.Layers.Single(l => l.Name == "Grid").IsLocked); // the base's state wins
+        Assert.Equal(8, m.Objects.Count);
+
+        var clash = ModelMerge.Merge([a, differs], []);
+        foreach (var line in clash.Report) output.WriteLine("differs: " + line);
+        m = clash.Model;
+        Assert.Contains("Walls (facade)", m.LayerPaths);
+        Assert.Contains("Grid", m.LayerPaths);
+        Assert.DoesNotContain("Grid (facade)", m.LayerPaths); // identical: merged
+        Assert.Equal(["Door-A", "Door-A (facade)", "Frame"], m.BlockNames.Order());
+        Assert.Equal(["Glass", "Steel", "Steel (facade)"], m.Materials.Select(x => x.Name).Order());
+        Assert.Equal(["Dash", "Dash (facade)", "Dot"], m.Linetypes.Select(x => x.Name).Order());
+        Assert.Equal([styleName, styleName + " (facade)"], m.DimStyles.Select(x => x.Name).Order());
+        Assert.Equal(3.5, m.DimStyles.Single(x => x.Name == styleName + " (facade)").TextHeight);
+        foreach (string renamed in new[] { "Layer 'Walls'", "Block definition 'Door-A'", "Material 'Steel'", "Linetype 'Dash'", $"Dimension style '{styleName}'", "Group 'Set'" })
+            Assert.Contains(clash.Warnings, l => l.StartsWith(renamed, StringComparison.Ordinal));
+        // What uses a renamed entry follows it: facade's wall is on Walls (facade) with Steel (facade) and Dash (facade); its door
+        // places Door-A (facade); its dimension uses Plan (facade).
+        var paths = ModelFilter.Paths(m);
+        var wall = m.Objects.Single(o => o.SharedAttributes.GetUserString(Model.TruthKey) == "facade-wall");
+        Assert.Equal("Walls (facade)", paths[wall.SharedAttributes.LayerIndex]);
+        Assert.Equal("Steel (facade)", m.Materials.Single(x => x.Index == wall.SharedAttributes.MaterialIndex).Name);
+        Assert.Equal("Dash (facade)", m.Linetypes.Single(x => x.Index == wall.SharedAttributes.LinetypeIndex).Name);
+        Assert.Equal("Set (facade)", m.Groups.Single(x => x.Index == wall.SharedAttributes.GetGroupList()![0]).Name);
+        var door = (InstanceReferenceGeometry)m.Objects.Single(o => o.SharedAttributes.GetUserString(Model.TruthKey) == "facade-door").Shared;
+        Assert.Equal("Door-A (facade)", m.Blocks.Single(x => x.Id == door.ParentIdefId).Name);
+        var dim = (AnnotationBase)m.Objects.Single(o => o.SharedAttributes.GetUserString(Model.TruthKey) == "facade-dim").Shared;
+        Assert.Equal(styleName + " (facade)", m.DimStyles.Single(x => x.Id == dim.DimensionStyleId).Name);
+        // The renamed Door-A (facade) nests the one Frame both share.
+        var nested = (InstanceReferenceGeometry)m.Blocks.Single(x => x.Name == "Door-A (facade)").Members.Single(e => e.Shared is InstanceReferenceGeometry).Shared;
+        Assert.Equal("Frame", m.Blocks.Single(x => x.Id == nested.ParentIdefId).Name);
+        // Written, it reads back as the Model: a renamed definition is no false loss, and a second write would skip.
+        Assert.DoesNotContain(m.Losses, l => l.Contains("block definition", StringComparison.Ordinal));
+        string target = Path.Combine(folder, "merged.3dm");
+        ModelWriter.Write(m, target, 8);
+        Assert.Equal(m.FingerprintFor(8).Value, ModelFingerprint.OfFile(target).Value);
+        var back = ModelReader.FromFile(target);
+        Assert.Equal(m.BlockNames.Order(), back.BlockNames.Order());
+        Assert.Equal(m.LayerPaths.Order(), back.LayerPaths.Order());
+    });
+
+    /// <summary>
+    /// The test plan's merge-ids: two parts from one template collide on object and layer ids; the later ones get ids derived
+    /// from their inputs, a rerun gives the same ids, and the merged model tallies against the two parts.
+    /// </summary>
+    [RhinoFact]
+    public void CollidingIdsAreReassignedDeterministically() => host.Run(() =>
+    {
+        string folder = Folder("ids");
+        void Template(File3dm f, string who, double x)
+        {
+            Model.Setup(f);
+            int walls = Model.Layer(f, "Walls"); // the same id in both: from the layer's path
+            int mine = Model.Layer(f, who); // a layer of its own
+            var a = Model.Attr(walls, "wall");
+            a.ObjectId = Model.NameGuid("template-wall"); // the template's object, in both
+            f.Objects.AddCurve(new LineCurve(new Point3d(x, 0, 0), new Point3d(x + 4000, 0, 0)), a);
+            var b = Model.Attr(mine, who);
+            f.Objects.AddPoint(new Point3d(x, 500, 0), b);
+            f.AllLayers.FindIndex(mine).Id = Model.NameGuid("template-layer"); // a layer id taken under another name
+        }
+        var one = Read(folder, "one.3dm", f => Template(f, "One", 0));
+        var two = Read(folder, "two.3dm", f => Template(f, "Two", 10000));
+        var first = ModelMerge.Merge([one, two], []);
+        foreach (var line in first.Report) output.WriteLine(line);
+        var ids = first.Model.Objects.Select(o => o.Id).ToList();
+        Assert.Equal(ids.Count, ids.Distinct().Count());
+        Assert.Equal(first.Model.Layers.Count, first.Model.Layers.Select(l => l.Id).Distinct().Count());
+        Assert.Contains(first.Warnings, w => w.StartsWith("1 object id was in more than one model", StringComparison.Ordinal));
+        Assert.Contains(first.Warnings, w => w.StartsWith("two.3dm: 1 layer has the id of an earlier model's layer at another path", StringComparison.Ordinal));
+        var again = ModelMerge.Merge([one, two], []);
+        Assert.Equal(ids, again.Model.Objects.Select(o => o.Id));
+        Assert.Equal(first.Model.Layers.Select(l => l.Id), again.Model.Layers.Select(l => l.Id));
+        Assert.Equal(first.Model.FingerprintFor(8).Value, again.Model.FingerprintFor(8).Value);
+        var reread = ModelMerge.Merge([ModelReader.FromFile(Path.Combine(folder, "one.3dm")), ModelReader.FromFile(Path.Combine(folder, "two.3dm"))], []);
+        Assert.Equal(ids, reread.Model.Objects.Select(o => o.Id));
+        var tally = Tally(first.Model, [one, two]);
+        Assert.True(tally.Result.Pass, string.Join("; ", tally.Result.Why));
+    });
+
+    /// <summary>
+    /// The test plan's merge-units: a part in metres among millimetre parts is scaled ×1000 (geometry, a block definition and
+    /// its placement, a hatch pattern, a dimension style and its text height), the Report says so, and the tally passes.
+    /// </summary>
+    [RhinoFact]
+    public void APartInMetresIsScaledIntoMillimetres() => host.Run(() =>
+    {
+        string folder = Folder("units");
+        var mm = Read(folder, "building.3dm", f =>
+        {
+            Model.Setup(f);
+            int walls = Model.Layer(f, "Walls");
+            Model.Add(f, new LineCurve(new Point3d(0, 0, 0), new Point3d(4000, 0, 0)), walls, "wall");
+        });
+        var site = Read(folder, "site.3dm", f =>
+        {
+            Model.Setup(f);
+            f.Settings.ModelUnitSystem = global::Rhino.UnitSystem.Meters;
+            f.Settings.ModelAbsoluteTolerance = 0.000001;
+            int ground = Model.Layer(f, "Site");
+            Model.Add(f, new LineCurve(new Point3d(1, 2, 0), new Point3d(31, 2, 0)), ground, "kerb");
+            Model.Block(f, "Tree", [new Circle(Point3d.Origin, 2).ToNurbsCurve()], [new ObjectAttributes { LayerIndex = ground }]);
+            Model.Add(f, new InstanceReferenceGeometry(f.AllInstanceDefinitions.FindName("Tree")!.Id, Transform.Translation(10, 10, 0)), ground, "tree");
+            Model.Add(f, Hatch.Create(new ArcCurve(new Circle(new Point3d(20, 20, 0), 1)), 0, 0, 0.5, 0.0001)[0], ground, "pond");
+            f.Objects.AddText("Site entrance", new Plane(new Point3d(5, 5, 0), Vector3d.ZAxis), 0.5, "Arial", false, false, Model.Attr(ground, "label"));
+        });
+        var merged = ModelMerge.Merge([mm, site], []);
+        foreach (var line in merged.Report) output.WriteLine(line);
+
+        Assert.Contains(merged.Warnings, w => w == "site.3dm: Meters → Millimeters, scaled ×1000 about the origin (geometry, block definitions, hatch patterns, dimension styles).");
+        Assert.Contains(merged.Warnings, w => w.StartsWith("site.3dm's absolute tolerance (0.001 Millimeters) is tighter", StringComparison.Ordinal));
+        var m = merged.Model;
+        Assert.Equal(global::Rhino.UnitSystem.Millimeters, m.Settings.Units);
+        var kerb = (Curve)m.Objects.Single(o => o.SharedAttributes.GetUserString(Model.TruthKey) == "kerb").Shared;
+        Assert.Equal(30000, kerb.GetLength(), 6);
+        Assert.Equal(new Point3d(1000, 2000, 0), kerb.PointAtStart);
+        var tree = (InstanceReferenceGeometry)m.Objects.Single(o => o.SharedAttributes.GetUserString(Model.TruthKey) == "tree").Shared;
+        var at = Point3d.Origin;
+        at.Transform(tree.Xform);
+        Assert.Equal(new Point3d(10000, 10000, 0), at); // the placement scaled once
+        var circle = (Curve)m.Blocks.Single(b => b.Name == "Tree").Members[0].Shared;
+        Assert.Equal(2 * Math.PI * 2000, circle.GetLength(), 3); // the definition scaled once
+        var hatch = (Hatch)m.Objects.Single(o => o.SharedAttributes.GetUserString(Model.TruthKey) == "pond").Shared;
+        Assert.Equal(500, hatch.PatternScale, 6);
+        // The text and its style, scaled with the part: text height 0.5 m is 500 mm, the style's lengths ×1000.
+        var label = (TextEntity)m.Objects.Single(o => o.SharedAttributes.GetUserString(Model.TruthKey) == "label").Shared;
+        Assert.Equal(500, label.TextHeight, 6);
+        Assert.Equal(new Point3d(5000, 5000, 0), label.Plane.Origin);
+        var siteStyle = site.DimStyles.Single(d => d.Id == ((TextEntity)site.Objects.Single(o => o.Shared is TextEntity).Shared).DimensionStyleId);
+        var scaledStyle = m.DimStyles.Single(d => d.Id == label.DimensionStyleId);
+        Assert.Equal(siteStyle.TextHeight * 1000, scaledStyle.TextHeight, 6);
+        Assert.Equal(siteStyle.ArrowLength * 1000, scaledStyle.ArrowLength, 6);
+        // Written and read back, the text keeps its height (v3a wrote text read from a file at its style's height).
+        string written = Path.Combine(folder, "merged.3dm");
+        ModelWriter.Write(m, written, 8);
+        var back = ModelReader.FromFile(written);
+        Assert.Equal(500, ((TextEntity)back.Objects.Single(o => o.Shared is TextEntity).Shared).TextHeight, 6);
+        // RhinoCommon's AddText gives text the file's first style with its font (here the base's Millimeter Small), and a
+        // text's style can't be set in a File3dm: the audit lists it before Write, never silently.
+        Assert.Contains(m.Losses, l => l == "1 text object can't be written with its words, height, plane or style as it is");
+        Assert.Contains(m.Losses, l => l.StartsWith("site.3dm: 1 annotation is scaled ×1000", StringComparison.Ordinal));
+        var tally = Tally(m, [mm, site]);
+        Assert.Contains(tally.Result.Notes, n => n.Contains("Units differ", StringComparison.Ordinal));
+        // Everything is accounted for. What the tally can't confirm is the scaled text and hatch: the geometry ladder measures
+        // neither, and across units their hashes can't match, so they show as changed (documented in "v3b as built"). The
+        // curves, the block and its placement are confirmed unchanged by measuring them.
+        Assert.Empty(tally.Result.Missing);
+        Assert.Empty(tally.Result.Doubled);
+        Assert.Empty(tally.Result.Extra);
+        Assert.Equal(["Hatch", "TextEntity"], tally.Result.Changed.Select(c => m.Objects.Single(o => o.Id == c.Whole).Shared.GetType().Name).Order());
+        Assert.All(tally.Result.Changed, c => Assert.Equal(PropertyKind.Geometry, c.Change!.Change!.Property));
+    });
+
+    /// <summary>The prefix's parent layers have ids from their path; a bad prefix count or token is an error.</summary>
+    [RhinoFact]
+    public void APrefixMakesParentLayersWithIdsFromTheirPath() => host.Run(() =>
+    {
+        string folder = Folder("prefix");
+        var a = Read(folder, "structure.3dm", f => Parts(f, "structure", Color.Firebrick, 0.4, true, false));
+        var b = Read(folder, "facade.3dm", f => Parts(f, "facade", Color.SteelBlue, 0.9, false, false));
+        var merged = ModelMerge.Merge([a, b], ["{File}::"]).Model;
+        Assert.Contains("structure::Walls", merged.LayerPaths);
+        Assert.Contains("facade::Walls", merged.LayerPaths); // under its own parent, no clash
+        var parent = merged.Layers.Single(l => l.Name == "facade" && l.ParentLayerId == Guid.Empty);
+        Assert.Equal(NameUuid.From("dittohopper-merge", "layer-path", "facade"), parent.Id);
+        var renamed = ModelMerge.Merge([a, b], ["{Index}-"]).Model;
+        Assert.Contains("0-Walls", renamed.LayerPaths);
+        Assert.Contains("1-Walls", renamed.LayerPaths);
+        Assert.Throws<MergeException>(() => ModelMerge.Merge([a, b], ["x", "y", "z"]));
+        Assert.Throws<TemplateException>(() => ModelMerge.Merge([a, b], ["{Nope}"]));
+        Assert.Throws<TemplateException>(() => ModelMerge.Merge([a, b], ["::"]));
+    });
+
+    /// <summary>
+    /// Acceptance: rerunning a merge or a split gives the same ids (the same fingerprint), so writing again would skip every
+    /// file; the Model it reads back from the written file is the one it wrote.
+    /// </summary>
+    [RhinoFact]
+    public void RerunningAMergeOrASplitGivesTheSameModels() => host.Run(() =>
+    {
+        string folder = Folder("rerun");
+        var whole = Building(folder, levels: 3);
+        var one = ModelSplit.Split(whole, Rule("C"));
+        var two = ModelSplit.Split(ModelReader.FromFile(Path.Combine(folder, "building.3dm")), Rule("C"));
+        Assert.Equal(one.Models.Select(m => m.FingerprintFor(8).Value), two.Models.Select(m => m.FingerprintFor(8).Value));
+        for (int k = 0; k < one.Models.Count; k++)
+        {
+            string path = Path.Combine(folder, one.Names[k] + ".3dm");
+            ModelWriter.Write(one.Models[k], path, 8);
+            Assert.Equal(two.Models[k].FingerprintFor(8).Value, ModelFingerprint.OfFile(path).Value); // a second write skips it
+        }
+        var reread = one.Names.Select(n => ModelReader.FromFile(Path.Combine(folder, n + ".3dm"))).ToList();
+        foreach (var parts in new[] { one.Models, reread })
+        {
+            var a = ModelMerge.Merge(parts, ["{Name}::"]).Model;
+            var b = ModelMerge.Merge(parts, ["{Name}::"]).Model;
+            Assert.Equal(a.Objects.Select(o => o.Id), b.Objects.Select(o => o.Id));
+            Assert.Equal(a.Layers.Select(l => l.Id), b.Layers.Select(l => l.Id));
+            Assert.Equal(a.FingerprintFor(8).Value, b.FingerprintFor(8).Value);
+            string merged = Path.Combine(folder, "merged.3dm");
+            ModelWriter.Write(a, merged, 8);
+            Assert.Equal(b.FingerprintFor(8).Value, ModelFingerprint.OfFile(merged).Value); // a second write skips it
+        }
+        // The parts read back tally against the whole.
+        var back = Tally(whole, reread).Result;
+        foreach (var c in back.Changed.Take(5)) output.WriteLine($"changed: {c.Layer} {c.Change?.Change?.Property} {c.Change?.Change?.Key} {c.Change?.Change?.From} -> {c.Change?.Change?.To}");
+        Assert.True(back.Pass, string.Join("; ", back.Why));
+    });
+
+    /// <summary>
+    /// Fidelity: a merge carries everything the base carries (named views and construction planes merged, renamed when they
+    /// differ), and lists as lost what it can't (another model's lights and notes): nothing is dropped silently.
+    /// </summary>
+    [RhinoFact]
+    public void AMergeCarriesTheTablesOrListsTheirLoss() => host.Run(() =>
+    {
+        string folder = Folder("fidelity");
+        var a = Read(folder, "rich.3dm", f => RichModel.Build(f, subd: false));
+        var b = Read(folder, "other.3dm", f =>
+        {
+            RichModel.Build(f, subd: false);
+            f.AllNamedConstructionPlanes.Add(new ConstructionPlane { Name = "Level 3", Plane = new Plane(new Point3d(0, 0, 12000), Vector3d.ZAxis) });
+            f.Notes = new File3dmNotes { Notes = "Other notes" };
+            f.Objects.AddPoint(new Point3d(1, 2, 3)); // nothing else is new, but everything else collides with the base
+        });
+        var merged = ModelMerge.Merge([a, b], ["{File}::"]);
+        foreach (var l in merged.Report) output.WriteLine("report: " + l);
+        var m = merged.Model;
+        foreach (var l in m.Losses) output.WriteLine("loss: " + l);
+        Assert.Contains(merged.Warnings, w => w.StartsWith("Named construction plane 'Level 3' in other.3dm differs", StringComparison.Ordinal));
+        Assert.Contains(m.Losses, l => l == "other.3dm's notes aren't carried: the base's are");
+        // Every loss is the base's own, or names the other model.
+        // (Text is the writer's own loss, counted over the merged model.)
+        Assert.All(m.Losses, l => Assert.True(a.Losses.Contains(l) || l.Contains("other.3dm", StringComparison.Ordinal) || l.Contains("text object", StringComparison.Ordinal), l));
+        string target = Path.Combine(folder, "merged.3dm");
+        ModelWriter.Write(m, target, 8);
+        Assert.Equal(m.FingerprintFor(8).Value, ModelFingerprint.OfFile(target).Value);
+        using var back = File3dm.Read(target);
+        Assert.Equal(["Level 3", "Level 3 (other)"], back.AllNamedConstructionPlanes.Select(c => c.Name).Order());
+    });
+}
+
+internal static class SplitTestExtensions
+{
+    public static bool HasValue(this string? s) => s is not null;
+}

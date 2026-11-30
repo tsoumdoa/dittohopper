@@ -84,6 +84,52 @@ public sealed record TallyResult
 /// </summary>
 public static class Tally
 {
+    /// <summary>
+    /// The tables matched by what the paired objects use, overruling an id match: two parts from one template share ids,
+    /// so a merge renamed one part's layer (or definition, material, linetype) and gave it a new id, and the whole's entry
+    /// with the old id is another part's. For each entry of the part, the whole's entry most of its users' partners use (at
+    /// least <see cref="DiffSettings.LayerInferShare"/> of them) is its match: block definitions by their paired instances,
+    /// then layers by the paired objects and the members of matched definitions, materials and linetypes by the objects
+    /// that set their own. Entries no paired object uses keep their id, path or name match.
+    /// </summary>
+    internal static void ByMembership(DiffContext ctx, IReadOnlyList<Pair> pairs)
+    {
+        double share = ctx.Settings.LayerInferShare;
+        Vote(ctx.Blocks, pairs.Where(p => p.A.BlockDefinitionId is not null && p.B.BlockDefinitionId is not null)
+            .Select(p => (p.A.BlockDefinitionId!.Value, p.B.BlockDefinitionId!.Value)), share);
+        var layerVotes = pairs.Select(p => (p.A.LayerId, p.B.LayerId)).ToList();
+        foreach (var e in ctx.Blocks.Entries)
+        {
+            if (!ctx.A.BlockById.TryGetValue(e.A, out var da) || !ctx.B.BlockById.TryGetValue(e.B, out var db)) continue;
+            var inB = db.Members.GroupBy(m => m.Hash).ToDictionary(g => g.Key, g => new Queue<BlockMember>(g));
+            foreach (var m in da.Members)
+                if (inB.TryGetValue(m.Hash, out var q) && q.Count > 0) layerVotes.Add((m.LayerId, q.Dequeue().LayerId));
+        }
+        Vote(ctx.Layers, layerVotes, share);
+        Vote(ctx.Materials, pairs.Where(p => p.A.Material.Source == ValueSource.ByObject && p.B.Material.Source == ValueSource.ByObject)
+            .Select(p => (p.A.Material.Value, p.B.Material.Value)), share);
+        Vote(ctx.Linetypes, pairs.Where(p => p.A.Linetype.Source == ValueSource.ByObject && p.B.Linetype.Source == ValueSource.ByObject)
+            .Select(p => (p.A.Linetype.Value, p.B.Linetype.Value)), share);
+    }
+
+    private static void Vote(TableMap map, IEnumerable<(Guid A, Guid B)> votes, double share)
+    {
+        var byB = votes.Where(v => v.A != Guid.Empty && v.B != Guid.Empty).GroupBy(v => v.B)
+            .Select(g =>
+            {
+                var best = g.GroupBy(v => v.A).Select(x => (A: x.Key, Count: x.Count())).OrderByDescending(x => x.Count).ThenBy(x => x.A).First();
+                return (B: g.Key, best.A, best.Count, Total: g.Count());
+            })
+            .Where(v => v.Count >= share * v.Total)
+            .OrderByDescending(v => v.Count).ThenBy(v => v.B).ToList();
+        var done = new HashSet<Guid>();
+        foreach (var v in byB)
+        {
+            if (!done.Add(v.A) || map.Map(v.A) == v.B) continue;
+            map.Reassign(v.A, v.B, TableMatchedBy.Members, (double)v.Count / v.Total);
+        }
+    }
+
     /// <param name="geometry">Each part's geometry service (the geometry ladder for pairs whose hashes differ); null without one.</param>
     /// <param name="gate">Layer patterns: the tally checks only objects on matching layers (the whole's for missing, doubled
     /// and changed objects; the part's for extra ones). Empty: every object.</param>
@@ -108,6 +154,7 @@ public static class Tally
         {
             var (ctx, matcher) = stage[k];
             var pairs = matcher.TallyFinish(id => !pairedFirst.Contains(id));
+            ByMembership(ctx, pairs);
             var matched = ModelDiff.Finish(ctx, whole, parts[k].Snapshot, pairs, services[k]);
             diffs.Add(new DiffIndex(ModelDiff.Flag(matched, []), whole, parts[k].Snapshot));
         }

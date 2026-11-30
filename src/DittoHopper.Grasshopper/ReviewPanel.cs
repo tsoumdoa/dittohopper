@@ -113,8 +113,8 @@ public sealed class ReviewPanel
     private static Color ColorOf(RowFilter f) => f switch
     {
         RowFilter.NeedsLook => Look,
-        RowFilter.Added => Added,
-        RowFilter.Removed => Removed,
+        RowFilter.Added or RowFilter.Extra => Added,
+        RowFilter.Removed or RowFilter.Missing => Removed,
         RowFilter.Events => Event,
         _ => Modified,
     };
@@ -123,6 +123,7 @@ public sealed class ReviewPanel
     {
         RowFilter.NeedsLook => "Needs a look",
         RowFilter.Events => "Events",
+        RowFilter.Doubled => "In two parts",
         _ => f.ToString(),
     };
 
@@ -260,7 +261,7 @@ public sealed class ReviewPanel
         y += 7;
         float cx = x + 10;
         float chipH = 18;
-        foreach (var f in Enum.GetValues<RowFilter>())
+        foreach (var f in review?.Filters ?? Review.DiffFilters)
         {
             string text = Label(f), count = Describe.Count(review is null ? 0 : list.Count(f));
             float cw = 6 + 8 + 5 + Width(g, text, Small) + 4 + Width(g, count, Caps) + 8;
@@ -271,7 +272,7 @@ public sealed class ReviewPanel
             cx += cw + 5;
         }
         {
-            string text = "Unchanged", count = Describe.Count(review?.Run.Result.UnchangedObjects ?? 0);
+            string text = review?.UnchangedLabel ?? "Unchanged", count = Describe.Count(review?.UnchangedCount ?? 0);
             float cw = 6 + 8 + 5 + Width(g, text, Small) + 4 + Width(g, count, Caps) + 8;
             if (cx > x + 10 && cx + cw > right - 10) { cx = x + 10; y += chipH + 5; }
             Chip(g, new RectangleF(cx, y, cw, chipH), Unchanged, text, count, off: false, dashed: true);
@@ -281,7 +282,7 @@ public sealed class ReviewPanel
 
         // Tabs.
         float tx = x + 8;
-        foreach (var (tab, text, n) in new[] { (ReviewTab.Changes, "Changes", review is null ? 0 : list.Total), (ReviewTab.Unchanged, "Unchanged", review?.Run.Result.UnchangedObjects ?? 0) })
+        foreach (var (tab, text, n) in new[] { (ReviewTab.Changes, review?.TallyResult is null ? "Changes" : "Rows", review is null ? 0 : list.Total), (ReviewTab.Unchanged, review?.UnchangedLabel ?? "Unchanged", review?.UnchangedCount ?? 0) })
         {
             bool on = list.Tab == tab;
             var font = on ? TabOn : Text11;

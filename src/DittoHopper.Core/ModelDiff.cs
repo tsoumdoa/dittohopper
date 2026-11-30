@@ -344,6 +344,21 @@ internal sealed class TableMap(TableKind kind)
         claimedB.Add(b);
     }
 
+    /// <summary>
+    /// Pairs <paramref name="a"/> with <paramref name="b"/> instead of whatever either was paired with (the tally's
+    /// membership map overrules an id that two parts share).
+    /// </summary>
+    public void Reassign(Guid a, Guid b, TableMatchedBy by, double confidence)
+    {
+        if (byA.Remove(a, out var old)) claimedB.Remove(old.B);
+        foreach (var e in byA.Values.Where(e => e.B == b).ToList())
+        {
+            byA.Remove(e.A);
+            claimedB.Remove(b);
+        }
+        Add(a, b, by, confidence);
+    }
+
     public bool HasA(Guid a) => byA.ContainsKey(a);
     public bool HasB(Guid b) => claimedB.Contains(b);
     public bool TryGet(Guid a, out Entry e) => byA.TryGetValue(a, out e);
