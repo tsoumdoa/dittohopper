@@ -64,7 +64,15 @@ internal static class Gh
 
     public static void Wire(IGH_Param from, IGH_Param to) => to.AddSource(from);
 
-    public static void Solve(GH_Document doc) => doc.NewSolution(true, GH_SolutionMode.Silent);
+    /// <summary>A solution, then what Rhino's idle would run once it has unwound (Write Model's writes).</summary>
+    public static void Solve(GH_Document doc)
+    {
+        doc.NewSolution(true, GH_SolutionMode.Silent);
+        UiQueue.Drain();
+    }
+
+    /// <summary>Runs what Rhino's idle would: work posted to the UI thread once no solution is running.</summary>
+    public static int Idle() => UiQueue.Drain();
 
     public static List<IGH_Goo> Out(GH_Component c, int index) => [.. c.Params.Output[index].VolatileData.AllData(true)];
 

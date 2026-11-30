@@ -19,6 +19,7 @@
     <Compile Include="../DittoHopper.Rhino.Tests/RhinoHost.cs" Link="RhinoHost.cs" />
     <Compile Include="../DittoHopper.Rhino.Tests/FixturePair.cs" Link="FixturePair.cs" />
     <Compile Include="../DittoHopper.Rhino.Tests/Model.cs" Link="Model.cs" />
+    <Compile Include="../DittoHopper.Rhino.Tests/RichModel.cs" Link="RichModel.cs" />
     <Compile Include="../DittoHopper.Core.Tests/SnapshotBuilder.cs" Link="SnapshotBuilder.cs" />
     <PackageReference Include="Grasshopper" Version="$(RhinoApiVersion)" ExcludeAssets="runtime" />
     <PackageReference Include="RhinoCommon" Version="$(RhinoApiVersion)" ExcludeAssets="runtime" />

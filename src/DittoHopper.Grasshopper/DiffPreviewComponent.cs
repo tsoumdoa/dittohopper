@@ -55,7 +55,7 @@ public sealed class DiffPreviewComponent : DittoComponent
         foreach (var item in DiffScene.Build(run, ghost, doc))
         {
             items.Add(item);
-            box.Union(item.Geometry.GetBoundingBox(item.Xform));
+            box.Union(item.Box);
         }
     }
 

@@ -7,7 +7,8 @@ using UnitSystem = DittoHopper.Core.UnitSystem;
 namespace DittoHopper.Rhino;
 
 /// <summary>One object as read from a file or document. Geometry is null when the object has none.</summary>
-internal sealed record SourceObject(Guid Id, GeometryBase? Geometry, ObjectAttributes Attributes);
+/// <remarks>From a <see cref="Model"/>, <paramref name="Entry"/> is the Model's entry, whose cached records the snapshot shares.</remarks>
+internal sealed record SourceObject(Guid Id, GeometryBase? Geometry, ObjectAttributes Attributes, ObjectEntry? Entry = null);
 
 /// <summary>A block definition and its member objects. Linked definitions keep their name but not their content.</summary>
 internal sealed record SourceBlock(Guid Id, string Name, bool Linked, IReadOnlyList<SourceObject> Members);
@@ -38,7 +39,16 @@ internal sealed class ModelSource
 /// </summary>
 internal static class SnapshotReader
 {
-    public static RhinoSnapshot Read(ModelSource src)
+    public static RhinoSnapshot Read(ModelSource src) => Read(src, shared: false);
+
+    /// <summary>
+    /// A snapshot of a <see cref="Model"/>: every object carries its <see cref="ObjectEntry"/>, whose cached geometry and
+    /// signature it shares, so a Model made by copy-on-write hashes only the entries it changed. Such a snapshot owns no
+    /// geometry, so disposing it does nothing.
+    /// </summary>
+    public static RhinoSnapshot ReadShared(ModelSource src) => Read(src, shared: true);
+
+    private static RhinoSnapshot Read(ModelSource src, bool shared)
     {
         if (!(src.Tolerance > 0 && double.IsFinite(src.Tolerance)))
             throw new InvalidDataException($"'{src.Label}' has no usable absolute tolerance ({src.Tolerance}).");
@@ -53,10 +63,18 @@ internal static class SnapshotReader
         if (objects.Count < src.Objects.Count)
             src.Skipped.Add($"{src.Objects.Count - objects.Count} objects without geometry");
         var owned = new GeometryBase[objects.Count];
+        if (shared)
+        {
+            var signatures = new GeometrySignature[objects.Count];
+            Parallel.For(0, objects.Count, i => (owned[i], signatures[i]) = objects[i].Entry!.Snapshot(grid, src.Tolerance, names));
+            return Read(src, grid, objects, owned, signatures, names, layerIds, materialIds, linetypeIds, groupIds, shared: true);
+        }
         try
         {
             for (int i = 0; i < objects.Count; i++) owned[i] = Owned(objects[i].Geometry!);
-            return Read(src, grid, objects, owned, names, layerIds, materialIds, linetypeIds, groupIds);
+            var signatures = new GeometrySignature[owned.Length];
+            Parallel.For(0, owned.Length, i => signatures[i] = GeometryHasher.Signature(owned[i], GeometryHasher.Hash(owned[i], grid, names), src.Tolerance));
+            return Read(src, grid, objects, owned, signatures, names, layerIds, materialIds, linetypeIds, groupIds, shared: false);
         }
         catch
         {
@@ -66,18 +84,23 @@ internal static class SnapshotReader
         }
     }
 
-    private static RhinoSnapshot Read(ModelSource src, double grid, List<SourceObject> objects, GeometryBase[] owned, HashNames names,
-        Dictionary<int, Guid> layerIds, Dictionary<int, Guid> materialIds, Dictionary<int, Guid> linetypeIds, Dictionary<int, Guid> groupIds)
-    {
-        var signatures = new GeometrySignature[owned.Length];
-        Parallel.For(0, owned.Length, i => signatures[i] = GeometryHasher.Signature(owned[i], GeometryHasher.Hash(owned[i], grid, names), src.Tolerance));
+    /// <summary>
+    /// The geometry a Model's snapshot compares: a bare surface as the one-face Brep a document stores it as, otherwise
+    /// the entry's own geometry (frozen, so it is shared, not copied).
+    /// </summary>
+    internal static GeometryBase Normalised(GeometryBase g) => g is Surface s and not Extrusion ? s.ToBrep() ?? g : g;
 
+    /// <param name="shared">A Model's snapshot: its entries' cached records, and no geometry of its own.</param>
+    private static RhinoSnapshot Read(ModelSource src, double grid, List<SourceObject> objects, GeometryBase[] owned, GeometrySignature[] signatures,
+        HashNames names, Dictionary<int, Guid> layerIds, Dictionary<int, Guid> materialIds, Dictionary<int, Guid> linetypeIds,
+        Dictionary<int, Guid> groupIds, bool shared)
+    {
         var records = objects.Select((o, i) => ObjectRecord(o, owned[i], signatures[i], layerIds, materialIds, linetypeIds, groupIds)).ToList();
         var geometry = new Dictionary<Guid, RhinoSnapshot.Entry>(objects.Count);
         for (int i = 0; i < objects.Count; i++)
             geometry[objects[i].Id] = new RhinoSnapshot.Entry(owned[i], signatures[i]);
 
-        var blocks = Blocks(src, grid, names, layerIds); // may add to Skipped
+        var blocks = Blocks(src, grid, names, layerIds, shared); // may add to Skipped
         var model = new ModelSnapshot
         {
             Info = new SnapshotInfo
@@ -98,10 +121,11 @@ internal static class SnapshotReader
             Objects = records,
             CurrentLayerId = src.CurrentLayer,
         };
-        // Member copies for drawing instances; a snapshot keeps them so its file can close.
+        // Member copies for drawing instances; a snapshot keeps them so its file can close. A Model's are its own, frozen.
         var definitions = src.Blocks.Where(b => !b.Linked).ToDictionary(b => b.Id,
-            b => (IReadOnlyList<GeometryBase>)[.. b.Members.Where(m => m.Geometry is not null).Select(m => Owned(m.Geometry!))]);
-        return new RhinoSnapshot(model, geometry, names, definitions);
+            b => (IReadOnlyList<GeometryBase>)[.. b.Members.Where(m => m.Geometry is not null)
+                .Select(m => shared ? Normalised(m.Geometry!) : Owned(m.Geometry!))]);
+        return new RhinoSnapshot(model, geometry, names, definitions, owns: !shared);
     }
 
     private static Dictionary<int, Guid> IndexToId(IEnumerable<ModelComponent> items)
@@ -178,7 +202,7 @@ internal static class SnapshotReader
     /// instance contributes only its placement (transform and attributes), computed once and also recorded in
     /// <see cref="BlockRecord.Nested"/>.
     /// </summary>
-    private static List<BlockRecord> Blocks(ModelSource src, double grid, HashNames names, Dictionary<int, Guid> layers)
+    private static List<BlockRecord> Blocks(ModelSource src, double grid, HashNames names, Dictionary<int, Guid> layers, bool shared)
     {
         var members = src.Blocks.Where(b => !b.Linked).SelectMany(b => b.Members.Where(m => m.Geometry is not null)).ToArray();
         var hashes = new ulong[members.Length];
@@ -186,9 +210,10 @@ internal static class SnapshotReader
         Parallel.For(0, members.Length, i =>
         {
             var m = members[i];
-            ulong geometry = m.Geometry is InstanceReferenceGeometry nested
+            ulong Geometry() => m.Geometry is InstanceReferenceGeometry nested
                 ? GeometryHasher.NestedPlacement(nested, grid)
-                : HashOwned(m.Geometry!, grid, names);
+                : shared ? GeometryHasher.Hash(Normalised(m.Geometry!), grid, names) : HashOwned(m.Geometry!, grid, names);
+            ulong geometry = m.Entry is { } entry && shared ? entry.MemberHash(grid, GeometryHasher.NamesKey(m.Geometry!, names), Geometry) : Geometry();
             hashes[i] = MemberHash(geometry, m.Attributes, grid, materials, linetypes);
         });
         var byMember = new Dictionary<SourceObject, ulong>(ReferenceEqualityComparer.Instance);

@@ -7,11 +7,12 @@ using Grasshopper.Kernel.Types;
 using Rhino;
 using Rhino.Geometry;
 using SceneStatus = DittoHopper.Rhino.DiffScene.Status;
+using Model = DittoHopper.Rhino.Model;
 
 namespace DittoHopper.Grasshopper;
 
 /// <summary>
-/// Model Diff: compares model A (before) with model B (after), and its body is the review panel. A and B are Snapshots
+/// Model Diff: compares model A (before) with model B (after), and its body is the review panel. A and B are Models
 /// or .3dm paths; an empty B is the open document, live. The panel lists the changes grouped (Needs a look, Table events,
 /// In scope), with filter chips, an Unchanged tab and a card for the focused row; the chips, tab and focus are saved in
 /// the .gh file (<see cref="PanelState"/>). Outputs: the whole Result, the visible rows (Changes), the focused row's
@@ -22,7 +23,7 @@ namespace DittoHopper.Grasshopper;
 /// tabs and Compact never touch the diff.
 /// </para>
 /// </summary>
-public sealed class ModelDiffComponent : DittoComponent
+public sealed class ModelDiffComponent : DittoComponent, IReviewHost
 {
     /// <summary>The panel's default and smallest size, in canvas units; the Compact card's size.</summary>
     public static readonly SizeF DefaultSize = new(466, 548), MinimumSize = new(320, 340), CompactSize = new(300, 164);
@@ -45,7 +46,7 @@ public sealed class ModelDiffComponent : DittoComponent
     public ModelDiffComponent()
         : base("Model Diff", "Diff",
             "Compares model A (before) with model B (after) and shows the result as a review panel on the canvas. A and B are " +
-            "Snapshots or .3dm paths; leave B empty for the open document, live. Each change is reported once, at its root " +
+            "Models or .3dm paths; leave B empty for the open document, live. Each change is reported once, at its root " +
             "cause, grouped with what needs a look first. Click a row to focus it, double-click to zoom to it; drag the " +
             "bottom-right corner to resize, or right-click for Compact. Changes passes on the rows the filter chips show. " +
             "Pass is True when nothing on the Gate's layers changed and the model hasn't changed since the diff.",
@@ -64,12 +65,12 @@ public sealed class ModelDiffComponent : DittoComponent
 
     protected override void RegisterInputParams(GH_InputParamManager p)
     {
-        p.AddGenericParameter("A", "A", "The model before: a Snapshot, or the path of a .3dm file (read without opening it).", GH_ParamAccess.item);
+        p.AddGenericParameter("A", "A", "The model before: a DittoHopper Model (Open Model, Filter Model), or the path of a .3dm file (read without opening it).", GH_ParamAccess.item);
         // Optional so that a connected A with no model still solves: it says so, and Pass is False rather than absent.
         p[0].Optional = true;
         p.AddGenericParameter("B", "B",
-            "The model after: a Snapshot, or the path of a .3dm file. Nothing connected: the open Rhino document, live; the " +
-            "diff follows your edits shortly after you make them. Connected but empty (a Snapshot that failed, say) is an " +
+            "The model after: a DittoHopper Model, or the path of a .3dm file. Nothing connected: the open Rhino document, live; the " +
+            "diff follows your edits shortly after you make them. Connected but empty (an Open Model that failed, say) is an " +
             "error, never the open document.", GH_ParamAccess.item);
         p[1].Optional = true;
         p.AddGenericParameter("Settings", "Settings", "Optional Diff Settings. Empty: the defaults.", GH_ParamAccess.item);
@@ -116,6 +117,14 @@ public sealed class ModelDiffComponent : DittoComponent
 
     /// <summary>The small card: the verdict and the counts, as when zoomed out. Saved with the component.</summary>
     public bool Compact { get; set; }
+
+    SizeF IReviewHost.CompactPanelSize => CompactSize;
+
+    void IReviewHost.OpenFile(int? index) { }
+
+    void IReviewHost.ClickWrite() { }
+
+    (string Title, string Text)? IReviewHost.Tooltip(ReviewPanel.Part part, int index) => null;
 
     /// <summary>Chips, tab and focus: saved with the component.</summary>
     public PanelState State { get; } = new();
@@ -295,7 +304,7 @@ public sealed class ModelDiffComponent : DittoComponent
         // A with nothing connected or stored: nothing to diff, and no verdict.
         if (Params.Input[0].SourceCount == 0 && Params.Input[0].VolatileDataCount == 0)
         {
-            AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, "Connect a Snapshot or the path of a .3dm file to A.");
+            AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, "Connect a Model (Open Model) or the path of a .3dm file to A.");
             return;
         }
         // With a Gate, a diff that fails is no pass: False until a diff says otherwise. Without one, no data.
@@ -368,7 +377,7 @@ public sealed class ModelDiffComponent : DittoComponent
     }
 
     /// <summary>
-    /// A or B: a Snapshot as given, or the path of a .3dm file read (and cached) here. An empty B (<paramref name="live"/>)
+    /// A or B: a Model (its snapshot, derived once) as given, or the path of a .3dm file read (and cached) here. An empty B (<paramref name="live"/>)
     /// is the open document, live, but only with nothing connected to it: a connected input with no model is an error,
     /// never a fallback. Null after an error message.
     /// </summary>
@@ -385,14 +394,15 @@ public sealed class ModelDiffComponent : DittoComponent
                 return sources.Document(saved: false, out _);
             }
             AddRuntimeMessage(GH_RuntimeMessageLevel.Error, param.SourceCount > 0
-                ? $"{name} is connected but gets no model: check what feeds it (a Snapshot of a missing file, say)."
-                : $"{name} holds no model: give it a Snapshot or the path of a .3dm file.");
+                ? $"{name} is connected but gets no model: check what feeds it (an Open Model of a missing file, say)."
+                : $"{name} holds no model: give it a Model (Open Model) or the path of a .3dm file.");
             return null;
         }
+        if (Unwrap<Model>(goo) is { } model) return model.Snapshot;
         if (Unwrap<RhinoSnapshot>(goo) is { } snapshot) return snapshot;
         if (goo is GH_String text || (goo.ScriptVariable() is string))
             return sources.File(goo is GH_String s ? s.Value : (string)goo.ScriptVariable(), out _);
-        AddRuntimeMessage(GH_RuntimeMessageLevel.Error, $"{name} needs a Snapshot or the path of a .3dm file, not {goo.TypeName}.");
+        AddRuntimeMessage(GH_RuntimeMessageLevel.Error, $"{name} needs a DittoHopper Model or the path of a .3dm file, not {goo.TypeName}.");
         return null;
     }
 
@@ -468,7 +478,7 @@ public sealed class ModelDiffComponent : DittoComponent
         focusItems = DiffScene.Of(run, row.Objects, status, ghost: row.Event is null, doc);
         foreach (var item in focusItems)
         {
-            focusBox.Union(item.Geometry.GetBoundingBox(item.Xform));
+            focusBox.Union(item.Box);
             if (item.Status != SceneStatus.Previous) continue;
             var outline = DiffScene.Outline(item);
             if (outline.Count == 0) ghostThin.Add(item);

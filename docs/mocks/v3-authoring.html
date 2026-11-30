@@ -229,7 +229,7 @@ rest</span></div>
     <div class="b">
       <div style="margin:2px 0 5px"><span class="pill mo">~212 modified</span><span class="pill a">+8</span><span class="pill r">−8</span><span class="pill z">1,020 identical</span></div>
       <div class="m">Most modified: Level 12–14 moved 150 mm in −Y (204)</div>
-      <div style="margin-top:6px"><span class="btn pri">Write</span><span class="btn">Open panel…</span><span class="m">right-click: write on every change (opt-in, off)</span></div>
+      <div style="margin-top:6px"><span class="btn pri">Write</span><span class="btn">Open panel…</span><span class="m">writes only when you click Write</span></div>
     </div>
   </div>
   <div class="note" style="left:600px;top:190px;max-width:420px">Replaces "bake into the open document": no undo clutter, no stale baked copies. Every write says what changed, and an unchanged rerun writes nothing.</div>
@@ -244,7 +244,7 @@ rest</span></div>
     <li><b>Model Diff</b>: a list of parts on B is a tally (one verdict per component)</li>
   </ul></div>
   <div class="box"><h3>Safety rules</h3><ul>
-    <li>Nothing writes until you press Write. Writing on every change is opt-in per component.</li>
+    <li>Nothing writes until you click Write. There is no Run input and no automatic write in v3a.</li>
     <li>Writes happen after a solution, never during one. Unchanged files are never rewritten.</li>
     <li>Writes go to a temp file, then swap in. A .bak copy is optional.</li>
     <li>Name clashes on merge: merge if identical, otherwise rename and flag. Never silently overwrite.</li>

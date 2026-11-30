@@ -17,7 +17,7 @@ public sealed class ReviewPanel
     /// <summary>Below this canvas zoom the panel draws only its verdict and counts.</summary>
     public const float DetailZoom = 0.6f;
 
-    public enum Part { None, Chip, Tab, Row, Zoom, Select, Prev, Next, Thumb, Track, Grip, Verdict, Message }
+    public enum Part { None, Chip, Tab, Row, Zoom, Select, Prev, Next, Thumb, Track, Grip, Verdict, Message, File, Write, Open, Back, CleanUp }
 
     /// <summary>
     /// A clickable part: a chip's <see cref="RowFilter"/> or a tab's <see cref="ReviewTab"/> as <see cref="Index"/>; for a
@@ -37,7 +37,32 @@ public sealed class ReviewPanel
 
         /// <summary>The Compact card: the summary only, at its own small size, with no resize grip.</summary>
         public bool Compact { get; init; }
+
+        /// <summary>The title beside the logo.</summary>
+        public string Title { get; init; } = "Model Diff";
+
+        /// <summary>Write Model's files and its Write bar; null for Model Diff.</summary>
+        public FileList? Files { get; init; }
+
+        /// <summary>The zoomed-out summary's counts line, instead of the review's.</summary>
+        public string? SummaryCounts { get; init; }
     }
+
+    /// <summary>One file of Write Model's body: its name and folder, what the write will do, notes, and the last write's outcome.</summary>
+    /// <param name="Reviewable">It has a review against the file on disk, so it expands into the full panel.</param>
+    /// <param name="CanCleanUp">An interrupted write left DittoHopper's own files here that Clean up can safely resolve: the row shows the button.</param>
+    public sealed record FileRow(string Name, string Folder, FileStatus Status, string Summary, IReadOnlyList<string> Notes, string? Outcome, bool Reviewable,
+        bool CanCleanUp = false);
+
+    /// <summary>The Write button (its words and whether it can act) and the line beside it.</summary>
+    public sealed record WriteBar(string Button, bool Enabled, string Note, string? Status)
+    {
+        /// <summary>The status reports a write that wrote every file: drawn in the added colour, not as a warning.</summary>
+        public bool Good { get; init; }
+    }
+
+    /// <summary>Write Model's files; <see cref="Expanded"/> names the file whose review the panel shows, or null for the list.</summary>
+    public sealed record FileList(IReadOnlyList<FileRow> Rows, WriteBar Bar, int? Expanded);
 
     /// <summary>
     /// The state GH's capsule would show, now on the card: the border's colour (empty: neutral) and width, a faded
@@ -158,6 +183,7 @@ public sealed class ReviewPanel
             using (var clip = Round(body, 6)) g.SetClip(clip, CombineMode.Intersect);
             Summary = zoom < DetailZoom || c.Compact;
             if (Summary) PaintSummary(g, body, c);
+            else if (c.Files is { Expanded: null } files) PaintFiles(g, body, c, files, ref scroll, hover);
             else PaintFull(g, body, c, ref scroll, hover);
             if (frame.Faded)
                 using (var veil = new SolidBrush(Color.FromArgb(150, Paper))) g.FillRectangle(veil, body);
@@ -181,7 +207,7 @@ public sealed class ReviewPanel
         float x = body.X + 24 * k + (c.Compact ? 4 : 0), w = body.Width - 2 * (x - body.X);
         // The block is about 96 units tall (scaled): centred, so it reads wherever the eye lands.
         float y = body.Y + Math.Max(24 * k, (body.Height - 96 * k) / 2);
-        string badge = c.Review is null ? "No result" : v.Badge;
+        string badge = c.Review is null && c.Files is null ? "No result" : v.Badge;
         var badgeColor = ToneColor(v.Tone);
         Fill(g, badgeColor, new RectangleF(x, y + 6 * k, 12 * k, 40 * k), 3 * k);
         // The verdict's tooltip (the gate's reasons) works on the summary too: Compact has no other place for them.
@@ -191,7 +217,8 @@ public sealed class ReviewPanel
         if (c.Review?.Gate is { } gate && v.Tone is VerdictTone.Pass or VerdictTone.Fail)
             Clip(g, gate.Layers, mid, Muted, x + 38 * k + bw, y + 14 * k, w - bw - 38 * k);
         y += 62 * k;
-        Clip(g, c.Review is not null ? list.Counts : "Connect a model to A", mid, c.Review is not null ? Ink : Muted, x, y, w);
+        string counts = c.SummaryCounts ?? (c.Review is not null ? list.Counts : "Connect a model to A");
+        Clip(g, counts, mid, c.Review is not null || c.SummaryCounts is not null ? Ink : Muted, x, y, w);
         if (!c.Compact) Grip(g, body);
     }
 
@@ -202,18 +229,8 @@ public sealed class ReviewPanel
         float x = body.X, w = body.Width, right = body.Right;
         float y = body.Y + 8;
 
-        // Header: the mark, the title and where A and B came from.
-        var mark = logo ??= Icons.Logo(64);
-        g.DrawImage(mark, new RectangleF(x + 10, y, 16, 16));
-        Draw(g, "Model Diff", Title, Ink, x + 32, y);
-        float titleRight = x + 32 + Width(g, "Model Diff", Title) + 12;
-        if (c.Frame.PreviewOff)
-        {
-            Draw(g, "preview off", Tiny, Muted, titleRight - 4, y + 2.5f);
-            titleRight += Width(g, "preview off", Tiny) + 8;
-        }
-        if (c.Source.Length > 0) ClipRight(g, c.Source, Small, Muted, right - 10, y + 2, right - 10 - titleRight);
-        y += 22;
+        // Header: the mark, the title and where A and B came from; Write Model's expanded file has a way back to its list.
+        y = Header(g, c, x, right, y);
 
         // The verdict: the badge, the gate and its first reason (or why the diff is stale), and how many need a look.
         var v = c.Verdict;
@@ -228,7 +245,7 @@ public sealed class ReviewPanel
         if (review is not null)
             y = Wrapped(g, review.Sentence, Text11, Body, x + 10, y, w - 20, maxLines: 2) + 6;
         else
-            y = Wrapped(g, "Connect a Snapshot or a .3dm path to A. Leave B empty for the open document.", Text11, Muted, x + 10, y, w - 20) + 6;
+            y = Wrapped(g, "Connect a Model or a .3dm path to A. Leave B empty for the open document.", Text11, Muted, x + 10, y, w - 20) + 6;
         if (c.Frame.Message is { } message)
         {
             var strip = new RectangleF(x, y, w, 18);
@@ -282,10 +299,16 @@ public sealed class ReviewPanel
         y += 24;
         Rule(g, x, right, y);
 
-        // Footer: the counts and ▲ ▼.
+        // Footer: the counts and ▲ ▼; Write Model's Write bar above it.
         float footer = body.Bottom - 26;
         Rule(g, x, right, footer);
         PaintFooter(g, x, right, footer, review is null ? null : list);
+        if (c.Files is { } files)
+        {
+            footer -= BarHeight;
+            Rule(g, x, right, footer);
+            PaintBar(g, files.Bar, x, right, footer);
+        }
 
         // The list, scrolled and clipped.
         var area = new RectangleF(x, y + 1, w, footer - y - 1);
@@ -332,6 +355,205 @@ public sealed class ReviewPanel
         }
         else TrackArea = ThumbArea = RectangleF.Empty;
         Grip(g, body);
+    }
+
+    /// <summary>The logo, the title, "preview off", and the source on the right; with Write Model's expanded file, "‹ Files" first.</summary>
+    private float Header(Graphics g, View c, float x, float right, float y)
+    {
+        var mark = logo ??= Icons.Logo(64);
+        g.DrawImage(mark, new RectangleF(x + 10, y, 16, 16));
+        float tx = x + 32;
+        if (c.Files is { Expanded: not null })
+        {
+            const string back = "‹ Files";
+            var rect = new RectangleF(tx, y - 0.5f, Width(g, back, Small) + 12, 17);
+            Button(g, rect, back, Line, Color.White, Ink, Small);
+            Hits.Add(new Hit(Part.Back, RectangleF.Inflate(rect, 2, 2), 0));
+            tx = rect.Right + 8;
+        }
+        Draw(g, c.Title, Title, Ink, tx, y);
+        float titleRight = tx + Width(g, c.Title, Title) + 12;
+        if (c.Frame.PreviewOff)
+        {
+            Draw(g, "preview off", Tiny, Muted, titleRight - 4, y + 2.5f);
+            titleRight += Width(g, "preview off", Tiny) + 8;
+        }
+        if (c.Source.Length > 0) ClipRight(g, c.Source, Small, Muted, right - 10, y + 2, right - 10 - titleRight);
+        return y + 22;
+    }
+
+    /// <summary>The Write bar's height.</summary>
+    private const float BarHeight = 30;
+
+    /// <summary>The Write button (dark when it can act, grey when not), "Open panel…" in the file list, and the note beside them.</summary>
+    private void PaintBar(Graphics g, WriteBar bar, float x, float right, float y, bool open = false)
+    {
+        float bx = x + 10, by = y + 6;
+        var write = new RectangleF(bx, by, Width(g, bar.Button, TabOn) + 18, 19);
+        using (var path = Round(write, 4))
+        using (var fill = new SolidBrush(bar.Enabled ? Ink : Soft))
+        using (var pen = new Pen(bar.Enabled ? Ink : Line, 1))
+        {
+            g.FillPath(fill, path);
+            g.DrawPath(pen, path);
+        }
+        Draw(g, bar.Button, TabOn, bar.Enabled ? Color.White : Unchanged, write.X + 9, write.Y + 2.5f);
+        Hits.Add(new Hit(Part.Write, write, 0));
+        bx = write.Right + 6;
+        if (open)
+        {
+            const string text = "Open panel…";
+            var rect = new RectangleF(bx, by, Width(g, text, Small) + 14, 19);
+            Button(g, rect, text, Line, Color.White, Ink, Small);
+            Hits.Add(new Hit(Part.Open, rect, 0));
+            bx = rect.Right + 8;
+        }
+        Clip(g, bar.Status ?? bar.Note, Tiny, bar.Status is null ? Muted : bar.Good ? To : Look, bx + 2, by + 4, right - 10 - bx);
+    }
+
+    private static Color ColorOf(FileStatus s) => s switch
+    {
+        FileStatus.New => Added,
+        FileStatus.Changed or FileStatus.Quiet => Modified,
+        FileStatus.Error => Removed,
+        _ => Unchanged,
+    };
+
+    private static string Pill(FileStatus s) => s switch
+    {
+        FileStatus.New => "new file",
+        FileStatus.Changed => "changed",
+        FileStatus.Quiet => "changed",
+        FileStatus.NoChange => "no change",
+        _ => "can't write",
+    };
+
+    /// <summary>
+    /// Write Model's body, collapsed: the header, the verdict (what the write will do), one row per file (its path and what
+    /// the write does to it, against the file on disk now), the Write bar and the counts. A reviewed file's row expands
+    /// into the full review.
+    /// </summary>
+    private void PaintFiles(Graphics g, RectangleF body, View c, FileList files, ref float scroll, ReviewRow? hover)
+    {
+        float x = body.X, w = body.Width, right = body.Right;
+        float y = Header(g, c, x, right, body.Y + 8);
+        var v = c.Verdict;
+        float noteWidth = v.Note.Length == 0 ? 0 : Width(g, v.Note, Small);
+        float bwidth = Badge(g, v.Badge, ToneColor(v.Tone), x + 10, y);
+        Hits.Add(new Hit(Part.Verdict, new RectangleF(x + 10, y - 2, w - 20, 18), 0));
+        Clip(g, v.Text, Text11, v.Tone == VerdictTone.Stale ? Look : Ink, x + 18 + bwidth, y, right - 10 - noteWidth - (noteWidth > 0 ? 12 : 0) - (x + 18 + bwidth));
+        if (noteWidth > 0) Draw(g, v.Note, Small, Look, right - 10 - noteWidth, y + 1);
+        y += 21;
+        if (c.Frame.Message is { } message)
+        {
+            var strip = new RectangleF(x, y, w, 18);
+            Fill(g, c.Frame.Error ? ErrorBack : WarnBack, strip, 0);
+            Clip(g, (c.Frame.Error ? "Error: " : "Warning: ") + message, Small, c.Frame.Error ? ErrorInk : WarnInk, x + 10, y + 3, w - 20);
+            Hits.Add(new Hit(Part.Message, strip, 0));
+            y += 18;
+        }
+        Rule(g, x, right, y);
+
+        float footer = body.Bottom - 26;
+        Rule(g, x, right, footer);
+        int toWrite = files.Rows.Count(r => r.Status is FileStatus.New or FileStatus.Changed or FileStatus.Quiet);
+        Clip(g, files.Rows.Count == 0 ? "No files" : $"{Describe.Plural(files.Rows.Count, "file")} · {Describe.Count(toWrite)} to write",
+            Small, Muted, x + 10, footer + 7, w - 40);
+        float bar = footer - BarHeight;
+        Rule(g, x, right, bar);
+        PaintBar(g, files.Bar, x, right, bar, open: files.Rows.Any(r => r.Reviewable));
+
+        // The rows, scrolled and clipped. Few enough to lay out on every paint.
+        var area = new RectangleF(x, y + 1, w, bar - y - 1);
+        ListArea = area;
+        var rows = new List<(float Top, float Height, int Index)>();
+        float cy = 4;
+        float inner = w - 20 - 22;
+        for (int i = 0; i < files.Rows.Count; i++)
+        {
+            var row = files.Rows[i];
+            float h = FileRowHeight(g, row, inner);
+            rows.Add((cy, h, i));
+            cy += h;
+        }
+        if (files.Rows.Count == 0)
+            cy = Wrapped(g, "No models in, so nothing is written. Files already on disk are left alone.", Text11, Muted, x + 10, area.Y + 8, w - 20) - area.Y + 8;
+        ContentHeight = cy + 6;
+        scroll = Math.Clamp(scroll, 0, MaxScroll);
+        var state = g.Save();
+        g.SetClip(area, CombineMode.Intersect);
+        foreach (var (top, h, i) in rows)
+        {
+            float ry = area.Y + top - scroll;
+            if (ry > area.Bottom || ry + h < area.Y) continue;
+            PaintFileRow(g, files.Rows[i], x, ry, w, h, inner);
+            var r = new RectangleF(x, ry, w - 10, h);
+            r.Intersect(area);
+            if (r.Height > 1) Hits.Add(new Hit(Part.File, r, i));
+            if (files.Rows[i].CanCleanUp)
+            {
+                // "Clean up" sits at the row's foot, its hit region added after the row's, so it wins (topmost).
+                const string text = "Clean up";
+                var button = new RectangleF(x + RowText, ry + h - 25, Width(g, text, Small) + 14, 18);
+                Button(g, button, text, Line, Color.White, Ink, Small);
+                var hit = button;
+                hit.Intersect(area);
+                if (hit.Height > 1) Hits.Add(new Hit(Part.CleanUp, hit, i));
+            }
+        }
+        g.Restore(state);
+        if (MaxScroll > 0)
+        {
+            var track = new RectangleF(right - 9, area.Y + 4, 6, area.Height - 8);
+            float th = Math.Max(24, track.Height * area.Height / ContentHeight);
+            var thumb = new RectangleF(track.X, track.Y + (track.Height - th) * scroll / MaxScroll, track.Width, th);
+            Fill(g, Track, track, 3);
+            Fill(g, Thumb, thumb, 3);
+            TrackArea = RectangleF.Inflate(track, 3, 0);
+            ThumbArea = RectangleF.Inflate(thumb, 3, 0);
+            Hits.Add(new Hit(Part.Track, TrackArea, 0));
+            Hits.Add(new Hit(Part.Thumb, ThumbArea, 0));
+        }
+        else TrackArea = ThumbArea = RectangleF.Empty;
+        _ = hover;
+        Grip(g, body);
+    }
+
+    private static float FileRowHeight(Graphics g, FileRow row, float width) => FileRowLayout(g, null, row, 0, 0, width);
+
+    private static void PaintFileRow(Graphics g, FileRow row, float x, float y, float w, float h, float inner)
+    {
+        Fill(g, ColorOf(row.Status), new RectangleF(x + 10, y + 5, 4, h - 10), 2);
+        FileRowLayout(g, g, row, x + RowText, y, inner);
+    }
+
+    /// <summary>A file's row: its name and pill, its folder, what the write does, notes (warnings in amber) and the last outcome.</summary>
+    private static float FileRowLayout(Graphics m, Graphics? d, FileRow row, float x, float y, float width)
+    {
+        float top = y;
+        y += 5;
+        string pill = Pill(row.Status);
+        float pw = Width(m, pill, BadgeFont) + 12;
+        if (d is not null)
+        {
+            Clip(d, row.Name, Name, Ink, x, y, width - pw - 8);
+            var rect = new RectangleF(x + width - pw, y + 0.5f, pw, 14);
+            Fill(d, Color.FromArgb(40, ColorOf(row.Status)), rect, 7);
+            Draw(d, pill, BadgeFont, row.Status == FileStatus.NoChange ? Muted : ColorOf(row.Status) == Modified ? FlagInk : ColorOf(row.Status), rect.X + 6, rect.Y + 1);
+        }
+        y += 15;
+        if (row.Folder.Length > 0)
+        {
+            if (d is not null) Clip(d, row.Folder, Tiny, Muted, x, y, width);
+            y += 13;
+        }
+        y = Wrapped(d ?? m, row.Summary, DescFont, row.Status == FileStatus.Error ? ErrorInk : Desc, x, y, width, maxLines: 2, draw: d is not null);
+        foreach (var note in row.Notes.Take(4))
+            y = Wrapped(d ?? m, note, Tiny, Look, x, y + 1, width, maxLines: 2, draw: d is not null);
+        if (row.Notes.Count > 4) y = Wrapped(d ?? m, $"and {row.Notes.Count - 4} more (tooltip)", Tiny, Look, x, y + 1, width, maxLines: 1, draw: d is not null);
+        if (row.Outcome is { } outcome) y = Wrapped(d ?? m, outcome, Tiny, Muted, x, y + 1, width, maxLines: 2, draw: d is not null);
+        if (row.CanCleanUp) y += 24; // the Clean up button, painted by the list
+        return y + 7 - top;
     }
 
     private void PaintFooter(Graphics g, float x, float right, float y, PanelState? list)

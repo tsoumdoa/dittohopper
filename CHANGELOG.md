@@ -94,3 +94,126 @@
   solution-start check.
 - Privacy: a plain test checks that the shipped assemblies reference no networking, never read the user's or
   machine's name and start no process. The README says DittoHopper works offline with no telemetry.
+- v3a, version 0.3.0-beta.1: **authoring models as files, with the diff as the check.**
+  - **The Model type** (`DittoHopper.Rhino.Model`): an immutable whole `.3dm` in memory (objects, layers,
+    block definitions, materials, linetypes, dimension styles, groups, hatch patterns, document user text, units and
+    tolerances). It has copy-on-write entries (`Edit()` shares every entry it doesn't replace), and `File3dm` is used
+    only to read and write. It carries the base source's other tables (named construction planes, notes, the earth
+    anchor, page settings) and lists what it can't carry as warnings. It records provenance (each file's path and
+    `FileVersion`, or a live document and its change count). Its snapshot is derived lazily, once, and each entry
+    caches its own hash, so a filtered or edited Model hashes only what changed. Name-based UUIDs (`NameUuid`,
+    version 5) are used for anything DittoHopper creates.
+  - **One file cache** (`ModelFiles`), keyed by path and `FileVersion`, shared by Open Model, Model Diff's paths and
+    Write Model's file on disk: each file version is read once.
+  - **Open Model** (Source, Saved → Model) and **Filter Model** (Model, Layers → Model), on a new Model panel.
+  - **Model Diff** takes Models on A and B; B empty keeps v2's live path.
+  - **Write Model** (Model, Path, Settings, Scope, Gate, Run, Backup, Version → Result, Paths, Written):
+    - Its frameless body is the review against the file on disk: one row per file (new file, no change and
+      skipped, or the counts), and a file expands into the full review panel. The Write button is in the body.
+    - Skipping is decided by an exact fingerprint of the file the writer would build, as opennurbs serialises
+      every entry, never by the tolerant diff: when in doubt, a file is written. A file holding SubD is rewritten
+      every time.
+    - Each file is staged beside its target in a file created exclusively, and every target is checked again once
+      all are staged and just before its swap. A new target is moved in only if nothing appeared there; an existing
+      one is replaced only if its version still matches. Backup keeps the old file under a name that overwrites
+      nothing (`name.bak.3dm`, `name.bak-2.3dm`…); a failed replace says where each file is. Version is 8 or 7.
+    - A file that changed on disk since the review, is open in Rhino, has a lock file beside it, or is held by another
+      program is not written.
+    - Writes happen on Rhino's UI thread once every solution has ended, nested ones included, and only for the plan
+      the click saw. (Run and Write on every change were built and then removed before release: see rounds 11 and 13.)
+    - A live document's Model is checked again just before writing, settings included.
+    - Path templates take `{File}`, `{Name}` and `{Index}`. A token value that isn't one file name, and a partly
+      qualified path, are errors. Paths are compared canonically (8.3 names, links, case).
+    - A written file carries no author name and no local path.
+  - **Breaking:** Snapshot is replaced by Open Model (and Filter Model for its Layers). Snapshot stays registered with
+    its GUID and inputs, hidden and obsolete, and now outputs a Model with v2's exact layer projection, so v2
+    definitions open and solve. The "Model Snapshot" wire type is gone. A relative path with an unsaved `.gh` file is
+    now an error on every path input.
+  - Carried besides the tables: a file's lights, render settings, the preview image, named construction planes, notes
+    and the earth anchor.
+  - Sol's second review (round 2) tightened the write:
+    - the file replaced is the one the review saw: each existing target is opened exclusively, its version read
+      through that handle, and renamed through it to a recovery name; the new file moves in without replacing,
+      and the old one becomes the backup without replacing. `ReplaceFile` is gone;
+    - every write is all or nothing until its first replacement; a later failure stops it and says which
+      files were written;
+    - a queued write is dropped when its definition, component, inputs or open document changed, when
+      auto-write was turned off, or after 10 s, never run late;
+    - paths: extended paths and names ending in a dot or space are errors; files are compared by Windows
+      file identity (a `\\localhost\C$` alias is the same file);
+    - the writer keeps geometry user text on points, text and block members, block definitions' user text
+      at every level and each light's layer; whatever else it can't keep is found by reading the built file
+      back and listed before Write; a file is skipped only when, read as it is, it equals the file the
+      write would make in the chosen version;
+    - the fingerprint normaliser parses only known framing (payloads stay byte for byte); fingerprints are
+      immutable; a settings-only change says "settings changed".
+  - Sol's third review (round 3), under a stated threat model (ordinary concurrent saves, crashes, power loss, our
+    own bugs; not a hostile local process):
+    - staging files are held by handle from creation and published or discarded through it, never by path;
+    - a replaced file keeps the original's access rules (or isn't replaced), its owner where permitted, and its
+      alternate data streams;
+    - every target stays locked for the whole write, and absent ones are checked again before the first
+      replacement; each queued write's deadline is checked just before it runs;
+    - the fingerprint takes named views, embedded files, render content and plug-in data; named views are
+      carried; what the file on disk has that the write removes is listed;
+    - every file setting is carried and checked; a Model in custom units is never written (RhinoCommon can't
+      write their scale);
+    - no exception leaves a commit without an outcome;
+    - a drive that can't confirm file identity is noted on the row, and auto-write leaves its files alone; a
+      version-only change says "file version changes".
+  - Sol's fourth review (round 4): custom page units block the write too; the current layer is read, carried and
+    checked, with every ModelSettings field covered by a check; a live Model's commit-time check compares the whole
+    fingerprint; absent targets are reserved with held placeholders, so a concurrent save can't split a write; any
+    exception ends in an outcome; stream flush failures stop the write.
+  - Sol's fifth review (round 5): the progress journal of rounds 2 to 4 is gone. The side files' fixed names
+    (`X.3dm.dittohopper-staging`, `X.3dm.dittohopper-original`) and the placeholder's exact marker content are the
+    record; a target with any of them beside it is refused, its row says what happened, and Clean up deletes the
+    write's own staging file and placeholder or moves an original back to a missing target (it never deletes an
+    original). An exception right after the move aside puts the original back; a failed publish leaves no
+    placeholder. The live check compares the source document with the source as captured (a filtered Model of an
+    unchanged document is written). SubD is normalised wherever it appears, so a file with SubD is skipped when
+    unchanged. Before Rhino 8.36 the current layer is a listed loss.
+  - Sol's sixth review (round 6): Clean up never deletes for good: it sends what it removes to the Recycle Bin (no
+    dialog), or leaves it in place where a drive has none; a recovered target isn't auto-written until a press of
+    Write; the SubD mask stays in the SubD's own geometry data (user data untouched) and clears exactly the bytes that
+    differ; the placeholder is prepared beside the target and renamed into place; an unexpected exception at a new
+    file's publish releases its placeholder; a write recaptures each live document once.
+  - Sol's seventh review (round 7): Clean up deletes nothing and no longer uses the Recycle Bin: it moves each
+    leftover into `.dittohopper-recovered` beside the target through an exclusive handle on the file it verified (so
+    another program's save is never moved), and says where; a recovered target stays manual-only when the definition
+    is saved and reopened; the SubD mask runs only on a SubD that parses as the known layout with its CRCs checked
+    (anything malformed is compared raw); a placeholder is owned from creation, so a full disk leaves nothing held; an
+    empty folder a failed write made is removed.
+  - Sol's eighth review (round 8): a recovered target is saved relative to the .gh file when inside its folder, so a
+    renamed project folder keeps it manual-only, and a saved exclusion that matches no target keeps auto-write off
+    (with a remark naming it) until a press of Write or Run; every SubD child chunk's CRC is checked before masking;
+    folders are created one level at a time and only those this write made (checked by identity) are removed; a
+    rolled-back reservation Windows won't delete is named, with its path and error.
+  - Sol's ninth review (round 9): the per-target exclusion is gone; an interrupted write, a row in an interrupted
+    state or Clean up switches the component's own Write on every change off (undoable, with a remark), which holds
+    through saving, reopening and moving the definition; each new folder is created and held in one call; a
+    reservation's path is tracked across its rename into place.
+  - Sol's tenth review (round 10): the auto-write lockout lives on disk, as a marker in `.dittohopper-recovered` beside
+    each recovered target (written before Clean up moves anything), refused by every automatic write when queued and
+    when run, whatever the definition says; the component's switch-off has no undo record; switching auto-write on
+    removes the markers of its targets (verified through the handle); a legacy ManualOnly reads as auto-write off;
+    folder handles always close, even if their removal throws.
+  - Sol's eleventh review (round 11): **Write on every change is removed from v3a** (coordinator decision): rounds 8
+    to 11 showed that keeping a recovered original safe from automatic writes needs cross-session locking. Writes
+    happen only on a press of Write or Run. A definition saved with it on, or with round 7/8's exclusions, opens with
+    a remark and writes nothing by itself. Clean up leaves a side file another write still holds ("in use by another
+    write").
+  - Sol's twelfth review (round 12): a solution started by Undo or Redo never fires Run (a connected toggle restored
+    to True isn't a press; its value is the next edge's baseline); Run's five-a-minute pause is latched until a press
+    of Write for the file, which clears it and its history.
+  - Sol's thirteenth review (round 13): **the Run input is removed from v3a** (coordinator decision): a file is
+    written only by a click on Write. Run's loop guard and the Undo/Redo suppression went with it. A definition saved
+    with a Run input loads without error (Backup and Version keep their values), ignores it, and says so.
+  - Limits found in RhinoCommon 8 (see design.md, "v3a as built"), each listed on the file it affects before Write:
+    - `File3dm.AllViews` shares one table with `AllNamedViews` and, read first, empties both, so model views aren't
+      carried and a file on disk is marked "not checked" for them; named views are carried.
+    - Custom units' name and scale (model or page) can't be written, so such a Model isn't written.
+    - Text is written as plain text with its font, bold and italic, since `File3dm` has no way to add a `TextEntity`.
+    - An open document's lights can't be written.
+    - Render content, embedded files and other plug-ins' document data can't be carried, in the Model or in the file
+      the write would replace.

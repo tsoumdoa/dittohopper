@@ -5,7 +5,7 @@ using System.Drawing.Drawing2D;
 namespace DittoHopper.Grasshopper;
 
 /// <summary>Component artwork, one glyph per component.</summary>
-public enum ComponentIcon { Snapshot, DiffSettings, ModelDiff, DiffFilter, DiffPreview, StampIds }
+public enum ComponentIcon { Snapshot, DiffSettings, ModelDiff, DiffFilter, DiffPreview, StampIds, OpenModel, FilterModel, WriteModel }
 
 /// <summary>
 /// Draws every icon in code on a 24-unit grid (the logo on a 64-unit grid), so they stay crisp at any size and no
@@ -100,9 +100,36 @@ public static class Icons
                     Line(g, stripe == Modified ? Modified : Unchanged, W * (stripe == Modified ? 1.1f : 0.8f), 10, y, 17.5f, y);
                 }
                 break;
+            case ComponentIcon.OpenModel: // A file whose model comes out: a page with a folded corner, a block inside.
+                Page(g);
+                Fill(g, Unchanged, 8, 11, 8, 6.5f, 1.2f);
+                break;
+            case ComponentIcon.FilterModel: // A stack of layers with one kept: the amber one, the others faded.
+                foreach (var (y, kept) in new[] { (6.5f, false), (12f, true), (17.5f, false) })
+                {
+                    using var layer = new GraphicsPath();
+                    layer.AddPolygon(Points(7, y - 2.6f, 20, y - 2.6f, 17, y + 2.6f, 4, y + 2.6f));
+                    if (kept) { using var b = new SolidBrush(Modified); g.FillPath(b, layer); }
+                    else { using var p = Round(Color.FromArgb(150, Unchanged), W * 0.8f); g.DrawPath(p, layer); }
+                }
+                break;
+            case ComponentIcon.WriteModel: // A model written to a file: an arrow down into a page; the diff's check is the amber tick.
+                Page(g);
+                Line(g, Added, W * 1.1f, 12, 7, 12, 15);
+                Lines(g, Added, W * 1.1f, 8.8f, 12, 12, 15.4f, 15.2f, 12);
+                Line(g, Modified, W, 8, 18.2f, 16, 18.2f);
+                break;
             default:
                 throw new ArgumentOutOfRangeException(nameof(icon), icon, null);
         }
+    }
+
+    /// <summary>A page with a folded top-right corner, the file the Model components read and write.</summary>
+    private static void Page(Graphics g)
+    {
+        using var pen = Round(Ink, W);
+        g.DrawPolygon(pen, Points(5.5f, 3.5f, 14.5f, 3.5f, 18.5f, 7.5f, 18.5f, 20.5f, 5.5f, 20.5f));
+        g.DrawLines(pen, Points(14.5f, 3.5f, 14.5f, 7.5f, 18.5f, 7.5f));
     }
 
     private static Pen Round(Color color, float width) =>

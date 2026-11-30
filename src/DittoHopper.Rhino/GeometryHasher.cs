@@ -24,6 +24,18 @@ internal sealed record HashNames(
 /// </summary>
 internal static class GeometryHasher
 {
+    /// <summary>
+    /// The table names <paramref name="g"/>'s hash depends on, as a key: a block instance's definition name, an annotation's
+    /// dimension style, a hatch's pattern; empty for everything else. A cached hash is valid while this key is.
+    /// </summary>
+    public static string NamesKey(GeometryBase g, HashNames names) => g switch
+    {
+        InstanceReferenceGeometry i => "block:" + names.Blocks.GetValueOrDefault(i.ParentIdefId),
+        AnnotationBase a => "dimstyle:" + names.DimStyles.GetValueOrDefault(a.DimensionStyleId),
+        Hatch h => "pattern:" + (names.HatchPatterns.TryGetValue(h.PatternIndex, out var key) ? key : "built-in " + h.PatternIndex),
+        _ => "",
+    };
+
     public static ulong Hash(GeometryBase g, double grid, HashNames names)
     {
         var h = new CanonicalHash(Tag(g), grid);

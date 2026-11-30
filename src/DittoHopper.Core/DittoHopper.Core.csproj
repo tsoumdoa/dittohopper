@@ -6,4 +6,9 @@
   <ItemGroup>
     <PackageReference Include="System.IO.Hashing" Version="8.0.0" />
   </ItemGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="DittoHopper.Core.Tests" />
+    <InternalsVisibleTo Include="DittoHopper.Rhino.Tests" />
+    <InternalsVisibleTo Include="DittoHopper.Grasshopper.Tests" />
+  </ItemGroup>
 </Project>

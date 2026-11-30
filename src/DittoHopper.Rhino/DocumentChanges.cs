@@ -18,7 +18,7 @@ namespace DittoHopper.Rhino;
 public static class DocumentChanges
 {
     private static readonly Dictionary<uint, long> counts = [];
-    private static readonly Dictionary<uint, (string Units, double Tolerance, double Angle)> settings = [];
+    private static readonly Dictionary<uint, string> settings = [];
     private static bool started;
 
     private static readonly HashSet<uint> closed = [];
@@ -71,6 +71,7 @@ public static class DocumentChanges
             RhinoDoc.InstanceDefinitionTableEvent += OnBlock;
             RhinoDoc.CloseDocument += OnClose;
             RhinoDoc.DocumentPropertiesChanged += OnProperties;
+            RhinoDoc.UserStringChanged += OnUserString;
         }
         else
         {
@@ -89,6 +90,7 @@ public static class DocumentChanges
             RhinoDoc.InstanceDefinitionTableEvent -= OnBlock;
             RhinoDoc.CloseDocument -= OnClose;
             RhinoDoc.DocumentPropertiesChanged -= OnProperties;
+            RhinoDoc.UserStringChanged -= OnUserString;
         }
     }
 
@@ -104,6 +106,7 @@ public static class DocumentChanges
     private static void OnDimStyle(object? _, DimStyleTableEventArgs e) => Heard(e.Document);
     private static void OnBlock(object? _, InstanceDefinitionTableEventArgs e) => Heard(e.Document);
     private static void OnClose(object? _, global::Rhino.DocumentEventArgs e) => NoteClosed(e.Document);
+    private static void OnUserString(object? _, RhinoDoc.UserStringChangedArgs e) => Heard(e.Document);
 
     private static void OnProperties(object? _, global::Rhino.DocumentEventArgs e)
     {
@@ -194,6 +197,14 @@ public static class DocumentChanges
     /// </summary>
     public static bool IsClosed(uint serialNumber) => closed.Contains(serialNumber);
 
-    private static (string, double, double) Read(RhinoDoc doc) =>
-        (doc.ModelUnitSystem.ToString(), doc.ModelAbsoluteTolerance, doc.ModelAngleToleranceRadians);
+    /// <summary>
+    /// The document settings a snapshot or a written file holds: units and tolerances (relative too), page units and
+    /// tolerances, the base point, the notes and the earth anchor. A properties change that moves any of them counts.
+    /// </summary>
+    private static string Read(RhinoDoc doc) => string.Join("|", doc.ModelUnitSystem, R(doc.ModelAbsoluteTolerance), R(doc.ModelAngleToleranceRadians),
+        R(doc.ModelRelativeTolerance), doc.PageUnitSystem, R(doc.PageAbsoluteTolerance), R(doc.PageAngleToleranceRadians), R(doc.PageRelativeTolerance),
+        doc.ModelBasepoint.ToString("R", System.Globalization.CultureInfo.InvariantCulture), doc.Notes ?? "",
+        R(doc.EarthAnchorPoint?.EarthBasepointLatitude ?? 0), R(doc.EarthAnchorPoint?.EarthBasepointLongitude ?? 0), R(doc.EarthAnchorPoint?.EarthBasepointElevation ?? 0));
+
+    private static string R(double v) => v.ToString("R", System.Globalization.CultureInfo.InvariantCulture);
 }

@@ -1,109 +1,83 @@
 using DittoHopper.Core;
 using DittoHopper.Rhino;
 using Grasshopper.Kernel;
+using Model = DittoHopper.Rhino.Model;
 
 namespace DittoHopper.Grasshopper;
 
 /// <summary>
-/// Captures one model: a .3dm file, the active document as it is now, or the active document as last saved. The
-/// caching, the document watch and the debounced refresh are <see cref="SnapshotSource"/>'s, shared with Model Diff,
-/// which takes its own snapshots from a path or the open document. Use this component for what Model Diff can't take
-/// directly: a Layers filter, the last save, or a snapshot held back (a Data Dam) before the diff.
+/// What Open Model and the obsolete Snapshot share: reading one Model (a .3dm file, the open document live, or as last
+/// saved) through <see cref="SnapshotSource"/>, with v2's file semantics: the shared <see cref="FileVersion"/> cache,
+/// <see cref="FileWatch"/>, the solution-start check, and one follow-up for a file that changed while it was read
+/// (follow-ups never chain). The live document follows the live snapshot's rules: the debounce and the stale record.
 /// </summary>
-public sealed class SnapshotComponent : DittoComponent
+public abstract class ModelReaderComponent(string name, string nickname, string description, string subcategory)
+    : DittoComponent(name, nickname, description, subcategory)
 {
-    private readonly SnapshotSource source;
+    private SnapshotSource? source;
 
-    public SnapshotComponent()
-        : base("Snapshot", "Snapshot",
-            "Captures a Rhino model for Model Diff: a .3dm file (read without opening it), or the active document. " +
-            "File reads are cached until the file changes. A live document snapshot updates itself shortly after you edit; " +
-            "a last-saved one when you save. Model Diff takes a path or the open document itself; use Snapshot to filter " +
-            "layers, to diff the last save, or to hold a snapshot back.",
-            DiffPanel)
-    {
-        source = new SnapshotSource(this);
-    }
+    /// <summary>The reads this component makes; <see cref="SnapshotSource.Taken"/> counts them.</summary>
+    public SnapshotSource Source => source ??= new SnapshotSource(this);
 
-    public override Guid ComponentGuid => new("5b0f7e21-3c4a-4f6e-9a51-2d8c1b7e0a01");
-    public override GH_Exposure Exposure => GH_Exposure.primary;
-    protected override ComponentIcon IconKind => ComponentIcon.Snapshot;
+    /// <summary>How many times it solved: for tests.</summary>
+    internal int Solves { get; private set; }
 
-    protected override void RegisterInputParams(GH_InputParamManager p)
-    {
-        p.AddTextParameter("Source", "Source",
-            "Path of a .3dm file. Leave empty for the active Rhino document. A relative path is relative to this Grasshopper file.",
-            GH_ParamAccess.item);
-        p[0].Optional = true;
-        p.AddTextParameter("Layers", "Layers",
-            "Only objects on these layers. " + LayerPatterns.Help + " Filter both sides the same way: an object that left the " +
-            "filtered layers shows as removed.",
-            GH_ParamAccess.list);
-        p[1].Optional = true;
-        p.AddBooleanParameter("Saved", "Saved",
-            "Only when Source is empty. True: the active document as last saved on disk. False: the active document as it is now. " +
-            "Diff a Saved snapshot against a live one to see what you changed this session.",
-            GH_ParamAccess.item, false);
-    }
+    /// <summary>How many follow-up solutions this component asked for: for tests of the bound.</summary>
+    internal int FollowUps { get; private set; }
 
-    protected override void RegisterOutputParams(GH_OutputParamManager p) =>
-        p.AddGenericParameter("Snapshot", "Snapshot", "The model snapshot. Connect to A or B of Model Diff.", GH_ParamAccess.item);
+    private bool followUp, followUpExpired, fromFollowUp;
 
     protected override void BeforeSolveInstance()
     {
         fromFollowUp = followUpExpired;
         followUpExpired = false;
-        source.Begin();
+        Source.Begin();
         Message = null;
         base.BeforeSolveInstance();
     }
 
-    /// <summary>How many times it solved: for tests.</summary>
-    internal int Solves { get; private set; }
-
-    protected override void SolveInstance(IGH_DataAccess da)
+    /// <summary>
+    /// Reads Source (index 0) and Saved (<paramref name="savedIndex"/>): a path, or the open document when Source has
+    /// nothing connected and nothing stored. A connected Source with no value is an error, never the open document.
+    /// Null after an error message.
+    /// </summary>
+    protected Model? ReadModel(IGH_DataAccess da, int savedIndex, bool connectedEmptyIsError = true)
     {
         Solves++;
         string? path = null;
-        da.GetData(0, ref path);
-        var glob = new LayerPatterns(Texts(da, 1));
+        bool given = da.GetData(0, ref path) && !string.IsNullOrWhiteSpace(path);
         bool saved = false;
-        da.GetData(2, ref saved);
-        if (saved && !string.IsNullOrWhiteSpace(path))
-            AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, "Saved only applies to the active document, when Source is empty: ignored.");
-
-        RhinoSnapshot snapshot;
-        string label;
-        // Say which kind of snapshot this is even when taking it fails.
-        if (string.IsNullOrWhiteSpace(path)) Message = saved ? "Last saved" : "Live";
+        da.GetData(savedIndex, ref saved);
+        if (saved && given)
+            AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, "Saved only applies to the open document, when Source is empty: ignored.");
+        if (!given && connectedEmptyIsError && Params.Input[0].SourceCount > 0)
+        {
+            AddRuntimeMessage(GH_RuntimeMessageLevel.Error, "Source is connected but gets no path: check what feeds it. It never falls back to the open document.");
+            return null;
+        }
+        // Say which kind of model this is even when reading it fails.
+        if (!given) Message = saved ? "Last saved" : "Live";
         try
         {
-            snapshot = string.IsNullOrWhiteSpace(path) ? source.Document(saved, out label) : source.File(path, out label);
+            var model = given ? Source.FileModel(path!, out string label) : Source.DocumentModel(saved, out string _);
+            if (given) Message = model.Label;
+            return model;
         }
         catch (Exception ex) when (ex is IOException or InvalidOperationException or InvalidDataException or UnauthorizedAccessException)
         {
             AddRuntimeMessage(GH_RuntimeMessageLevel.Error, ex.Message);
-            return;
+            return null;
         }
-        Message = label;
-
-        if (!glob.MatchesAll)
-        {
-            snapshot = source.Filter(snapshot, glob);
-            if (snapshot.Model.Objects.Count == 0)
-                AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, $"No objects on layers matching {glob}.");
-        }
-        da.SetData(0, new SnapshotGoo(snapshot));
     }
 
     protected override void AfterSolveInstance()
     {
-        source.End();
+        Source.End();
         // The file changed during this solution before it was read: the next solution, whose start includes the change,
         // reads it again (and expires what is downstream). Never from a solve its own follow-up started: follow-ups don't
         // chain; a change during the follow-up is caught by the folder watcher or the solution-start check. What this
         // solution passed on may reflect the newer file (Grasshopper's file semantics).
-        if (source.StaleRead && !fromFollowUp && OnPingDocument() is { } doc && !followUp)
+        if (Source.StaleRead && !fromFollowUp && OnPingDocument() is { } doc && !followUp)
         {
             followUp = true;
             FollowUps++;
@@ -118,11 +92,6 @@ public sealed class SnapshotComponent : DittoComponent
         base.AfterSolveInstance();
     }
 
-    private bool followUp, followUpExpired, fromFollowUp;
-
-    /// <summary>How many follow-up solutions this component asked for: for tests of the bound.</summary>
-    internal int FollowUps { get; private set; }
-
     /// <summary>
     /// The top-level solution start: if the file this component read has changed on disk since (its length or last write
     /// time), expire it and its downstream now, so this solution reads the new version before anything uses the old one.
@@ -130,24 +99,181 @@ public sealed class SnapshotComponent : DittoComponent
     /// </summary>
     protected override void SolutionStarted(GH_Document document)
     {
-        if (source.Preflight() && !Locked) ExpireSolution(false);
+        if (Source.Preflight() && !Locked) ExpireSolution(false);
     }
 
     protected override void DocumentMoved()
     {
         followUp = followUpExpired = fromFollowUp = false;
-        source.Moved();
+        Source.Moved();
     }
 
     public override void RemovedFromDocument(GH_Document document)
     {
-        source.Removed();
+        Source.Removed();
         base.RemovedFromDocument(document);
     }
 
     public override void DocumentContextChanged(GH_Document document, GH_DocumentContext context)
     {
-        source.ContextChanged(context);
+        Source.ContextChanged(context);
         base.DocumentContextChanged(document, context);
+    }
+}
+
+/// <summary>
+/// Open Model: reads one Model, a .3dm file (cached and watched by its version), or the open document when Source is
+/// empty: live (a copy taken once edits pause), or as last saved with Saved = True. Replaces v2's Snapshot; filter layers
+/// with Filter Model, and hold a model back with a Data Dam.
+/// </summary>
+public sealed class OpenModelComponent : ModelReaderComponent
+{
+    public OpenModelComponent()
+        : base("Open Model", "Open",
+            "Reads a Rhino model as a DittoHopper Model: a .3dm file (read without opening it, cached until the file changes), " +
+            "or the open document when Source is empty: live, updated shortly after you edit, or as last saved with Saved = True. " +
+            "Connect it to Model Diff, Filter Model or Write Model.",
+            ModelPanel)
+    {
+    }
+
+    public override Guid ComponentGuid => new("5b0f7e21-3c4a-4f6e-9a51-2d8c1b7e0a0b");
+    public override GH_Exposure Exposure => GH_Exposure.primary;
+    protected override ComponentIcon IconKind => ComponentIcon.OpenModel;
+
+    protected override void RegisterInputParams(GH_InputParamManager p)
+    {
+        p.AddTextParameter("Source", "Source",
+            "Path of a .3dm file. Leave empty for the open Rhino document. A relative path is relative to this Grasshopper file " +
+            "(which must be saved). Connected but empty is an error, never the open document.",
+            GH_ParamAccess.item);
+        p[0].Optional = true;
+        p.AddBooleanParameter("Saved", "Saved",
+            "Only when Source is empty. True: the open document as last saved on disk (an unsaved document is an error). " +
+            "False: the open document as it is now.",
+            GH_ParamAccess.item, false);
+    }
+
+    protected override void RegisterOutputParams(GH_OutputParamManager p) =>
+        p.AddGenericParameter("Model", "Model", "The model. Its name is the file name without extension.", GH_ParamAccess.item);
+
+    protected override void SolveInstance(IGH_DataAccess da)
+    {
+        if (ReadModel(da, 1) is { } model) da.SetData(0, new ModelGoo(model));
+    }
+}
+
+/// <summary>
+/// v2's Snapshot, kept so v2 .gh files open and solve: registered, hidden and obsolete, with its GUID and inputs, and now
+/// outputting a Model (the "Model Snapshot" wire type is gone). Its Layers filter is Filter Model's. Use Open Model and
+/// Filter Model instead.
+/// </summary>
+public sealed class SnapshotComponent : ModelReaderComponent
+{
+    private (Model Input, string Key, Model Output)? filtered;
+
+    public SnapshotComponent()
+        : base("Snapshot", "Snapshot",
+            "Obsolete: use Open Model, and Filter Model for its Layers. Reads a Rhino model (a .3dm file, or the active " +
+            "document live or as last saved) and outputs a DittoHopper Model, so v2 definitions still work.",
+            DiffPanel)
+    {
+    }
+
+    public override Guid ComponentGuid => new("5b0f7e21-3c4a-4f6e-9a51-2d8c1b7e0a01");
+    public override GH_Exposure Exposure => GH_Exposure.hidden;
+    public override bool Obsolete => true;
+    protected override ComponentIcon IconKind => ComponentIcon.Snapshot;
+
+    protected override void RegisterInputParams(GH_InputParamManager p)
+    {
+        p.AddTextParameter("Source", "Source",
+            "Path of a .3dm file. Leave empty for the active Rhino document. A relative path is relative to this Grasshopper file.",
+            GH_ParamAccess.item);
+        p[0].Optional = true;
+        p.AddTextParameter("Layers", "Layers",
+            "Only objects on these layers (as Filter Model). " + LayerPatterns.Help, GH_ParamAccess.list);
+        p[1].Optional = true;
+        p.AddBooleanParameter("Saved", "Saved",
+            "Only when Source is empty. True: the active document as last saved on disk. False: the active document as it is now.",
+            GH_ParamAccess.item, false);
+    }
+
+    protected override void RegisterOutputParams(GH_OutputParamManager p) =>
+        p.AddGenericParameter("Snapshot", "Snapshot", "The model, as a DittoHopper Model. Connect to A or B of Model Diff.", GH_ParamAccess.item);
+
+    protected override void SolveInstance(IGH_DataAccess da)
+    {
+        AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, "Snapshot is obsolete: replace it with Open Model (and Filter Model for Layers).");
+        // v2's rule: an empty Source, connected or not, is the active document.
+        if (ReadModel(da, 2, connectedEmptyIsError: false) is not { } model) return;
+        var glob = new LayerPatterns(Texts(da, 1));
+        if (!glob.MatchesAll)
+        {
+            // v2's projection exactly: objects and layers narrowed, every other table kept, so v2 definitions review as before.
+            model = FilterModelComponent.Cached(ref filtered, model, glob, out _, ModelFilterV2.Layers);
+            if (model.Objects.Count == 0)
+                AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, $"No objects on layers matching {glob}.");
+        }
+        da.SetData(0, new ModelGoo(model));
+    }
+}
+
+/// <summary>
+/// Filter Model: keeps the objects on matching layers (v2's layer patterns, one per item), with the tables they need
+/// (<see cref="ModelFilter.Layers"/>). Replaces Snapshot's Layers filter. The result is cached for the same input and
+/// patterns, so a re-solve hands Model Diff the same Model and it doesn't diff again.
+/// </summary>
+public sealed class FilterModelComponent : DittoComponent
+{
+    private (Model Input, string Key, Model Output)? last;
+
+    public FilterModelComponent()
+        : base("Filter Model", "Filter",
+            "Keeps the objects on layers matching Layers, with the layers (and parents), block definitions, materials, linetypes " +
+            "and groups they need. Filter both sides of a diff the same way: an object that left the filtered layers shows as removed.",
+            ModelPanel)
+    {
+    }
+
+    public override Guid ComponentGuid => new("5b0f7e21-3c4a-4f6e-9a51-2d8c1b7e0a0c");
+    public override GH_Exposure Exposure => GH_Exposure.primary;
+    protected override ComponentIcon IconKind => ComponentIcon.FilterModel;
+
+    protected override void RegisterInputParams(GH_InputParamManager p)
+    {
+        p.AddGenericParameter("Model", "Model", "The model to filter.", GH_ParamAccess.item);
+        p.AddTextParameter("Layers", "Layers", "Keep objects on these layers. " + LayerPatterns.Help, GH_ParamAccess.list);
+        p[1].Optional = true;
+    }
+
+    protected override void RegisterOutputParams(GH_OutputParamManager p) =>
+        p.AddGenericParameter("Model", "Model", "The filtered model, sharing every entry with the input.", GH_ParamAccess.item);
+
+    /// <summary>How many times it filtered (not counting cache hits): for tests.</summary>
+    internal int Filters { get; private set; }
+
+    protected override void SolveInstance(IGH_DataAccess da)
+    {
+        if (Input<Model>(da, 0, "a DittoHopper Model") is not { } model) return;
+        var glob = new LayerPatterns(Texts(da, 1));
+        var result = Cached(ref last, model, glob, out bool computed);
+        if (computed) Filters++;
+        if (!glob.MatchesAll && result.Objects.Count == 0)
+            AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, $"No objects on layers matching {glob}.");
+        da.SetData(0, new ModelGoo(result));
+    }
+
+    /// <summary>The filter, cached on the input Model and the patterns (item by item: ["A", "B"] and ["A\nB"] differ).</summary>
+    internal static Model Cached(ref (Model Input, string Key, Model Output)? cache, Model model, LayerPatterns glob, out bool computed,
+        Func<Model, LayerPatterns, Model>? filter = null)
+    {
+        computed = false;
+        string key = string.Join("\n", glob.Text.Select(t => $"{t.Length}:{t}"));
+        if (cache is { } c && ReferenceEquals(c.Input, model) && c.Key == key) return c.Output;
+        computed = true;
+        var output = (filter ?? ModelFilter.Layers)(model, glob);
+        cache = (model, key, output);
+        return output;
     }
 }

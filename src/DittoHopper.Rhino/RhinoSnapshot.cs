@@ -25,12 +25,15 @@ public sealed class RhinoSnapshot : IDisposable
     /// <summary>Set on a <see cref="WithModel"/> view: the snapshot that owns the shared geometry.</summary>
     private readonly RhinoSnapshot? owner;
     private bool disposed;
+    /// <summary>False for a <see cref="Rhino.Model"/>'s snapshot: the geometry is the Model's, so disposing releases nothing.</summary>
+    private readonly bool owns;
 
     private readonly IReadOnlyDictionary<Guid, IReadOnlyList<GeometryBase>> definitions;
 
     internal RhinoSnapshot(ModelSnapshot model, IReadOnlyDictionary<Guid, Entry> geometry, HashNames names,
-        IReadOnlyDictionary<Guid, IReadOnlyList<GeometryBase>> definitions, RhinoSnapshot? owner = null)
+        IReadOnlyDictionary<Guid, IReadOnlyList<GeometryBase>> definitions, RhinoSnapshot? owner = null, bool owns = true)
     {
+        this.owns = owns;
         Model = model;
         this.geometry = geometry;
         Names = names;
@@ -41,13 +44,13 @@ public sealed class RhinoSnapshot : IDisposable
     public ModelSnapshot Model { get; }
 
     /// <summary>The runtime serial number of the document this is a live snapshot of; null for a file.</summary>
-    public uint? DocumentSerialNumber { get; private set; }
+    public uint? DocumentSerialNumber { get; internal set; }
 
     /// <summary>
     /// For a live snapshot, <see cref="DocumentChanges.Count"/> of its document when it was taken: when the count has
     /// moved since, the document has changed and the snapshot is out of date. Null for a file.
     /// </summary>
-    public long? DocumentVersion { get; private set; }
+    public long? DocumentVersion { get; internal set; }
 
     /// <summary>Owned copies of the top-level geometry, by object id.</summary>
     internal IReadOnlyDictionary<Guid, Entry> Geometry
@@ -62,7 +65,7 @@ public sealed class RhinoSnapshot : IDisposable
     /// <summary>Releases the geometry copies. The model data stays readable.</summary>
     public void Dispose()
     {
-        if (owner is not null || disposed) return;
+        if (owner is not null || disposed || !owns) return;
         disposed = true;
         foreach (var e in geometry.Values) e.Geometry.Dispose();
         foreach (var g in definitions.Values.SelectMany(d => d)) g.Dispose();
@@ -70,8 +73,11 @@ public sealed class RhinoSnapshot : IDisposable
 
     internal HashNames Names { get; }
 
-    /// <summary>The snapshot's own copy of a top-level object's geometry, or null. Shared: duplicate it before changing it.</summary>
-    public GeometryBase? GeometryOf(Guid id) => Geometry.TryGetValue(id, out var e) ? e.Geometry : null;
+    /// <summary>A copy of a top-level object's geometry, the caller's to change; null when there is none.</summary>
+    public GeometryBase? GeometryOf(Guid id) => SharedGeometryOf(id)?.Duplicate();
+
+    /// <summary>The snapshot's own geometry of an object (a Model's, for a Model's snapshot): never change it.</summary>
+    internal GeometryBase? SharedGeometryOf(Guid id) => Geometry.TryGetValue(id, out var e) ? e.Geometry : null;
 
     /// <summary>
     /// A view of this snapshot with a narrowed model, such as one filtered to some layers. <paramref name="model"/>
@@ -79,13 +85,13 @@ public sealed class RhinoSnapshot : IDisposable
     /// the view does nothing, and it is unusable once this snapshot is disposed.
     /// </summary>
     public RhinoSnapshot WithModel(ModelSnapshot model) =>
-        new(model, Geometry, Names, definitions, owner ?? this) { DocumentSerialNumber = DocumentSerialNumber, DocumentVersion = DocumentVersion };
+        new(model, Geometry, Names, definitions, owner ?? this, owns) { DocumentSerialNumber = DocumentSerialNumber, DocumentVersion = DocumentVersion };
 
     /// <summary>
     /// A block definition's member geometry, in definition space (empty for a linked or unknown definition). Nested
-    /// instances stay <see cref="InstanceReferenceGeometry"/>. Shared: duplicate it before changing it.
+    /// instances stay <see cref="InstanceReferenceGeometry"/>. Internal: the geometry is shared, never to be changed.
     /// </summary>
-    public IReadOnlyList<GeometryBase> DefinitionGeometry(Guid definitionId)
+    internal IReadOnlyList<GeometryBase> DefinitionGeometry(Guid definitionId)
     {
         ObjectDisposedException.ThrowIf((owner ?? this).disposed, this);
         return definitions.TryGetValue(definitionId, out var members) ? members : [];

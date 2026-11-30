@@ -91,6 +91,123 @@ try { dotnet test tests/DittoHopper.Grasshopper.Tests -c Debug --filter Category
 finally { Remove-Item Env:DITTOHOPPER_RHINO_TESTS, Env:DITTOHOPPER_SCREENSHOTS -ErrorAction SilentlyContinue }
 ```
 
+## v3a: Models and writes
+
+`ModelTests` (Rhino) builds `RichModel` into a temp folder. It has something in every table a Model carries: nested
+layers, a material, a linetype, a group, nested blocks and their instances, every sample geometry type, a dimension,
+user text, document user text, a named construction plane, notes and an earth anchor. The tests check:
+
+- every table read;
+- round trips in versions 8 and 7: written, read back, the same fingerprint and 0 changes, and the same again on a
+  second write;
+- a filtered Model written with its table references renumbered;
+- a live document's Model written and read back the same;
+- copy-on-write hashing only what changed (counted per entry);
+- `ModelWrite`: a fault injected after a temp file (every target untouched, no temp left) and before a swap
+  (reported per file, Backup kept);
+- held, changed-on-disk, lock-file and open-in-Rhino targets;
+- the shared file cache.
+
+`WriteModelTests` (Grasshopper) solves real definitions for v3a's acceptance criteria:
+
+- Open → Write → Open: 0 changes and equal fingerprints;
+- an unchanged Model skipped with its bytes and modified time untouched;
+- a file changed on disk after the review not overwritten;
+- a failed temp file leaving every target alone;
+- a v2 definition with a Snapshot (and its Layers) opening and solving;
+- no write during a solution: a click queued and dropped when the plan changed.
+
+It also checks:
+
+- a reader of the written file expiring once;
+- paths and tokens, and the unsaved-definition error;
+- Version, Backup, the Gate and a target open in Rhino;
+- a stale live Model;
+- Filter Model's cache and the shared file cache;
+- the body's hit regions and saved state.
+
+`WriteSafetyTests` (Rhino) reproduces each probe of the PR #12 review:
+
+- the fingerprint: one test per edit family (object user strings, layer and material properties, PBR roughness,
+  `DimensionStyle.SuppressExtension1`, notes visibility, text bold and italic, a hatch's pattern, render settings),
+  each a round trip that is equal and an edit that differs, plus a SubD's user string and edge sharpness; the
+  normalisations (copy count, derived caches) shown not to be content;
+- a save during staging and just before the swap, and a file created where a new one goes, never overwritten;
+- a backup never overwriting a file or taking a planned path; staging never overwriting a file; a failed replace
+  restoring the original and saying where each file is;
+- lights and render settings surviving a write, and a live document's lights listed as a loss;
+- no caller able to change a Model after it is hashed;
+- written files carrying no author and no local path.
+
+Round 2 added to `WriteSafetyTests`: a save after the last check by path (the lock catches it); a backup name taken
+during the write; a last-check failure writing nothing; a failed swap putting the original back; a file appearing
+during the swap keeping the old file aside; a staging failure leaving nothing (not retried); point, text and block-member user text, nested block definitions' user text and a light's
+layer surviving a write; and the audit listing what the writer drops. `ModelTests` checks a failure after the first
+replacement saying what was written.
+
+Round 3 added to `WriteSafetyTests`: a staging file that can't be swapped before it is published; a replacement
+keeping the original's access rules (an explicit deny) and streams (a named one, `Zone.Identifier`), and refusing
+when the rules can't be copied; Sol's three-job repro (a file appearing at an absent target during the checks);
+named views and every file setting surviving a write; and an unexpected exception anywhere ending in an outcome.
+
+Round 4 added: a concurrent save to an absent target failing for the other program (the name is reserved) and the
+placeholder a crash leaves; any exception once staged ending cleanly; a stream that can't be flushed; and every
+ModelSettings field covered by a check, with the current layer carried.
+
+Round 5 (no journal): an interruption at each step (staged, checked, reserved, aside, published) leaving side files the
+next review reads, the write refusing them, and Clean up resolving only what is safe; an exception right after the move
+aside putting the original back; a failed publish leaving no placeholder; only the exact marker being a placeholder;
+the current layer listed as a loss where Rhino can't carry it; and SubD stable through a write, in a block too.
+
+Round 6: the prepared-placeholder state; a case-insensitive marker; an
+unexpected exception at a new file's publish leaving nothing; and, in `AuthoringTests`, the SubD mask never touching
+user data (Sol's repro: a one-byte counter beside a user value 17 → 42) and seeing a geometry edit beside the counter.
+
+Round 7: Clean up deleting nothing (each leftover found in `.dittohopper-recovered` with its content, a second
+Clean up taking free names), never moving another program's save that replaced the placeholder after the check, and
+leaving a file in place where the move can't be done; a full disk right after a placeholder is created leaving
+nothing, and a placeholder Windows won't delete closed and named; an empty folder a failed write made removed; real
+SubDs of several kinds parsing as the known layout; and, in `AuthoringTests`, a malformed SubD (an invalid nested
+length, a CRC-only chunk, truncated data, no presence byte, a wrong CRC, an unknown minor version) compared raw, no
+truncation or byte change throwing, and a counter that carries still comparing equal.
+
+Round 8: the parent folder a write made removed when the leaf can't be made; an empty folder another program made
+first kept; a folder replaced before the rollback kept (its identity changed); a rolled-back reservation Windows won't
+delete named with its path and error, never "untouched"; and, in `AuthoringTests`, a flipped level-chunk CRC and a
+flipped packing-hash CRC compared raw.
+
+Round 9: a folder the write made can't be replaced by another program between its creation and the write holding it;
+and a rolled-back reservation named where it is (at the target) even when no handle's path can be read. Round 10: no
+folder handle outliving a rollback that throws. Round 11: Clean up leaving the staging file and original an active
+write holds ("in use by another write"), and resolving them once it lets go.
+
+`WriteSafetyGhTests` (Grasshopper): no write inside an outer solution (a click made during it); a live
+Model whose carried settings changed not written; the obsolete Snapshot keeping v2's projection (with a rename of an
+unused block); what a write would remove from the file on disk listed; a `\\localhost\C$` alias of a file being the
+same file (and `\\?\` rejected); a queued write dropped when an input, the component, its definition or the active
+document changed, or after 10 s; an interrupted write shown on its file; and a file skipped only when, read as it
+is, it equals what the write would make. Round 3: each queued write checking its own deadline; an embedded PNG or a
+named view on disk never skipped (against a control that is); Sol's SurveyLink custom units never written; and a
+drive that can't confirm file identity noted. Round 4: custom page units never written; a
+live Model whose named views changed (no event counts it) not written. Round 5: an interrupted write shown on its row
+with Clean up; a filtered live Model written unless its source changed; a live SubD inside a block written. Round 6:
+one recapture of a live document per write. Round 11 (Write on every change removed, and with it rounds 6 to 10's
+auto-write tests): a definition saved with "Auto" True, or with a legacy "ManualOnly", reading without error,
+writing nothing, and saying so in one remark (hand-built chunks, each against a control; round 12: the copy
+reconnected to a source, able to write, with nothing queued). Round 13 (the Run input removed, and with it its tests):
+a definition saved with a Run input wired to a True toggle loading without error, Backup and Version keeping their
+values, nothing written, the button still writing; and nothing but a click on Write writing, through many solutions,
+undo and redo, a reload and pastes.
+
+`AuthoringTests` (Core, always run) covers the token parser, rejected token values, partly qualified and extended
+paths, aliases (an administrative share included) and collisions, the plan and its quiet-change wording, the
+fingerprint's ordering and immutability, the archive normaliser (copy counts, opaque payloads, member lists),
+`NameUuid` and the plan's verdicts.
+
+`ScreenshotTests.CaptureWriteModelOnTheCanvas` draws Write Model's body: a new file, a file with changes and its
+expanded review, a refused overwrite (changed on disk), an unchanged file (skipped), three files from one template,
+and zoomed out. It captures no viewport, so it can run in the same process as the Model Diff capture.
+
 ## Fixture pairs
 
 No `.3dm` file is committed. `FixturePair` writes each A/B pair into a temp folder for the run,
