@@ -308,6 +308,11 @@
     grids, each resolved to one placeholder; every reference is now an entry, a special index compared as itself, or
     unresolved (never verified), with an annotation's font resolved by name and a clipping plane never verified across
     grids (design.md lists the audit). The own-id locator requires version 1.0 exactly.
+  - Fixed after Sol's sixth review (at 8bf74be), each with its repro as a test that fails with the fix undone: a
+    block's clipping plane participation was checked after normalising it into a Brep (which has none), so a list
+    pointing at another layer passed across grids: checked as read now; a member annotation's font was read without
+    its parent style, so a style changing Arial to Courier New passed: its effective style (parent and overrides) is
+    compared whole, font included.
   - **Breaking:** several items on Model Diff's B are a tally, not "the first, with a warning" (several on A are still
     the first, with a warning).
   - **Fixed in the writer:** v3a passed a text's face name ("Regular") as its font to `AddText`, which made a style
