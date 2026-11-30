@@ -86,7 +86,8 @@ public sealed class RhinoSnapshot : IDisposable
         var geometry = DefinitionGeometry(id);
         if (!DefinitionAttributes.TryGetValue(id, out var attributes) || !DefinitionReferences.TryGetValue(id, out var references)
             || attributes.Count != geometry.Count || references.Count != geometry.Count
-            || Model.Blocks.FirstOrDefault(b => b.Id == id) is not { } record || record.Members.Count != geometry.Count)
+            || Model.Blocks.FirstOrDefault(b => b.Id == id) is not { } record || record.Members.Count != geometry.Count
+            || geometry.Any(g => References.Participation(g) is not null)) // layer indices inside the geometry: unresolvable (round 5)
             return null;
         return [.. geometry.Select((g, i) => references[i] with { Content = ModelFingerprint.MemberContent(g, attributes[i]) })];
     });

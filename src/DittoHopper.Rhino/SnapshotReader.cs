@@ -129,13 +129,23 @@ internal static class SnapshotReader
         // disposes) and its resolved references, for a tally across grids or units (round 4).
         var attributes = src.Blocks.Where(b => !b.Linked).ToDictionary(b => b.Id,
             b => (IReadOnlyList<ObjectAttributes>)[.. b.Members.Where(m => m.Geometry is not null).Select(m => shared ? m.Attributes : m.Attributes.Duplicate())]);
+        // Round 5: a negative index is a special identity (a built-in hatch pattern, a system linetype, the default
+        // material), compared as itself; an index that resolves to nothing is unresolved; never a shared placeholder.
+        static MemberRef Ref(Dictionary<int, Guid> ids, int index) =>
+            index < 0 ? MemberRef.Special(index) : ids.TryGetValue(index, out var id) ? MemberRef.Entry(id) : MemberRef.Unresolved(index);
+        MemberRef Pattern(int index) =>
+            index < 0 ? MemberRef.Special(index) : src.HatchPatterns.TryGetValue(index, out var key) ? MemberRef.Keyed(key) : MemberRef.Unresolved(index);
+        MemberRef Style(Guid id) => src.DimStyles.TryGetValue(id, out var name) ? MemberRef.Keyed(name) : MemberRef.Unresolved(-1);
+        static MemberRef Font(AnnotationBase a) =>
+            a.Font is { } f ? MemberRef.Keyed($"{f.QuartetName}|{f.FaceName}|{f.Bold}|{f.Italic}") : MemberRef.Unresolved(-1);
         var references = src.Blocks.Where(b => !b.Linked).ToDictionary(b => b.Id,
             b => (IReadOnlyList<DefinitionMember>)[.. b.Members.Where(m => m.Geometry is not null).Select(m => new DefinitionMember("",
-                Lookup(layerIds, m.Attributes.LayerIndex), Lookup(materialIds, m.Attributes.MaterialIndex), Lookup(linetypeIds, m.Attributes.LinetypeIndex),
-                [.. (m.Attributes.GetGroupList() ?? []).Select(i => Lookup(groupIds, i))],
+                Ref(layerIds, m.Attributes.LayerIndex), Ref(materialIds, m.Attributes.MaterialIndex), Ref(linetypeIds, m.Attributes.LinetypeIndex),
+                [.. (m.Attributes.GetGroupList() ?? []).Select(i => Ref(groupIds, i))],
                 (m.Geometry as InstanceReferenceGeometry)?.ParentIdefId,
-                m.Geometry is AnnotationBase a ? src.DimStyles.GetValueOrDefault(a.DimensionStyleId, a.DimensionStyleId.ToString()) : null,
-                m.Geometry is Hatch h ? src.HatchPatterns.GetValueOrDefault(h.PatternIndex, "?") : null))]);
+                m.Geometry is AnnotationBase a ? Style(a.DimensionStyleId) : null,
+                m.Geometry is Hatch h ? Pattern(h.PatternIndex) : null,
+                m.Geometry is AnnotationBase t ? Font(t) : null))]);
         return new RhinoSnapshot(model, geometry, names, definitions, owns: !shared) { DefinitionAttributes = attributes, DefinitionReferences = references };
     }
 

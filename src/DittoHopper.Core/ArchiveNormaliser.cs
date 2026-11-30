@@ -348,9 +348,9 @@ public static class ArchiveNormaliser
     /// Where a block definition's own id is in its serialization (opennurbs 8, <c>ON_InstanceDefinition::Write</c>, measured
     /// on Rhino 8): a class chunk that is the whole serialization, holding its class id chunk and then its class data chunk;
     /// the class data is one anonymous chunk (<see cref="AnonymousChunk"/>, and the class data's CRC); that chunk's content
-    /// is its version, two ints (1, then the minor version), then the model component attributes chunk
-    /// (<see cref="AttributesChunk"/>, <c>WriteModelComponentAttributes</c>), whose content is its version int (1), an int, a
-    /// bool (0 or 1), the "has an id" bool (1), then the 16-byte id, which must be <paramref name="own"/>. Every chunk type and
+    /// is its version as two ints, major and minor (exactly 1.0), then the model component attributes chunk
+    /// (<see cref="AttributesChunk"/>, <c>WriteModelComponentAttributes</c>), whose content is its version, two ints (exactly
+    /// 1 and 0), a bool (0 or 1), the "has an id" bool (1), then the 16-byte id, which must be <paramref name="own"/>. Every chunk type and
     /// version is required as measured (round 4, item 3): an unrecognised layout is not guessed at. Every chunk is bounded by
     /// its parent. <paramref name="crcs"/>: the CRCs of the attributes chunk and the chunks that enclose it. False anywhere
     /// else, and then nothing is cleared.
@@ -372,13 +372,16 @@ public static class ArchiveNormaliser
             || 12 + innerLength + (dataCrc ? 4 : 0) != dataLength || innerLength < 8 + 12)
             return false;
         int innerStart = dataStart + 12, innerEnd = innerStart + innerLength;
-        if (BinaryPrimitives.ReadInt32LittleEndian(d.Slice(innerStart, 4)) != 1) return false; // the definition chunk's version
+        // The definition chunk's version, major and minor, exactly as measured: 1.0 (round 5, item 3).
+        if (BinaryPrimitives.ReadInt32LittleEndian(d.Slice(innerStart, 4)) != 1 || BinaryPrimitives.ReadInt32LittleEndian(d.Slice(innerStart + 4, 4)) != 0)
+            return false;
         int at = innerStart + 8;
         if (!Header(d, at, out uint attributes, out int attributesLength) || attributes != AttributesChunk
             || at + 12 + attributesLength > innerEnd || attributesLength < 10 + 16 + 4)
             return false;
         int content = at + 12;
-        if (BinaryPrimitives.ReadInt32LittleEndian(d.Slice(content, 4)) != 1 || d[content + 8] > 1 || d[content + 9] != 1
+        if (BinaryPrimitives.ReadInt32LittleEndian(d.Slice(content, 4)) != 1 || BinaryPrimitives.ReadInt32LittleEndian(d.Slice(content + 4, 4)) != 0
+            || d[content + 8] > 1 || d[content + 9] != 1
             || !d.Slice(content + 10, 16).SequenceEqual(own.ToByteArray()))
             return false;
         idAt = content + 10;

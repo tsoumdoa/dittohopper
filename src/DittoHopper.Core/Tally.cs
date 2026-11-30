@@ -415,21 +415,42 @@ public static class Tally
     internal static bool SameMembers(DiffContext ctx, IReadOnlyList<DefinitionMember> a, IReadOnlyList<DefinitionMember> b)
     {
         if (a.Count != b.Count) return false;
-        static Guid? Through(TableMap map, Guid id) => id == Guid.Empty ? Guid.Empty : map.Map(id);
-        static string Key(DefinitionMember m, Guid layer, Guid material, Guid linetype, IEnumerable<Guid> groups, Guid? nested) =>
-            string.Join("\u001f", m.Content, layer, material, linetype, string.Join(",", groups.Order()), nested?.ToString() ?? "-",
-                m.Style ?? "-", m.Pattern ?? "-");
+        // Each reference as a token (round 5): an entry by its id through the map (the whole's side) or as itself (the
+        // part's), or by its key; a special index as itself; unresolved, or an entry the map doesn't carry: null, never alike.
+        static string? Token(MemberRef? r, TableMap? map) => r switch
+        {
+            null => "-",
+            { Kind: MemberRefKind.Special } s => $"special:{s.Index}",
+            { Kind: MemberRefKind.Entry, Key: { } key } => "key:" + key,
+            { Kind: MemberRefKind.Entry } e when map is null => "entry:" + e.Id,
+            { Kind: MemberRefKind.Entry } e => map.Map(e.Id) is Guid mapped ? "entry:" + mapped : null,
+            _ => null,
+        };
+        static string? Key(DiffContext ctx, DefinitionMember m, bool whole)
+        {
+            TableMap? Map(TableMap map) => whole ? map : null;
+            var tokens = new List<string?>
+            {
+                Token(m.Layer, Map(ctx.Layers)), Token(m.Material, Map(ctx.Materials)), Token(m.Linetype, Map(ctx.Linetypes)),
+                Token(m.Style, null), Token(m.Pattern, null), Token(m.Font, null),
+            };
+            var groups = m.Groups.Select(g => Token(g, Map(ctx.Groups))).ToList();
+            string? nested = m.Nested is not Guid n ? "-" : whole ? ctx.Blocks.Map(n)?.ToString() : n.ToString();
+            if (tokens.Any(t => t is null) || groups.Any(g => g is null) || nested is null) return null;
+            return string.Join("\u001f", [m.Content, .. tokens!, string.Join(",", groups.Order(StringComparer.Ordinal)), nested]);
+        }
         var keysA = new List<string>(a.Count);
         foreach (var m in a)
         {
-            var groups = m.Groups.Select(g => Through(ctx.Groups, g)).ToList();
-            Guid? nested = m.Nested is Guid n ? ctx.Blocks.Map(n) : null;
-            if (Through(ctx.Layers, m.Layer) is not Guid layer || Through(ctx.Materials, m.Material) is not Guid material
-                || Through(ctx.Linetypes, m.Linetype) is not Guid linetype || groups.Any(g => g is null) || m.Nested is not null && nested is null)
-                return false;
-            keysA.Add(Key(m, layer, material, linetype, groups.Select(g => g!.Value), nested));
+            if (Key(ctx, m, whole: true) is not { } key) return false;
+            keysA.Add(key);
         }
-        var keysB = b.Select(m => Key(m, m.Layer, m.Material, m.Linetype, m.Groups, m.Nested)).ToList();
+        var keysB = new List<string>(b.Count);
+        foreach (var m in b)
+        {
+            if (Key(ctx, m, whole: false) is not { } key) return false;
+            keysB.Add(key);
+        }
         keysA.Sort(StringComparer.Ordinal);
         keysB.Sort(StringComparer.Ordinal);
         return keysA.SequenceEqual(keysB, StringComparer.Ordinal);

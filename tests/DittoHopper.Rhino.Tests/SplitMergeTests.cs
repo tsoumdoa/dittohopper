@@ -755,6 +755,66 @@ public sealed class SplitMergeTests(RhinoHost host, ITestOutputHelper output)
     });
 
     /// <summary>
+    /// Sol's review round 5, items 1 and 2: across grids, a member hatch's built-in pattern changed from Solid (-1) to
+    /// Hatch1 (-2), or a member's system linetype from Continuous (-1) to ByParent (-3), passed: each resolved to one
+    /// placeholder. Special indices are identities now, compared as themselves; and an index that resolves to nothing (a
+    /// material index past the table) can't be verified. The unedited part still passes.
+    /// </summary>
+    [RhinoFact]
+    public void ReviewSpecialAndUnresolvedMemberReferencesFailAcrossGrids() => host.Run(() =>
+    {
+        string folder = Folder("review-special-refs");
+        DModel Make(string name, double tolerance) => Read(folder, name, f =>
+        {
+            Model.Setup(f);
+            f.Settings.ModelAbsoluteTolerance = tolerance;
+            int layer = Model.Layer(f, "Blocks");
+            var hatch = Hatch.Create(new PolylineCurve([new Point3d(0, 0, 0), new Point3d(500, 0, 0), new Point3d(500, 500, 0), new Point3d(0, 500, 0), new Point3d(0, 0, 0)]),
+                -1, 0, 1, 0.001)[0];
+            var edge = new LineCurve(Point3d.Origin, new Point3d(500, 0, 0));
+            int plate = f.AllInstanceDefinitions.Add("Plate", "", Point3d.Origin, [hatch, edge], [Model.Attr(layer, "hatch"), Model.Attr(layer, "edge")]);
+            f.AllInstanceDefinitions.FindName("Plate")!.Id = Model.NameGuid("plate");
+            var attributes = Model.Attr(layer, "plate");
+            attributes.ObjectId = Model.NameGuid("plate-instance");
+            f.Objects.AddInstanceObject(plate, Transform.Identity, attributes);
+        });
+        var whole = Make("whole.3dm", 0.01);
+        var part = Make("part.3dm", 0.001);
+        Assert.False(RhinoDiff.Diff(whole.Snapshot, part.Snapshot).Header.HashGridsMatch);
+        Assert.True(Matched(whole, [part]).Result.Pass, "the unedited part passes");
+        DModel Edited(Func<ObjectEntry, ObjectEntry> edit)
+        {
+            var e = part.Edit();
+            var plate = e.Blocks.Single();
+            e.Blocks[0] = plate with { Members = [.. plate.Members.Select(edit)] };
+            return e.Build();
+        }
+        int wholePattern = ((Hatch)whole.Blocks.Single().Members.Select(m => m.Shared).OfType<Hatch>().Single()).PatternIndex;
+        var hatch1 = Edited(m =>
+        {
+            if (m.Shared is not Hatch h) return m;
+            var c = (Hatch)h.Duplicate();
+            c.PatternIndex = wholePattern == -2 ? -1 : -2; // another built-in pattern than the whole's
+            return new ObjectEntry(m.Id, c, m.Attributes);
+        });
+        Assert.False(Matched(whole, [hatch1]).Result.Pass, "another built-in hatch pattern");
+        ObjectEntry WithAttributes(ObjectEntry m, Action<ObjectAttributes> set)
+        {
+            if (m.Shared is not LineCurve) return m;
+            var a = m.Attributes;
+            set(a);
+            return new ObjectEntry(m.Id, m.Geometry, a);
+        }
+        int wholeLinetype = whole.Blocks.Single().Members.Single(m => m.Shared is LineCurve).SharedAttributes.LinetypeIndex;
+        var byParent = Edited(m => WithAttributes(m, a => a.LinetypeIndex = wholeLinetype == -3 ? -1 : -3));
+        Assert.False(Matched(whole, [byParent]).Result.Pass, "another system linetype");
+        var unresolved = Edited(m => WithAttributes(m, a => a.MaterialIndex = 99));
+        var t = Matched(whole, [unresolved]).Result;
+        Assert.False(t.Pass, "an unresolved material index");
+        Assert.Contains(t.Ambiguous, i => i.Detail!.Contains("can't verify block Plate", StringComparison.Ordinal));
+    });
+
+    /// <summary>
     /// Sol's review round 3, item 1: each definition's user dictionary holds its own GUID. Setting one definition's id aside
     /// by replacing its bytes everywhere made the two dictionaries look alike, and they merged. Only the id field the layout
     /// puts the id in is set aside now: the dictionaries differ, so the later one is renamed. Two definitions with the same

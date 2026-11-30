@@ -241,7 +241,7 @@ public sealed class TallyTests
         var part = w.Clone();
         part.Info = part.Info with { AbsoluteTolerance = 0.001, HashGrid = 0.001 };
 
-        static IReadOnlyList<DefinitionMember> Members(string content) => [new DefinitionMember(content, Guid.Empty, Guid.Empty, Guid.Empty, [], null, null, null)];
+        static IReadOnlyList<DefinitionMember> Members(string content) => [new DefinitionMember(content, MemberRef.Special(-1), MemberRef.Special(-1), MemberRef.Special(-1), [], null, null, null)];
         TallyResult With(Func<int?, Guid, string?>? keys) => Tally.Run(w.Build(), [new TallyInput("B", part.Build())],
             definitions: keys is null ? null : (k, id) => keys(k, id) is { } c ? Members(c) : null);
         var none = With(null);
@@ -280,10 +280,12 @@ public sealed class TallyTests
         var part = w.Clone();
         part.Info = part.Info with { AbsoluteTolerance = 0.001, HashGrid = 0.001 };
         var orphan = Guid.NewGuid();
+        static DefinitionMember Member(string content, Guid layer) =>
+            new(content, MemberRef.Entry(layer), MemberRef.Special(-1), MemberRef.Special(-1), [], null, null, null);
         TallyResult With(Guid leaf, Guid frame) => Tally.Run(w.Build(), [new TallyInput("B", part.Build())], definitions: (k, id) =>
             k is null
-                ? [new DefinitionMember("leaf", red, Guid.Empty, Guid.Empty, [], null, null, null), new DefinitionMember("frame", blue, Guid.Empty, Guid.Empty, [], null, null, null)]
-                : [new DefinitionMember("leaf", leaf, Guid.Empty, Guid.Empty, [], null, null, null), new DefinitionMember("frame", frame, Guid.Empty, Guid.Empty, [], null, null, null)]);
+                ? [Member("leaf", red), Member("frame", blue)]
+                : [Member("leaf", leaf), Member("frame", frame)]);
         Assert.True(With(red, blue).Pass);
         var swapped = With(blue, red);
         Assert.False(swapped.Pass);
@@ -306,10 +308,11 @@ public sealed class TallyTests
             var body = content.SelectMany(c => c).ToArray();
             return [.. BitConverter.GetBytes(tcode), .. BitConverter.GetBytes((long)body.Length), .. body];
         }
-        byte[] Definition(uint inner = ArchiveNormaliser.AnonymousChunk, uint attributes = ArchiveNormaliser.AttributesChunk, int version = 1)
+        byte[] Definition(uint inner = ArchiveNormaliser.AnonymousChunk, uint attributes = ArchiveNormaliser.AttributesChunk, int version = 1,
+            int innerMinor = 0, int attributesMinor = 0)
         {
-            var attributesChunk = Chunk(attributes, Int(version), Int(0), [0, 1], own.ToByteArray(), [5, 0, 0, 0], new byte[4]);
-            var innerChunk = Chunk(inner, Int(1), Int(0), attributesChunk, Int(0), new byte[4]);
+            var attributesChunk = Chunk(attributes, Int(version), Int(attributesMinor), [0, 1], own.ToByteArray(), [5, 0, 0, 0], new byte[4]);
+            var innerChunk = Chunk(inner, Int(1), Int(innerMinor), attributesChunk, Int(0), new byte[4]);
             var data = Chunk(ArchiveNormaliser.ClassData, innerChunk, new byte[4]);
             var id = Chunk(ArchiveNormaliser.ClassId, Guid.NewGuid().ToByteArray(), new byte[4]);
             return Chunk(ArchiveNormaliser.ClassChunk, id, data);
@@ -320,7 +323,39 @@ public sealed class TallyTests
         Assert.False(ArchiveNormaliser.OwnIdField(Definition(attributes: 0x40008004), own, out _, out _)); // Sol's changed chunk type
         Assert.False(ArchiveNormaliser.OwnIdField(Definition(inner: 0x40008001), own, out _, out _));
         Assert.False(ArchiveNormaliser.OwnIdField(Definition(version: 2), own, out _, out _));
+        // Sol's round 5, item 3: version 1.99 isn't 1.0; the exact measured pairs only.
+        Assert.False(ArchiveNormaliser.OwnIdField(Definition(innerMinor: 99), own, out _, out _));
+        Assert.False(ArchiveNormaliser.OwnIdField(Definition(attributesMinor: 99), own, out _, out _));
         Assert.Null(ArchiveNormaliser.NormaliseDefinition(Definition(attributes: 0x40008004), [], own));
+    }
+
+    /// <summary>
+    /// Sol's review round 5, items 1 and 2: a built-in hatch pattern (Solid, -1) against another (Hatch1, -2), and a system
+    /// linetype (Continuous, -1) against another (ByParent, -3), each resolved to one placeholder and passed. A special
+    /// index is an identity of its own now, compared as itself; an index that resolves to nothing, on either side, can't be
+    /// verified; nothing resolves to a shared placeholder.
+    /// </summary>
+    [Fact]
+    public void SpecialAndUnresolvedReferencesAreNeverAlike()
+    {
+        var w = new SnapshotBuilder();
+        var layer = w.Layer("Blocks");
+        var door = w.Block("Door", 1);
+        w.Instance(layer, door);
+        var part = w.Clone();
+        part.Info = part.Info with { AbsoluteTolerance = 0.001, HashGrid = 0.001 };
+        static DefinitionMember Member(MemberRef linetype, MemberRef? pattern = null, MemberRef? material = null) =>
+            new("hatch", MemberRef.Special(-1), material ?? MemberRef.Special(-1), linetype, [], null, null, pattern);
+        bool Passes(DefinitionMember whole, DefinitionMember inPart) =>
+            Tally.Run(w.Build(), [new TallyInput("B", part.Build())], definitions: (k, _) => [k is null ? whole : inPart]).Pass;
+
+        Assert.True(Passes(Member(MemberRef.Special(-1), MemberRef.Special(-1)), Member(MemberRef.Special(-1), MemberRef.Special(-1))));
+        Assert.False(Passes(Member(MemberRef.Special(-1), MemberRef.Special(-1)), Member(MemberRef.Special(-1), MemberRef.Special(-2)))); // Solid vs Hatch1
+        Assert.False(Passes(Member(MemberRef.Special(-1)), Member(MemberRef.Special(-3)))); // Continuous vs ByParent
+        Assert.False(Passes(Member(MemberRef.Special(-1)), Member(MemberRef.Entry(Guid.NewGuid())))); // a special index vs an entry
+        // Unresolved on one side, or on both alike: never verified.
+        Assert.False(Passes(Member(MemberRef.Special(-1), material: MemberRef.Special(-1)), Member(MemberRef.Special(-1), material: MemberRef.Unresolved(7))));
+        Assert.False(Passes(Member(MemberRef.Special(-1), material: MemberRef.Unresolved(7)), Member(MemberRef.Special(-1), material: MemberRef.Unresolved(7))));
     }
 
     /// <summary>A GUID pairing whose geometry is exactly another object's is ambiguous, not a change.</summary>
