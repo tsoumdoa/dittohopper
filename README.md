@@ -98,7 +98,7 @@ document.
 | Model Diff | A, B, Settings, Scope, Gate | Result, Changes, Focus, Pass | Diffs A (before) against B (after) and is the review panel (above). A and B: Models or `.3dm` paths; B empty is the open document, live |
 | Diff Filter | Result, Kind, Layers | Objects, Info, Events | Changed objects by kind (`added`, `removed`, `modified`, `placement`/`moved`, `layer`, `color`, `needs look`, `review`, a detector such as `tiny-nudge`…) and layer, in the Rhino document's units; Info says what changed, what didn't and how each was matched; Events lists the table events |
 | Diff Preview | Result, Ghost A | | Draws the diff: added green, removed red, modified amber, unchanged grey, blue where only a layer, block, material or linetype the object uses changed |
-| Write Model | Model, Path, Settings, Scope, Gate, Run, Backup, Version | Result, Paths, Written | Writes each Model to a `.3dm` file; its body is the review of each write (below) |
+| Write Model | Model, Path, Settings, Scope, Gate, Backup, Version | Result, Paths, Written | Writes each Model to a `.3dm` file; its body is the review of each write (below) |
 | Stamp IDs | Objects, Key, Run | Objects | Writes a `diff:uid` into objects that lack one, once per press of a Button on Run. The only component that changes the model |
 
 Snapshot (v2) is obsolete: it is off the tab, but v2 definitions that use it still open and solve, and it now outputs
@@ -132,8 +132,7 @@ nothing reaches disk until you ask:
 
    Click a file's row (or **Open panel…**) to see its full review, as in Model Diff, with A the file on
    disk and B the Model; **‹ Files** goes back.
-3. Press **Write** in the body, or press a Button on **Run** (each press writes once; holding Run True
-   doesn't write again). The write happens once every solution has finished, never during one, and only
+3. Click **Write** in the body: the only way a file is written (each click writes once). The write happens once every solution has finished, never during one, and only
    if nothing changed since you asked: the plan you saw, the component and its inputs, and the open
    document it reviewed. A write that can't run within 10 seconds (Rhino kept busy) is dropped, never
    run late; the bar says why.
@@ -163,11 +162,9 @@ delete. A file another write still holds (in another session, say) is left where
 - a file with a Rhino lock file beside it;
 - a file another program holds.
 
-With a **Gate**, a file that fails it stops the whole write. Writes happen only when you press **Write** or
-**Run** goes True (once per press); there is no automatic write (Write on every change was removed in
-0.3.0-beta.1; a definition saved with it on opens with a remark and writes nothing by itself). Undo or Redo setting a
-connected toggle True isn't a press: nothing is written. Five writes of one file within a minute by Run pause Run for
-that file until you press Write (however long you wait).
+With a **Gate**, a file that fails it stops the whole write. Writes happen only when you click **Write**: there is
+no Run input and no automatic write (both were removed in 0.3.0-beta.1; a definition saved with either opens with a
+remark and writes nothing by itself).
 
 Some data can't be carried, and the body says so on each file it affects, before you press Write:
 

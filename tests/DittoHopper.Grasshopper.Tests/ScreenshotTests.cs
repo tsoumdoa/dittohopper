@@ -185,7 +185,7 @@ public sealed class ScreenshotTests(RhinoHost host, ITestOutputHelper output)
         var write = Gh.Add<WriteModelComponent>(doc);
         Gh.Wire(open.Params.Output[0], write.Params.Input[0]);
         Gh.Set(write.Params.Input[1], new GH_String("issue/tower.3dm"));
-        Gh.Set(write.Params.Input[6], new GH_Boolean(true));
+        Gh.Set(write.Params.Input[5], new GH_Boolean(true));
         Place(open, 40, 90);
         Place(write, 300, 40);
         Gh.Solve(doc);
@@ -241,7 +241,7 @@ public sealed class ScreenshotTests(RhinoHost host, ITestOutputHelper output)
         Gh.Wire(second.Params.Output[0], write.Params.Input[0]);
         Gh.Wire(third.Params.Output[0], write.Params.Input[0]);
         Gh.Set(write.Params.Input[1], new GH_String("issue/{Name}.3dm"));
-        Gh.Set(write.Params.Input[6], new GH_Boolean(false));
+        Gh.Set(write.Params.Input[5], new GH_Boolean(false));
         File.Copy(pair.B, Path.Combine(issue, "A.3dm"), overwrite: true);
         Place(second, 40, 150);
         Place(third, 40, 210);

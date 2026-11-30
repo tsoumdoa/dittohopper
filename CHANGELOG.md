@@ -120,8 +120,7 @@
     - A file that changed on disk since the review, is open in Rhino, has a lock file beside it, or is held by another
       program is not written.
     - Writes happen on Rhino's UI thread once every solution has ended, nested ones included, and only for the plan
-      the click saw. Run writes once per press, five writes a minute per file at most. (Write on every change was
-      built and then removed before release: see round 11.)
+      the click saw. (Run and Write on every change were built and then removed before release: see rounds 11 and 13.)
     - A live document's Model is checked again just before writing, settings included.
     - Path templates take `{File}`, `{Name}` and `{Index}`. A token value that isn't one file name, and a partly
       qualified path, are errors. Paths are compared canonically (8.3 names, links, case).
@@ -207,6 +206,9 @@
   - Sol's twelfth review (round 12): a solution started by Undo or Redo never fires Run (a connected toggle restored
     to True isn't a press; its value is the next edge's baseline); Run's five-a-minute pause is latched until a press
     of Write for the file, which clears it and its history.
+  - Sol's thirteenth review (round 13): **the Run input is removed from v3a** (coordinator decision): a file is
+    written only by a click on Write. Run's loop guard and the Undo/Redo suppression went with it. A definition saved
+    with a Run input loads without error (Backup and Version keep their values), ignores it, and says so.
   - Limits found in RhinoCommon 8 (see design.md, "v3a as built"), each listed on the file it affects before Write:
     - `File3dm.AllViews` shares one table with `AllNamedViews` and, read first, empties both, so model views aren't
       carried and a file on disk is marked "not checked" for them; named views are carried.

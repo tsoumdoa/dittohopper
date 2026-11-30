@@ -6,7 +6,7 @@ namespace DittoHopper.Core.Tests;
 
 /// <summary>
 /// v3a's Rhino-free parts: the path template's tokens, path sanitising and collisions, the per-file plan (new, no change,
-/// changed, blocked), the exact fingerprint's ordering, name-based ids, and Run's loop guard.
+/// changed, blocked), the exact fingerprint's ordering, name-based ids, and the plan's verdicts.
 /// </summary>
 public sealed class AuthoringTests
 {
@@ -585,28 +585,5 @@ public sealed class AuthoringTests
         Assert.Equal('5', id.ToString()[14]);
         Assert.NotEqual(NameUuid.From("ab", "c"), NameUuid.From("a", "bc"));
         Assert.NotEqual(NameUuid.From((string?)null), NameUuid.From(""));
-    }
-
-    // ---- Run's loop guard ----
-
-    [Fact]
-    public void FiveRunWritesOfOneTargetWithinAMinuteAreTheLimit()
-    {
-        var runs = new RunLimit();
-        long t = 0;
-        for (int i = 0; i < RunLimit.Limit; i++, t += 1000)
-        {
-            Assert.True(runs.Allows("a.3dm", t));
-            runs.Wrote("A.3DM", t); // (names compared as Windows does)
-        }
-        Assert.False(runs.Allows("a.3dm", t));
-        Assert.True(runs.Allows("b.3dm", t));
-        // Round 12 (Sol's probe 1): the pause is latched: time passing never lifts it.
-        Assert.False(runs.Allows("a.3dm", t + 10 * RunLimit.WindowMs));
-        Assert.True(runs.Paused("a.3dm"));
-        // Sol's probe 2: a press of Write for it does, history and all.
-        runs.Clear("a.3dm");
-        Assert.False(runs.Paused("a.3dm"));
-        for (int i = 0; i < RunLimit.Limit; i++) Assert.True(runs.Allows("a.3dm", t + 10 * RunLimit.WindowMs + i), $"run {i}");
     }
 }

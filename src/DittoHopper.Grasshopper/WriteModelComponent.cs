@@ -16,9 +16,10 @@ namespace DittoHopper.Grasshopper;
 /// <summary>
 /// Write Model: writes each Model to its .3dm file, and its body is the review of each write. Per file it diffs the file
 /// on disk (A) against the Model (B) and shows what the write will change: a new file, no change (skipped), or the
-/// review's counts. A file's row expands into the full review panel. Nothing reaches disk until Write is pressed or Run
-/// goes True, and never during a solution: the write happens on Rhino's UI thread after the solution ends (see
-/// docs/design.md, Evaluation order for writes). There is no automatic write: Write on every change was removed from v3a.
+/// review's counts. A file's row expands into the full review panel. Nothing reaches disk until the Write button is
+/// clicked, and never during a solution: the write happens on Rhino's UI thread after the solution ends (see
+/// docs/design.md, Evaluation order for writes). Nothing else writes: Write on every change and the Run input were
+/// removed from v3a.
 /// <para>
 /// Skipping is decided by the exact fingerprint (<see cref="ModelFingerprint"/>), never by the tolerant review. A write
 /// writes every temp file first and then swaps them in (<see cref="ModelWrite"/>); a file that changed on disk since the
@@ -53,7 +54,7 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
         : base("Write Model", "Write",
             "Writes each Model to a .3dm file, and its body shows what each write will change against the file on disk: a new " +
             "file, no change (skipped, never rewritten), or the review's counts; click a file to open its full review. Nothing is " +
-            "written until you press Write in the body or Run goes True. Writes go " +
+            "written until you click Write in the body. Writes go " +
             "through a temp file and a swap, after the solution ends.",
             WritePanel)
     {
@@ -82,8 +83,6 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
             "Layers that must not change: if any file's review fails the gate, nothing is written (an issue set is all or nothing). " +
             LayerPatterns.Help.Replace("Empty: every layer.", "Empty: no gate."), GH_ParamAccess.list);
         p[4].Optional = true;
-        p.AddBooleanParameter("Run", "Run",
-            "True (a Button) writes the plan of that solution once it ends, if Write Model had no error in it.", GH_ParamAccess.item, false);
         p.AddBooleanParameter("Backup", "Backup", "True keeps the replaced file as name.bak.3dm (one generation). A write isn't on any undo stack.", GH_ParamAccess.item, false);
         p.AddIntegerParameter("Version", "Version", "The .3dm version to write: 8 (the default) or 7.", GH_ParamAccess.item, 8);
     }
@@ -106,13 +105,13 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
     /// <summary>The expanded file's chips, tab and focus: saved with the component.</summary>
     public PanelState State { get; } = new();
 
-    /// <summary>Run's loop guard: five Run writes of one file within a minute, and Run waits.</summary>
-    private readonly RunLimit runs = new();
-
-    /// <summary>A definition saved before Write on every change was removed asked for it (or held its exclusions): ignored, with a remark.</summary>
+    /// <summary>
+    /// A definition saved by an earlier v3a head asked for a write this version doesn't make: Write on every change on, its
+    /// exclusions, or a Run input. Ignored (nothing is written by it), with a remark.
+    /// </summary>
     internal bool LegacyAutoIgnored { get; private set; }
 
-    public const string LegacyAutoNote = "Write on every change was removed in 0.3.0-beta.1; use Write or Run.";
+    public const string LegacyAutoNote = "Write on every change and Run were removed in 0.3.0-beta.1; use the Write button.";
 
     /// <summary>The disk reads this component makes; <see cref="SnapshotSource.Taken"/> counts them.</summary>
     public SnapshotSource Disk => disk;
@@ -232,19 +231,14 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
 
     // ---- Solving: plan only. Nothing is written here. ----
 
-    private bool fromOwnRefresh, solveFromOwnRefresh, refreshPending, runRequested, runErrored, followUp, followUpExpired, fromFollowUp;
+    private bool refreshPending, followUp, followUpExpired, fromFollowUp;
     private string? pendingClick;
-    private bool? lastRun;
-    private string? runWarning;
 
     protected override void BeforeSolveInstance()
     {
         Message = null;
-        solveFromOwnRefresh = fromOwnRefresh;
-        fromOwnRefresh = false;
         fromFollowUp = followUpExpired;
         followUpExpired = false;
-        runRequested = false;
         disk.Begin();
         base.BeforeSolveInstance();
     }
@@ -252,7 +246,6 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
     protected override void AfterSolveInstance()
     {
         disk.End();
-        runErrored = RuntimeMessageLevel == GH_RuntimeMessageLevel.Error;
         // A target that changed during this solution, before it was read: one follow-up plans again (never chained).
         if (disk.StaleRead && !fromFollowUp && !followUp && OnPingDocument() is { } doc)
         {
@@ -299,21 +292,10 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
         var gate = new LayerPatterns(Texts(da, 4));
         hasGate = gate.Text.Count > 0;
         gateKey = string.Join("\n", gate.Text.Select(t => $"{t.Length}:{t}"));
-        bool run = false;
-        da.GetData(5, ref run);
-        // Run is edge-triggered: each False → True press is consumed once, after the solution ends (and only if this solve has
-        // no error). The first solve takes Run as it finds it (a toggle saved True doesn't write on open), and a solution this
-        // component's own write started never runs it, so holding Run True can't loop.
-        // Nor does a solution an Undo or Redo started (round 12): Grasshopper restoring a toggle to True isn't a press. The
-        // value it restores becomes the baseline, so the next real False → True press writes.
-        runRequested = run && lastRun == false && !solveFromOwnRefresh && !undoSolution;
-        if (run && lastRun == false && undoSolution) runRestoredByUndo = true;
-        lastRun = run;
-        da.GetData(6, ref backup);
+        da.GetData(5, ref backup);
         int v = 8;
-        da.GetData(7, ref v);
+        da.GetData(6, ref v);
         Summary = new([], false, hasGate);
-        if (runWarning is { } warning) AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, warning);
 
         var models = new List<Model>();
         foreach (var goo in goos)
@@ -598,42 +580,18 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
             pendingClick = PlanKey;
             return;
         }
-        Post(PlanKey, null, Cause.Click);
+        Post(PlanKey, null);
     }
 
     /// <summary>A click waiting for the solution in progress to end.</summary>
     public bool ClickPending => pendingClick is not null;
 
-    private enum Cause { Click, Run }
-
-    /// <summary>The next solution is one an Undo or Redo started: Run doesn't act on it (round 12).</summary>
-    private bool undoSolution, runRestoredByUndo;
-
-    /// <summary>
-    /// An Undo or Redo in this definition (raised before the solution it starts, measured): that solution never acts on
-    /// Run, and a write already asked for is dropped (the generation moves), as for any edit.
-    /// </summary>
-    protected override void UndoneOrRedone(GH_Document document)
-    {
-        undoSolution = true;
-        generation++;
-    }
-
     /// <summary>
     /// The end of a solution of this component's definition. Nothing is written here (an outer definition may still be
-    /// solving): a click or a Run press is posted with the plan it saw, and checked again when it runs.
+    /// solving): a click made during the solution is posted with the plan it saw, and checked again when it runs.
     /// </summary>
     protected override void SolutionEnded(GH_Document document)
     {
-        undoSolution = false; // (only the one solution an Undo or Redo started)
-        if (runRestoredByUndo)
-        {
-            runRestoredByUndo = false;
-            Say("Run was set True by Undo or Redo, which isn't a press: nothing was written. Set Run False and True again to write.");
-        }
-        solveFromOwnRefresh = false;
-        bool run = runRequested;
-        runRequested = false;
         if (Locked || document.Context is GH_DocumentContext.Unloaded or GH_DocumentContext.Close)
         {
             pendingClick = null;
@@ -643,14 +601,7 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
         {
             pendingClick = null;
             if (click != PlanKey) Say("The review changed: check it and press Write again.");
-            else Post(click, null, Cause.Click);
-            return;
-        }
-        if (run)
-        {
-            if (runErrored) Say("Run was True, but Write Model had an error in that solution: nothing was written.");
-            else Post(PlanKey, null, Cause.Run);
-            return;
+            else Post(click, null);
         }
     }
 
@@ -659,7 +610,7 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
     /// expiry, input change, edit or removal since moves it), the plan seen, and the live document a blank-path Open Model
     /// read with the active-document switch count then. It runs only if all of them still hold.
     /// </summary>
-    private sealed record WriteRequest(GH_Document Document, long Generation, string Key, IReadOnlyList<string>? Only, Cause Cause,
+    private sealed record WriteRequest(GH_Document Document, long Generation, string Key, IReadOnlyList<string>? Only,
         IReadOnlyList<uint> LiveDocuments, long ActiveEpoch);
 
     /// <summary>Moves on every expiry, input change, edit, removal and unload: a write asked for before it is dropped.</summary>
@@ -672,12 +623,12 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
     }
 
     /// <summary>Posts a write of the plan <paramref name="key"/> (only <paramref name="only"/>'s paths, when given) to the UI queue.</summary>
-    private void Post(string key, IReadOnlyList<string>? only, Cause cause)
+    private void Post(string key, IReadOnlyList<string>? only)
     {
         if (OnPingDocument() is not { } doc) return;
         PostedWrites++;
         var live = Files.Select(f => f.Model.LiveSource?.Document).OfType<uint>().Distinct().ToList();
-        var request = new WriteRequest(doc, generation, key, only, cause, live, UiQueue.ActiveDocumentEpoch);
+        var request = new WriteRequest(doc, generation, key, only, live, UiQueue.ActiveDocumentEpoch);
         UiQueue.Post(() => Commit(request), why =>
         {
             Say($"The write was dropped: {why}. Check the review and press Write again.");
@@ -715,7 +666,7 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
     /// Writes the plan shown, if it is still the one <paramref name="key"/> names and Write can act: each target is checked
     /// again before and after staging and just before its swap, and the result is per file. Then this component expires
     /// and asks for one solution after the file debounce; that solution's plan should say no change for every file
-    /// written. Run writes count towards the five-a-minute limit per file.
+    /// written.
     /// </summary>
     private void Commit(WriteRequest request)
     {
@@ -724,7 +675,7 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
             if (ReferenceEquals(OnPingDocument(), request.Document)) Say($"The write was dropped: {stale}. Check the review and press Write again.");
             return;
         }
-        var (key, only, cause) = (request.Key, request.Only, request.Cause);
+        var (key, only) = (request.Key, request.Only);
         if (OnPingDocument() is not { } doc || Locked || doc.SolutionState == GH_ProcessStep.Process) return; // never during a solution
         if (key != PlanKey)
         {
@@ -737,13 +688,6 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
             return;
         }
         var entries = only is null ? Files : [.. Files.Where(f => only.Contains(f.Path, StringComparer.OrdinalIgnoreCase))];
-        if (cause == Cause.Click)
-        {
-            // A press of Write is never limited, and lifts Run's pause on the files it covers (round 12): Run writes them
-            // again from now on, its count started afresh.
-            runWarning = null;
-            foreach (var e in entries) runs.Clear(e.Path);
-        }
         // A live document's Model that changed since this review (its objects and tables, or a setting the writer writes)
         // is stale now, even if it wasn't when the plan was made.
         var recaptured = new Dictionary<uint, string>(); // each live document captured and fingerprinted once for this commit
@@ -764,15 +708,6 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
             Say("Every file is up to date: nothing to write.");
             return;
         }
-        long now = SnapshotSource.Clock();
-        if (cause == Cause.Run && targets.FirstOrDefault(t => !runs.Allows(t.Path, now)) is { } busy)
-        {
-            runWarning = $"{System.IO.Path.GetFileName(busy.Path)} was written {RunLimit.Limit} times within a minute by Run, " +
-                "so Run doesn't write it until you press Write: look for a loop first.";
-            Say(runWarning);
-            ExpireSolution(false);
-            return;
-        }
         var results = ModelWrite.WriteAll([.. targets.Select(t => new WriteJob(t.Model, t.Path, t.Plan.Facts.Disk))], backup, version,
             planned: Files.Select(f => f.Path));
         WriteRuns++;
@@ -786,7 +721,6 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
                 outcomes[r.Path] = $"{r.Message} at {at}";
                 written.Add(r.Path);
                 failureKeys.Remove(r.Path);
-                if (cause == Cause.Run) runs.Wrote(r.Path, now);
                 verify.Add(r.Path);
                 FilesWritten++;
             }
@@ -806,8 +740,6 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
             {
                 refreshPending = false;
                 if (!ReferenceEquals(OnPingDocument(), scheduled) || Locked) return;
-                // The solution this starts never runs Run: follow-ups never chain.
-                fromOwnRefresh = true;
                 ExpireSolution(false);
             });
         }
@@ -824,7 +756,6 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
     {
         if (index < 0 || index >= Files.Count || Files[index].Leftover is not { CanCleanUp: true }) return;
         Say(ModelWrite.CleanUp(Files[index].Path));
-        fromOwnRefresh = true; // the review after a clean up never writes: Run doesn't act on it
         ExpireSolution(true);
     }
 
@@ -936,8 +867,7 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
     protected override void DocumentMoved()
     {
         pendingClick = null;
-        runRequested = refreshPending = fromOwnRefresh = followUp = followUpExpired = fromFollowUp = false;
-        lastRun = null;
+        refreshPending = followUp = followUpExpired = fromFollowUp = false;
         disk.Moved();
     }
 
@@ -993,7 +923,28 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
         {
             expandedPath = null;
         }
+        // Saved by an earlier v3a head with the Run input (round 13: removed): inputs Model … Gate, Run, Backup, Version.
+        // Grasshopper reads inputs by index, so its chunk would land on Backup (and Backup's on Version): those inputs are
+        // read again from the chunks that are theirs, and the Run input is ignored (nothing reads it), with a remark.
+        int run = LegacyRunInput(reader);
+        if (run >= 0) LegacyAutoIgnored = true;
         Attributes?.ExpireLayout();
-        return base.Read(reader);
+        bool read = base.Read(reader);
+        if (run >= 0)
+            for (int i = run; i < Params.Input.Count; i++)
+                if (reader.FindChunk("param_input", i + 1) is { } own)
+                {
+                    Params.Input[i].RemoveAllSources();
+                    read &= Params.Input[i].Read(own);
+                }
+        return read;
+    }
+
+    /// <summary>The index of a saved Run input (an earlier v3a head's), or -1.</summary>
+    private static int LegacyRunInput(GH_IReader reader)
+    {
+        for (int i = 0; reader.ChunkExists("param_input", i); i++)
+            if (reader.FindChunk("param_input", i) is { } input && input.ItemExists("Name") && input.GetString("Name") == "Run") return i;
+        return -1;
     }
 }

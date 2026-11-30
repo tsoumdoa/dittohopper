@@ -164,9 +164,6 @@ public sealed class WriteModelTests(RhinoHost host, ITestOutputHelper output)
         int runs = d.Write.WriteRuns;
 
         d.Write.ClickWrite(); Gh.Idle();
-        Gh.Set(d.Write.Params.Input[5], new GH_Boolean(true)); // Run True as well
-        Gh.Solve(d.Doc);
-        Gh.Set(d.Write.Params.Input[5], new GH_Boolean(false));
         Gh.Solve(d.Doc);
         Assert.Equal(runs, d.Write.WriteRuns);
         Assert.Equal(before.Bytes, File.ReadAllBytes(target));
@@ -297,25 +294,13 @@ public sealed class WriteModelTests(RhinoHost host, ITestOutputHelper output)
         Gh.Solve(d.Doc);
         Assert.Equal(FileStatus.New, Status(d.Write));
 
-        // Run True: written after that solution, and only then.
-        var probe = new Clicker { Target = other };
-        probe.CreateAttributes();
-        d.Doc.AddObject(probe, false);
-        Gh.Set(d.Write.Params.Input[5], new GH_Boolean(true));
-        Gh.Solve(d.Doc);
-        Assert.True(File.Exists(other));
-        Assert.Equal(2, d.Write.FilesWritten);
-        Gh.Set(d.Write.Params.Input[5], new GH_Boolean(false));
-        Gh.Solve(d.Doc);
-        Assert.Equal(2, d.Write.FilesWritten);
-
-        // Run True in a solution with an error writes nothing.
-        Gh.Set(d.Write.Params.Input[7], new GH_Integer(6));
-        Gh.Set(d.Write.Params.Input[5], new GH_Boolean(true));
+        // A click in a solution with an error writes nothing.
+        Gh.Set(d.Write.Params.Input[6], new GH_Integer(6));
         Gh.Solve(d.Doc);
         Assert.Contains("Version must be 8 or 7", Gh.Errors(d.Write));
-        Assert.Equal(2, d.Write.FilesWritten);
-        Assert.Contains("Run was True, but Write Model had an error", d.Write.Status);
+        d.Write.ClickWrite();
+        Gh.Idle();
+        Assert.Equal(1, d.Write.FilesWritten);
     });
 
     [RhinoFact]
@@ -361,8 +346,8 @@ public sealed class WriteModelTests(RhinoHost host, ITestOutputHelper output)
         using var d = Build(folder, source, target);
         Assert.Contains(d.Write.Files[0].Plan.Notes, n => n.Contains("file on disk is version 7; writing 8"));
         // Backup, Version 7.
-        Gh.Set(d.Write.Params.Input[6], new GH_Boolean(true));
-        Gh.Set(d.Write.Params.Input[7], new GH_Integer(7));
+        Gh.Set(d.Write.Params.Input[5], new GH_Boolean(true));
+        Gh.Set(d.Write.Params.Input[6], new GH_Integer(7));
         Gh.Solve(d.Doc);
         Assert.DoesNotContain(d.Write.Files[0].Plan.Notes, n => n.Contains("version 7"));
         var before = File.ReadAllBytes(target);

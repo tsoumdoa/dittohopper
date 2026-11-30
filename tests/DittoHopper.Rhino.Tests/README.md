@@ -115,7 +115,7 @@ user text, document user text, a named construction plane, notes and an earth an
 - a file changed on disk after the review not overwritten;
 - a failed temp file leaving every target alone;
 - a v2 definition with a Snapshot (and its Layers) opening and solving;
-- no write during a solution: a click queued and dropped when the plan changed, and Run.
+- no write during a solution: a click queued and dropped when the plan changed.
 
 It also checks:
 
@@ -181,7 +181,7 @@ and a rolled-back reservation named where it is (at the target) even when no han
 folder handle outliving a rollback that throws. Round 11: Clean up leaving the staging file and original an active
 write holds ("in use by another write"), and resolving them once it lets go.
 
-`WriteSafetyGhTests` (Grasshopper): no write inside an outer solution; Run held True writing once per press; a live
+`WriteSafetyGhTests` (Grasshopper): no write inside an outer solution (a click made during it); a live
 Model whose carried settings changed not written; the obsolete Snapshot keeping v2's projection (with a rename of an
 unused block); what a write would remove from the file on disk listed; a `\\localhost\C$` alias of a file being the
 same file (and `\\?\` rejected); a queued write dropped when an input, the component, its definition or the active
@@ -194,13 +194,15 @@ with Clean up; a filtered live Model written unless its source changed; a live S
 one recapture of a live document per write. Round 11 (Write on every change removed, and with it rounds 6 to 10's
 auto-write tests): a definition saved with "Auto" True, or with a legacy "ManualOnly", reading without error,
 writing nothing, and saying so in one remark (hand-built chunks, each against a control; round 12: the copy
-reconnected to a source, able to write, with nothing queued). Round 12: a connected toggle set True by Undo and by Redo
-writing nothing (a real press after it writing), and Run's pause outlasting the clock until a press of Write.
+reconnected to a source, able to write, with nothing queued). Round 13 (the Run input removed, and with it its tests):
+a definition saved with a Run input wired to a True toggle loading without error, Backup and Version keeping their
+values, nothing written, the button still writing; and nothing but a click on Write writing, through many solutions,
+undo and redo, a reload and pastes.
 
 `AuthoringTests` (Core, always run) covers the token parser, rejected token values, partly qualified and extended
 paths, aliases (an administrative share included) and collisions, the plan and its quiet-change wording, the
 fingerprint's ordering and immutability, the archive normaliser (copy counts, opaque payloads, member lists),
-`NameUuid` and Run's loop guard.
+`NameUuid` and the plan's verdicts.
 
 `ScreenshotTests.CaptureWriteModelOnTheCanvas` draws Write Model's body: a new file, a file with changes and its
 expanded review, a refused overwrite (changed on disk), an unchanged file (skipped), three files from one template,
