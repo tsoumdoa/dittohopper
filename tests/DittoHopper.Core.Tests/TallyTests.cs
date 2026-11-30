@@ -140,22 +140,29 @@ public sealed class TallyTests
     };
 
     /// <summary>
-    /// Sol's review, item 1: an object moved to another layer that already exists is a change. v3b's first head let the
-    /// membership vote re-map the part's layer onto the object's old one, and the tally passed. Without provenance and
-    /// with it, it is changed.
+    /// Sol's review, item 1: objects moved to another layer that already exists are changed. The whole has o on S and f on
+    /// F; the first part has o moved onto F (S still there, now empty), the second has f. v3b's first head let a membership
+    /// vote re-map the part's F onto the whole's S (all F's objects came from S), and the tally passed. Without provenance
+    /// and with it, o is changed.
     /// </summary>
     [Fact]
     public void AnObjectMovedToAnExistingLayerIsChanged()
     {
-        var (w, s, f, structure, facade) = Building();
-        var moved = s.On(structure)[0];
-        s.Layers.Add(w.Layers.Single(l => l.Id == facade));
-        s.Move([moved], facade);
-        foreach (var t in new[] { Run(w, null, s, f), Tally.Run(w.Build(), [new TallyInput("s", s.Build()) { Provenance = Identity("split", s) }, new TallyInput("f", f.Build()) { Provenance = Identity("split", f) }]) })
+        var w = new SnapshotBuilder();
+        var s = w.Layer("S");
+        var f = w.Layer("F");
+        var o = w.Object(s);
+        var other = w.Object(f);
+        var one = w.Clone();
+        one.RemoveObject(other);
+        one.Move([o], f);
+        var two = w.Clone(0x2000);
+        two.RemoveObject(o);
+        foreach (var t in new[] { Run(w, null, one, two), Tally.Run(w.Build(), [new TallyInput("one", one.Build()) { Provenance = Identity("split", one) }, new TallyInput("two", two.Build()) { Provenance = Identity("split", two) }]) })
         {
             Assert.False(t.Pass);
             var item = Assert.Single(t.Changed);
-            Assert.Equal(moved, item.Whole);
+            Assert.Equal(o, item.Whole);
             Assert.Equal(PropertyKind.Layer, item.Change!.Change!.Property);
         }
     }

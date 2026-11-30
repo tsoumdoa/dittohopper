@@ -558,8 +558,9 @@ public sealed class SplitMergeTests(RhinoHost host, ITestOutputHelper output)
     }
 
     /// <summary>
-    /// Item 1, with provenance: a Split part whose object moved to another layer the part already has is changed, not passed
-    /// (v3b's first head let a membership vote re-map the part's layer onto the object's old one).
+    /// Item 1, with provenance: a Split part whose slabs all moved to another layer the part already has (L00::Structure,
+    /// their parent, empty) is changed, not passed: v3b's first head let a membership vote re-map that layer onto Slabs,
+    /// since every object on it came from there.
     /// </summary>
     [RhinoFact]
     public void ReviewAMoveToAnExistingLayerFailsTheTally() => host.Run(() =>
@@ -568,19 +569,24 @@ public sealed class SplitMergeTests(RhinoHost host, ITestOutputHelper output)
         var parts = ModelSplit.Split(whole, Rule("A")).Models.ToList();
         var l00 = parts.Single(p => p.Name == "L00");
         var paths = ModelFilter.Paths(l00);
-        int walls = l00.Layers.Single(l => paths[l.Index] == "L00::Walls").Index;
-        var column = l00.Objects.First(o => paths[o.SharedAttributes.LayerIndex] == "L00::Structure::Columns");
+        int structure = l00.Layers.Single(l => paths[l.Index] == "L00::Structure").Index;
+        var slabs = l00.Objects.Where(o => paths[o.SharedAttributes.LayerIndex] == "L00::Structure::Slabs").ToList();
+        Assert.Equal(4, slabs.Count);
         var edit = l00.Edit();
-        var attributes = column.Attributes;
-        attributes.LayerIndex = walls;
-        edit.Objects[edit.Objects.IndexOf(column)] = new ObjectEntry(column.Id, column.Geometry, attributes);
+        foreach (var slab in slabs)
+        {
+            var attributes = slab.Attributes;
+            attributes.LayerIndex = structure;
+            edit.Objects[edit.Objects.IndexOf(slab)] = new ObjectEntry(slab.Id, slab.Geometry, attributes);
+        }
         parts[parts.IndexOf(l00)] = edit.Build();
         var tally = Tally(whole, parts).Result;
         Assert.All(tally.Parts, p => Assert.True(p.ByProvenance));
         Assert.False(tally.Pass);
-        var changed = Assert.Single(tally.Changed);
-        Assert.Equal(column.Id, changed.Whole);
-        Assert.Equal(PropertyKind.Layer, changed.Change!.Change!.Property);
+        Assert.Equal(slabs.Select(x => x.Id).Order(), tally.Changed.Select(c => c.Whole!.Value).Order());
+        Assert.All(tally.Changed, c => Assert.Equal(PropertyKind.Layer, c.Change!.Change!.Property));
+        var matched = Matched(whole, parts).Result; // and without provenance
+        Assert.Equal(slabs.Select(x => x.Id).Order(), matched.Changed.Select(c => c.Whole!.Value).Order());
     });
 
     /// <summary>
