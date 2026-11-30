@@ -181,6 +181,19 @@ public sealed class ResultGoo : GH_Goo<DiffRun>
     public override string ToString() => Value?.ToString() ?? "No result";
 }
 
+/// <summary>A tally (Model Diff with two or more Models on B): the whole against its parts. Diff Filter and Diff Preview take it.</summary>
+public sealed class TallyGoo : GH_Goo<TallyRun>
+{
+    public TallyGoo() { }
+    public TallyGoo(TallyRun value) : base(value) { }
+
+    public override bool IsValid => Value is not null;
+    public override string TypeName => "Tally Result";
+    public override string TypeDescription => "A whole against its parts: missing, in two parts, extra and changed objects";
+    public override IGH_Goo Duplicate() => new TallyGoo(Value);
+    public override string ToString() => Value?.ToString() ?? "No tally";
+}
+
 /// <summary>Turns snapshot geometry into Grasshopper geometry.</summary>
 internal static class Geometry
 {

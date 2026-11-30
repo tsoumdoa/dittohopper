@@ -60,6 +60,82 @@ public sealed class TallyRun
         return Units.MetersPer(s.Model.Info.Units) is double f && Units.MetersPer(Whole.Model.Info.Units) is double w && w > 0 ? f / w : 1;
     }
 
+    /// <summary>A run that draws the whole's objects as B (<see cref="DiffScene.Of"/> draws B in the status asked for).</summary>
+    private DiffRun WholeRun => wholeRun ??= new DiffRun(Result.Diffs[0].Result, Whole, Whole);
+    private DiffRun? wholeRun;
+
+    /// <summary>A part's run: the whole (A) against the part (B).</summary>
+    private DiffRun PartRun(int k) => partRuns[k] ??= new DiffRun(Result.Diffs[k].Result, Whole, Parts[k]);
+    private DiffRun?[] partRuns => runs ??= new DiffRun?[Parts.Count];
+    private DiffRun?[]? runs;
+
+    /// <summary>
+    /// The tally to draw, in the document's units: the whole's objects grey when accounted for, missing red, doubled amber;
+    /// each part's extra objects green and changed ones amber, with the whole's version as the ghost (<paramref name="ghost"/>).
+    /// </summary>
+    public List<DiffScene.Item> Scene(bool ghost, RhinoDoc? doc)
+    {
+        var r = Result;
+        var missing = r.Missing.Select(i => i.Whole!.Value).ToHashSet();
+        var doubled = r.Doubled.Select(i => i.Whole!.Value).ToHashSet();
+        var changed = r.Changed.Select(i => i.Whole!.Value).ToHashSet();
+        var list = new List<DiffScene.Item>();
+        var accounted = Whole.Model.Objects.Select(o => o.Id).Where(id => !missing.Contains(id) && !doubled.Contains(id) && !changed.Contains(id));
+        list.AddRange(DiffScene.Of(WholeRun, accounted.Select(id => new ObjectPair(null, id)), DiffScene.Status.Unchanged, false, doc));
+        list.AddRange(DiffScene.Of(WholeRun, missing.Select(id => new ObjectPair(null, id)), DiffScene.Status.Removed, false, doc));
+        list.AddRange(DiffScene.Of(WholeRun, doubled.Select(id => new ObjectPair(null, id)), DiffScene.Status.Modified, false, doc));
+        for (int k = 0; k < Parts.Count; k++)
+        {
+            int part = k;
+            list.AddRange(DiffScene.Of(PartRun(k), r.Extra.Where(i => i.Parts[0] == part).Select(i => new ObjectPair(null, i.PartObject)), DiffScene.Status.Added, false, doc));
+            list.AddRange(DiffScene.Of(PartRun(k), r.Changed.Where(i => i.Parts[0] == part).Select(i => new ObjectPair(i.Whole, i.PartObject)), DiffScene.Status.Modified, ghost, doc));
+        }
+        return list;
+    }
+
+    /// <summary>A tally row's objects to draw: the whole's (missing red, doubled amber) or its part's (extra green, changed amber, the whole's as the ghost).</summary>
+    public List<DiffScene.Item> Of(ReviewRow row, RhinoDoc? doc)
+    {
+        if (row.Part is int k)
+        {
+            var status = row.Filter == RowFilter.Extra ? DiffScene.Status.Added : row.Filter == RowFilter.Events ? DiffScene.Status.Event : DiffScene.Status.Modified;
+            return DiffScene.Of(PartRun(k), row.Objects, status, ghost: row.Filter == RowFilter.Changed, doc);
+        }
+        var whole = row.Filter == RowFilter.Missing ? DiffScene.Status.Removed : DiffScene.Status.Modified;
+        return DiffScene.Of(WholeRun, row.Objects.Select(p => new ObjectPair(null, p.A ?? p.B)), whole, false, doc);
+    }
+
+    /// <summary>A row's objects as geometry, a copy the caller owns, in the units of <paramref name="doc"/>: the part's for extra and changed, else the whole's.</summary>
+    public IEnumerable<GeometryBase?> GeometryOf(ReviewRow row, RhinoDoc? doc)
+    {
+        foreach (var p in row.Objects)
+        {
+            int? part = p.B is not null ? row.Part : null;
+            var g = GeometryOf(part, (p.B ?? p.A)!.Value);
+            double s = Scale(part, doc);
+            if (g is not null && s != 1) g.Transform(Transform.Scale(Point3d.Origin, s));
+            yield return g;
+        }
+    }
+
+    /// <summary>The same tally with only the findings of <paramref name="rows"/> (the rows a panel's chips show).</summary>
+    public TallyRun Subset(IReadOnlyList<ReviewRow> rows)
+    {
+        var whole = rows.SelectMany(r => r.Objects.Select(p => p.A)).OfType<Guid>().ToHashSet();
+        var parts = rows.SelectMany(r => r.Objects.Select(p => (r.Part, p.B))).Where(x => x.B is not null).ToHashSet();
+        var events = rows.Where(r => r.Event is not null).Select(r => (r.Part, r.Event!.Id)).ToHashSet();
+        var x = Result;
+        var subset = x with
+        {
+            Missing = [.. x.Missing.Where(i => whole.Contains(i.Whole!.Value))],
+            Doubled = [.. x.Doubled.Where(i => whole.Contains(i.Whole!.Value))],
+            Extra = [.. x.Extra.Where(i => parts.Contains(((int?)i.Parts[0], i.PartObject)))],
+            Changed = [.. x.Changed.Where(i => parts.Contains(((int?)i.Parts[0], i.PartObject)))],
+            Events = [.. x.Events.Where(e => events.Contains(((int?)e.Part, e.Event.Id)))],
+        };
+        return new TallyRun(subset, Whole, Parts, Names) { wholeRun = wholeRun, runs = runs };
+    }
+
     public override string ToString() =>
         $"Tally {(Result.Pass ? "PASS" : "FAIL")}: {Whole.Model.Info.Source} vs {Describe.Plural(Parts.Count, "part")} · {Describe.Count(Result.Accounted)} accounted · " +
         $"{Describe.Count(Result.Missing.Count)} missing · {Describe.Count(Result.Doubled.Count)} in two parts · {Describe.Count(Result.Extra.Count)} extra · {Describe.Count(Result.Changed.Count)} changed";

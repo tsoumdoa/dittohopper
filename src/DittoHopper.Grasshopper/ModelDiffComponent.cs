@@ -33,6 +33,8 @@ public sealed class ModelDiffComponent : DittoComponent, IReviewHost
     private (RhinoSnapshot A, RhinoSnapshot B, DiffSettings Settings, MatchedDiff Matched)? matched;
     private (MatchedDiff Matched, IReadOnlyList<string> Scope, DiffRun Run)? flagged;
     private (DiffRun Run, IReadOnlyList<string> Gate, Review Review)? built;
+    // The tally (two or more Models on B), cached on the whole's and the parts' snapshots, the settings and the gate.
+    private (RhinoSnapshot Whole, IReadOnlyList<RhinoSnapshot> Parts, string Names, DiffSettings Settings, IReadOnlyList<string> Gate, TallyRun Run, Review Review)? tallied;
     private List<DiffScene.Item> focusItems = [];
     private List<Polyline> ghostLines = [];
     /// <summary>Ghost items with no outline to dash (a point, a closed mesh, a SubD): drawn thin instead.</summary>
@@ -129,7 +131,13 @@ public sealed class ModelDiffComponent : DittoComponent, IReviewHost
     /// <summary>Chips, tab and focus: saved with the component.</summary>
     public PanelState State { get; } = new();
 
-    public Review? Review => Run is null ? null : State.Review;
+    public Review? Review => Run is null && Tally is null ? null : State.Review;
+
+    /// <summary>The tally shown (two or more Models on B), or null for a diff.</summary>
+    public TallyRun? Tally { get; private set; }
+
+    /// <summary>How many times a tally was run (not counting cache hits): for tests of the caching.</summary>
+    public int TallyRuns { get; private set; }
 
     /// <summary>The diff shown: A against B with the settings and the Scope.</summary>
     public DiffRun? Run { get; private set; }
@@ -152,7 +160,8 @@ public sealed class ModelDiffComponent : DittoComponent, IReviewHost
     /// the verdict needs, so the panel says so and Pass is False until a solve with a new diff. Read live, so the panel
     /// shows it at once.
     /// </summary>
-    public bool Stale => Run is { } run && (staleAtSolve || run.BOutOfDate || run.BDocumentClosed || SwitchedAway(run));
+    public bool Stale => Run is { } run ? staleAtSolve || run.BOutOfDate || run.BDocumentClosed || SwitchedAway(run)
+        : Tally is { } t && (staleAtSolve || t.OutOfDate);
 
     /// <summary>B is the open document itself, and the open document now is another one.</summary>
     private bool SwitchedAway(DiffRun run) => liveB && run.B.DocumentSerialNumber != SnapshotSource.OpenDocument(this)?.RuntimeSerialNumber;
@@ -208,7 +217,7 @@ public sealed class ModelDiffComponent : DittoComponent, IReviewHost
     private int revision;
 
     /// <summary>The verdict line; "No result" while A is empty, whatever was diffed before.</summary>
-    public Verdict Verdict => Run is null ? PanelState.NoResult : State.Verdict(Stale);
+    public Verdict Verdict => Run is null && Tally is null ? PanelState.NoResult : State.Verdict(Stale);
 
     /// <summary>The open document that B is, live, or null when B is a file. Select in Rhino works only then.</summary>
     public RhinoDoc? BDocument => Run?.BDocument;
@@ -222,7 +231,8 @@ public sealed class ModelDiffComponent : DittoComponent, IReviewHost
     /// <summary>What the panel paints: everything it reads from this component, in one place.</summary>
     public ReviewPanel.View View => new(
         Review, State, Verdict,
-        Run is { } run ? $"{Source(run.Result.A.Source)} → {(run.B.DocumentSerialNumber is null ? Source(run.Result.B.Source) : "this document")}" : "",
+        Run is { } run ? $"{Source(run.Result.A.Source)} → {(run.B.DocumentSerialNumber is null ? Source(run.Result.B.Source) : "this document")}"
+            : Tally is { } t ? $"{Source(t.Result.Whole.Source)} → {Describe.Plural(t.Parts.Count, "part")}" : "",
         BDocument is not null, Status, PanelRevision) { Compact = Compact };
 
     private static string Source(string s) => string.IsNullOrEmpty(s) ? "(unnamed)" : s;
@@ -253,6 +263,7 @@ public sealed class ModelDiffComponent : DittoComponent, IReviewHost
     private void Forget()
     {
         Run = null;
+        Tally = null;
         lastPass = false;
         staleAtSolve = false;
         focusItems = [];
@@ -266,6 +277,7 @@ public sealed class ModelDiffComponent : DittoComponent, IReviewHost
     {
         Message = null;
         solved = null;
+        solvedTally = null;
         fromFollowUp = followUpExpired;
         followUpExpired = false;
         sources.Begin();
@@ -276,7 +288,7 @@ public sealed class ModelDiffComponent : DittoComponent, IReviewHost
     protected override void AfterSolveInstance()
     {
         sources.End();
-        if (solved is null)
+        if (solved is null && solvedTally is null)
         {
             Forget();
             State.Detach();
@@ -287,6 +299,9 @@ public sealed class ModelDiffComponent : DittoComponent, IReviewHost
 
     /// <summary>The run this solve reviewed; null until (or unless) it reviews one.</summary>
     private DiffRun? solved;
+
+    /// <summary>The tally this solve reviewed, likewise.</summary>
+    private TallyRun? solvedTally;
 
     protected override void SolveInstance(IGH_DataAccess da)
     {
@@ -305,6 +320,14 @@ public sealed class ModelDiffComponent : DittoComponent, IReviewHost
         if (Params.Input[0].SourceCount == 0 && Params.Input[0].VolatileDataCount == 0)
         {
             AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, "Connect a Model (Open Model) or the path of a .3dm file to A.");
+            return;
+        }
+        // Two or more Models on B are a tally of A (the whole) against them (the parts): one verdict, always a Pass.
+        var onB = Params.Input[1].VolatileData.AllData(true).ToList();
+        if (onB.Count >= 2)
+        {
+            da.SetData(3, false);
+            SolveTally(da, onB, gate);
             return;
         }
         // With a Gate, a diff that fails is no pass: False until a diff says otherwise. Without one, no data.
@@ -374,6 +397,86 @@ public sealed class ModelDiffComponent : DittoComponent, IReviewHost
         if (staleAtSolve && (liveB || sources.StaleRead) && OnPingDocument() is { } owner) FollowUp(owner);
         if (review.Gate is not null) da.SetData(3, lastPass);
         Message = review.Gate is null ? null : lastPass ? "Pass" : "Fail";
+    }
+
+    /// <summary>
+    /// The tally: A, the whole, against the Models (or .3dm paths) on B, the parts, each matched with the certain passes
+    /// only. Its review is the panel (TALLY PASS or TALLY FAIL); Pass is always set, False when it fails or is stale. A Gate
+    /// limits it to objects on matching layers; Scope isn't used.
+    /// </summary>
+    private void SolveTally(IGH_DataAccess da, List<IGH_Goo> onB, LayerPatterns gate)
+    {
+        if (Params.Input[0].VolatileDataCount is int count and > 1)
+            AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, $"A tally has one whole on A; A has {count} items. Using the first.");
+        RhinoSnapshot? whole;
+        DiffSettings settings;
+        var parts = new List<(string Name, RhinoSnapshot Part)>();
+        try
+        {
+            whole = Side(da, 0, live: false);
+            if (whole is null) return;
+            if (Settings(da) is not { } given) return;
+            settings = given;
+            foreach (var goo in onB)
+            {
+                if (Unwrap<Model>(goo) is { } model) parts.Add((model.Name.Length > 0 ? model.Name : model.Label, model.Snapshot));
+                else if (goo is GH_String { Value: { Length: > 0 } path } && !string.IsNullOrWhiteSpace(path))
+                    parts.Add((System.IO.Path.GetFileNameWithoutExtension(path.Trim()), sources.File(path, out _)));
+                else
+                {
+                    AddRuntimeMessage(GH_RuntimeMessageLevel.Error, $"B's parts need DittoHopper Models (Split Model, Open Model) or .3dm paths, not {goo?.TypeName ?? "nothing"}.");
+                    return;
+                }
+            }
+        }
+        catch (Exception ex) when (ex is IOException or InvalidOperationException or InvalidDataException or UnauthorizedAccessException)
+        {
+            AddRuntimeMessage(GH_RuntimeMessageLevel.Error, ex.Message);
+            return;
+        }
+        if (Texts(da, 3).Any(t => !string.IsNullOrWhiteSpace(t)))
+            AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, "A tally doesn't use Scope: it checks that every object is in exactly one part. Gate limits it to layers.");
+        TallyRun run;
+        Review review;
+        string names = string.Join('\u001f', parts.Select(p => p.Name));
+        var key = settings with { ScopeGlob = null, ScopeGlobs = null };
+        if (tallied is { } c && ReferenceEquals(c.Whole, whole) && c.Parts.Count == parts.Count && c.Parts.Zip(parts).All(z => ReferenceEquals(z.First, z.Second.Part))
+            && c.Names == names && c.Settings == key && c.Gate.SequenceEqual(gate.Text, StringComparer.Ordinal))
+            (run, review) = (c.Run, c.Review);
+        else
+        {
+            try
+            {
+                run = TallyRun.Run(whole, parts, key, gate.Text);
+            }
+            catch (Exception ex) when (ex is InvalidDataException or ArgumentException or ObjectDisposedException)
+            {
+                AddRuntimeMessage(GH_RuntimeMessageLevel.Error, ex.Message);
+                return;
+            }
+            review = Core.Review.Tally(run.Result, Source(whole.Model.Info.Source));
+            tallied = (whole, [.. parts.Select(p => p.Part)], names, key, [.. gate.Text], run, review);
+            TallyRuns++;
+        }
+        foreach (string note in run.Result.Notes) AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, note);
+        if (run.Result.GateUnmatched.Count > 0)
+            AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, $"No layer of the whole or a part matches {string.Join(", ", run.Result.GateUnmatched)}.");
+        if (!ReferenceEquals(State.Review, review)) State.Attach(review);
+        Tally = solvedTally = run;
+        Watch(null);
+        var doc = SnapshotSource.OpenDocument(this);
+        da.SetData(0, new TallyGoo(run));
+        da.SetData(1, new TallyGoo(run.Subset(State.Visible)));
+        if (State.Focused is { } focus)
+        {
+            da.SetDataList(2, run.GeometryOf(focus, doc).Select(g => Geometry.ToGoo(g)));
+            AddFocus(run.Of(focus, doc));
+        }
+        staleAtSolve = sources.StaleRead || run.OutOfDate;
+        lastPass = State.Verdict(staleAtSolve).Pass is true;
+        if (staleAtSolve && sources.StaleRead && OnPingDocument() is { } owner) FollowUp(owner);
+        da.SetData(3, lastPass);
+        Message = lastPass ? "Tally pass" : "Tally fail";
     }
 
     /// <summary>
@@ -475,7 +578,13 @@ public sealed class ModelDiffComponent : DittoComponent, IReviewHost
             _ => SceneStatus.Modified,
         };
         // A table event's objects are drawn as they are; only a change set has an A version worth a ghost.
-        focusItems = DiffScene.Of(run, row.Objects, status, ghost: row.Event is null, doc);
+        AddFocus(DiffScene.Of(run, row.Objects, status, ghost: row.Event is null, doc));
+    }
+
+    /// <summary>The focused row's drawing and its box; a ghost with an outline is dashed, one without is drawn thin.</summary>
+    private void AddFocus(List<DiffScene.Item> items)
+    {
+        focusItems = items;
         foreach (var item in focusItems)
         {
             focusBox.Union(item.Box);
@@ -715,6 +824,7 @@ public sealed class ModelDiffComponent : DittoComponent, IReviewHost
         matched = null;
         flagged = null;
         built = null;
+        tallied = null;
         base.RemovedFromDocument(document);
     }
 

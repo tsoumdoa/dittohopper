@@ -449,9 +449,13 @@ public sealed class ModelDiffPanelTests(RhinoHost host, ITestOutputHelper output
         }
     });
 
-    /// <summary>One Model Diff compares one A with one B: with several, the first, a warning, and one set of outputs.</summary>
+    /// <summary>
+    /// One Model Diff gives one verdict (v3b): several items on A are the first, with a warning; two or more Models on B are
+    /// a tally of A against them, not several diffs (a stated breaking change: in v2 the first B was used, with a warning).
+    /// Either way, one set of outputs.
+    /// </summary>
     [RhinoFact]
-    public void ModelDiffComparesTheFirstAAndBWhenGivenSeveral() => host.Run(() =>
+    public void ModelDiffGivesOneVerdictForSeveralItems() => host.Run(() =>
     {
         Gh.Load();
         var first = Pair("review-many-1");
@@ -463,17 +467,36 @@ public sealed class ModelDiffPanelTests(RhinoHost host, ITestOutputHelper output
         Hold(d, firstB, other.BOutput);
         other.Doc.Dispose();
 
-        Assert.Contains("Model Diff compares one A with one B; B has 2 items. Using the first.", Gh.Errors(d.Diff));
-        Assert.Same(((ModelGoo)firstB).Value.Snapshot, d.Diff.Run!.B);
+        // Two on B: a tally of A (the whole) against the two (the parts).
+        Assert.DoesNotContain("B has 2 items", Gh.Errors(d.Diff));
+        Assert.Null(d.Diff.Run);
+        Assert.NotNull(d.Diff.Tally);
+        Assert.Equal(2, d.Diff.Tally!.Parts.Count);
+        Assert.StartsWith("TALLY", d.Diff.Verdict.Badge);
         // Raw counts, nulls included: one entry each, not one per input item.
         Assert.Single(d.Diff.Params.Output[0].VolatileData.AllData(false));
         Assert.Single(d.Diff.Params.Output[1].VolatileData.AllData(false));
         Assert.Single(d.Diff.Params.Output[3].VolatileData.AllData(false));
         Assert.Empty(d.Diff.Params.Output[2].VolatileData.AllData(false)); // nothing focused
         Assert.Equal(1, d.Diff.Params.Output[1].VolatileData.PathCount);
+
+        // Two on A, one on B: the first A, with a warning, and a diff.
+        var heldA = new global::Grasshopper.Kernel.Parameters.Param_String();
+        heldA.CreateAttributes();
+        d.Doc.AddObject(heldA, false);
+        heldA.PersistentData.Append(new GH_String(first.A));
+        heldA.PersistentData.Append(new GH_String(second.A));
+        d.Diff.Params.Input[0].RemoveAllSources();
+        Gh.Wire(heldA, d.Diff.Params.Input[0]);
+        Hold(d, firstB);
+        Assert.Contains("Model Diff compares one A with one B; A has 2 items. Using the first.", Gh.Errors(d.Diff));
+        Assert.Null(d.Diff.Tally);
+        Assert.Same(((ModelGoo)firstB).Value.Snapshot, d.Diff.Run!.B);
+        Assert.Single(d.Diff.Params.Output[0].VolatileData.AllData(false));
+        Assert.Single(d.Diff.Params.Output[3].VolatileData.AllData(false));
         Assert.Contains(d.Diff.Review!.Rows, r => r.Name == "C-01");
         Assert.DoesNotContain(d.Diff.Review.Rows, r => r.Name == "S-01");
-        Assert.Equal(VerdictTone.Pass, d.Diff.Verdict.Tone); // the second result's slab move would fail this gate
+        Assert.Equal(VerdictTone.Pass, d.Diff.Verdict.Tone); // the second pair's slab move would fail this gate
     });
 
     /// <summary>A click on a part painted before the component solved again does nothing but repaint.</summary>

@@ -517,10 +517,16 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
                 }
         }
         foreach (var loss in model.LossesFor(version)) notes.Add("warning: " + loss);
+        // What Merge Models and Split Model said about this Model (renames, conversions), which travels on it (v3b).
+        foreach (var line in model.Report.Take(ReportNotes)) notes.Add("made: " + line);
+        if (model.Report.Count > ReportNotes) notes.Add($"made: and {Describe.Count(model.Report.Count - ReportNotes)} more lines: see Merge Models' or Split Model's Report");
         if (model.OutOfDate) notes.Add("the Model's document changed since this review");
         if (unconfirmed) notes.Add("this drive can't confirm file identity; aliases may not be detected");
         return new FileEntry(index, model, path, plan, run, review, notes, upstream) { IdentityUnconfirmed = unconfirmed, Leftover = leftover };
     }
+
+    /// <summary>How many lines of a Model's Report (from Merge or Split) a file's row lists.</summary>
+    private const int ReportNotes = 3;
 
     // Per path: the file on disk's own fingerprint, for the version it was taken of.
     private readonly Dictionary<string, (FileVersion Version, Fingerprint Print)> diskPrints = new(StringComparer.OrdinalIgnoreCase);

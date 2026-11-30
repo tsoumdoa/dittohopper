@@ -27,6 +27,9 @@ public sealed class ComponentTests(RhinoHost host, ITestOutputHelper output)
         ["Open Model"] = (new("5b0f7e21-3c4a-4f6e-9a51-2d8c1b7e0a0b"), "Model"),
         ["Filter Model"] = (new("5b0f7e21-3c4a-4f6e-9a51-2d8c1b7e0a0c"), "Model"),
         ["Write Model"] = (new("5b0f7e21-3c4a-4f6e-9a51-2d8c1b7e0a0d"), "Write"),
+        // v3b.
+        ["Merge Models"] = (new("5b0f7e21-3c4a-4f6e-9a51-2d8c1b7e0a0e"), "Model"),
+        ["Split Model"] = (new("5b0f7e21-3c4a-4f6e-9a51-2d8c1b7e0a0f"), "Model"),
         ["Diff Settings"] = (new("5b0f7e21-3c4a-4f6e-9a51-2d8c1b7e0a02"), "Diff"),
         // The diff is the panel (2026-11-29): 0a0a. Retired, never reused: 0a03 the earlier Model Diff, 0a06 Assert
         // Unchanged, 0a08 Open Review, 0a09 Review.
