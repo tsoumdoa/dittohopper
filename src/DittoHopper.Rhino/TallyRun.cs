@@ -51,7 +51,8 @@ public sealed class TallyRun
             int occurrence = parts.Take(k).Count(q => ReferenceEquals(q.Part, p.Part));
             return new TallyInput(names[k], p.Part.Model) { Provenance = ProvenanceOf(whole, wholeModel, p.Part, p.Model, occurrence) };
         }).ToList();
-        var result = Tally.Run(whole.Model, inputs, settings, k => new RhinoGeometryService(whole, parts[k].Part), gate);
+        var result = Tally.Run(whole.Model, inputs, settings, k => new RhinoGeometryService(whole, parts[k].Part), gate,
+            (k, id) => (k is int part ? parts[part].Part : whole).DefinitionKey(id));
         return new TallyRun(result, whole, [.. parts.Select(p => p.Part)], names);
     }
 

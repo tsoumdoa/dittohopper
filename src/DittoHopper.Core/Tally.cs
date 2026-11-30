@@ -130,8 +130,13 @@ public static class Tally
     /// <param name="geometry">Each part's geometry service (the geometry ladder for pairs whose hashes differ); null without one.</param>
     /// <param name="gate">Layer patterns: the tally checks only objects on matching layers (the whole's for missing, doubled,
     /// changed and ambiguous objects; the part's for extra ones). Empty: every object.</param>
+    /// <param name="definitions">
+    /// A block definition's exact content key: its members' normalised serialization (<c>null</c> part: the whole's; else
+    /// the part's), or null when it can't be read. Where the whole and a part hash on different grids or units, a definition
+    /// an instance uses is verified only by equal keys (round 3).
+    /// </param>
     public static TallyResult Run(ModelSnapshot whole, IReadOnlyList<TallyInput> parts, DiffSettings? settings = null,
-        Func<int, IGeometryService?>? geometry = null, IReadOnlyList<string>? gate = null)
+        Func<int, IGeometryService?>? geometry = null, IReadOnlyList<string>? gate = null, Func<int?, Guid, string?>? definitions = null)
     {
         if (parts.Count == 0) throw new ArgumentException("A tally needs at least one part.", nameof(parts));
         settings ??= new DiffSettings();
@@ -167,7 +172,6 @@ public static class Tally
         var diffs = new List<DiffIndex>();
         var ambiguous = new List<TallyItem>();
         var partPairs = new List<List<Pair>>();
-        var definitionEdits = new List<IReadOnlySet<Guid>>();
         for (int k = 0; k < parts.Count; k++)
         {
             var ctx = contexts[k];
@@ -178,12 +182,11 @@ public static class Tally
                     ambiguous.Add(new TallyItem(TallyKind.Ambiguous, pair.A.Id, [k], pair.B.Id, "?") { Detail = why });
             var matched = ModelDiff.Finish(ctx, whole, parts[k].Snapshot, pairs, services[k]);
             diffs.Add(new DiffIndex(ModelDiff.Flag(matched, []), whole, parts[k].Snapshot));
-            var (edits, unverified) = VerifyDefinitions(ctx, pairs, services[k] as IDefinitionVerifier);
-            definitionEdits.Add(edits);
-            foreach (var (pair, name) in unverified)
+            int part = k;
+            foreach (var (pair, name) in VerifyDefinitions(ctx, pairs, id => definitions?.Invoke(null, id), id => definitions?.Invoke(part, id)))
                 ambiguous.Add(new TallyItem(TallyKind.Ambiguous, pair.A.Id, [k], pair.B.Id, "?")
                 {
-                    Detail = $"can't verify block {name}: the whole and {parts[k].Name} hash on different tolerance grids, and its content couldn't be compared on a common one",
+                    Detail = $"can't verify block {name} (different tolerance or units): the whole and {parts[k].Name} hash on different grids, and its members aren't byte for byte the same",
                 });
         }
 
@@ -220,7 +223,7 @@ public static class Tally
                 foreach (var pair in set.Objects) Add(pair, set);
             // An instance is changed when any definition it uses changed: its own (a diff reports that as a table event
             // only) or a nested one, whatever the comparer said.
-            foreach (var (pair, set) in DefinitionEdits(d, partPairs[k], definitionEdits[k])) Add(pair, set);
+            foreach (var (pair, set) in DefinitionEdits(d, partPairs[k])) Add(pair, set);
         }
         var ambiguousWhole = ambiguous.Select(i => i.Whole!.Value).ToHashSet();
         var missing = new List<TallyItem>();
@@ -379,12 +382,11 @@ public static class Tally
     /// nested ones, at any depth) that the part's diff reports as edited. Each is a change set of its own, caused by the
     /// definition's event.
     /// </summary>
-    private static IEnumerable<(ObjectPair Pair, ChangeSet Set)> DefinitionEdits(DiffIndex d, List<Pair> pairs, IReadOnlySet<Guid> verifiedEdits)
+    private static IEnumerable<(ObjectPair Pair, ChangeSet Set)> DefinitionEdits(DiffIndex d, List<Pair> pairs)
     {
         var edited = d.Result.TableEvents
             .Where(e => e is { Table: TableKind.Block, Kind: TableEventKind.PropertyChanged, Property: PropertyKind.Content } && e.B is not null)
-            .GroupBy(e => e.B!.Value).ToDictionary(g => g.Key, g => (string?)g.First().Id);
-        foreach (var def in verifiedEdits) edited.TryAdd(def, null);
+            .GroupBy(e => e.B!.Value).ToDictionary(g => g.Key, g => g.First().Id);
         if (edited.Count == 0) yield break;
         var blocks = d.ModelB.Blocks.ToDictionary(b => b.Id);
         foreach (var p in pairs.Where(p => p.A.BlockDefinitionId is not null && p.B.BlockDefinitionId is Guid))
@@ -418,41 +420,32 @@ public static class Tally
     }
 
     /// <summary>
-    /// Sol's review round 2, item 3: when the whole and a part hash on different grids, a definition's member hashes
-    /// can't be compared, and the diff compares only its nested definitions and member layers. The tally passes only on
-    /// positive verification, so every definition a paired instance uses (its own and the nested ones) is compared on a
-    /// common grid by the part's verifier: one that differs is an edit (its instances are changed), and one it can't
-    /// compare (no verifier, or it can't tell) makes each of those instances ambiguous: "can't verify block X".
+    /// Where the whole and a part hash on different grids or units, a definition's member hashes can't be compared, and the
+    /// diff compares only its nested definitions and member layers. The tally passes only on positive verification (round
+    /// 3, coordinator decision: no geometric verifier): every definition a paired instance uses (its own and the nested
+    /// ones) is verified only when its exact content key, its members' normalised serialization, is the same on both sides.
+    /// Any other case, a difference or a key that can't be read, makes the instance ambiguous: "can't verify block X
+    /// (different tolerance or units)".
     /// </summary>
-    private static (IReadOnlySet<Guid> Edited, List<(Pair Pair, string Name)> Unverified) VerifyDefinitions(DiffContext ctx, List<Pair> pairs, IDefinitionVerifier? verifier)
+    private static List<(Pair Pair, string Name)> VerifyDefinitions(DiffContext ctx, List<Pair> pairs, Func<Guid, string?> keyA, Func<Guid, string?> keyB)
     {
-        var edited = new HashSet<Guid>();
         var unverified = new List<(Pair, string)>();
-        if (ctx.Header.HashGridsMatch) return (edited, unverified);
+        if (ctx.Header.HashGridsMatch) return unverified;
         var blocksB = ctx.B.Blocks.ToDictionary(b => b.Id);
         var wholeOf = new Dictionary<Guid, Guid>();
         foreach (var da in ctx.A.Blocks)
             if (ctx.Blocks.Map(da.Id) is Guid b) wholeOf[b] = da.Id;
-        var verdicts = new Dictionary<Guid, bool?>();
-        bool? Verdict(Guid db)
+        var verdicts = new Dictionary<Guid, bool>();
+        bool Verified(Guid db)
         {
-            if (verdicts.TryGetValue(db, out var v)) return v;
-            // A definition with no partner in the whole is a table event (added) the diff reports; its content has nothing to match.
-            v = !wholeOf.TryGetValue(db, out var da) ? true
-                : verifier?.SameDefinition(da, db, ctx.Layers.Map, ctx.Blocks.Map);
+            if (verdicts.TryGetValue(db, out bool v)) return v;
+            // A definition with no partner in the whole is a table event (added) the diff reports, and its instances' block differs.
+            v = !wholeOf.TryGetValue(db, out var da) || keyA(da) is { } a && keyB(db) is { } b && a == b;
             return verdicts[db] = v;
         }
         foreach (var p in pairs.Where(p => p.A.BlockDefinitionId is not null && p.B.BlockDefinitionId is Guid))
-        {
-            string? cannot = null;
-            foreach (var db in Closure(blocksB, p.B.BlockDefinitionId!.Value).Order())
-            {
-                var v = Verdict(db);
-                if (v == false) edited.Add(db);
-                else if (v is null) cannot ??= blocksB.TryGetValue(db, out var b) ? b.Name : db.ToString();
-            }
-            if (cannot is not null) unverified.Add((p, cannot));
-        }
-        return (edited, unverified);
+            if (Closure(blocksB, p.B.BlockDefinitionId!.Value).Order().FirstOrDefault(db => !Verified(db)) is var bad && bad != Guid.Empty)
+                unverified.Add((p, blocksB.TryGetValue(bad, out var b) ? b.Name : bad.ToString()));
+        return unverified;
     }
 }

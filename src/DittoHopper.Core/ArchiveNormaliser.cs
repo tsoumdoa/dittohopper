@@ -328,47 +328,56 @@ public static class ArchiveNormaliser
     }
 
     /// <summary>
-    /// Whether two serializations are the same but for an entry's own id: <paramref name="a"/> with
-    /// <paramref name="idA"/> read as <paramref name="idB"/> is <paramref name="b"/>, except in 4-byte fields that are,
-    /// on each side, the CRC of the chunk that ends with them (a chunk's CRC covers its direct bytes, the id among them).
-    /// Every other difference counts (Sol's review round 2, item 4: two definitions compared whole, their identity aside).
-    /// A CRC is accepted only where a chunk header's length ends exactly there and the CRC holds on both sides, so a real
-    /// difference can't pass for one. When in doubt, they differ.
+    /// A block definition's serialization normalised for comparing with another definition (round 3, item 1): its member
+    /// list cleared (<see cref="Normalise"/>), and its own id, found where the layout puts it, cleared with the CRCs of the
+    /// chunks around it. Nowhere else is an id touched: the same id in user data, say, is data and stays. Null when the
+    /// field isn't exactly where the layout says (<see cref="OwnIdField"/>): the caller then treats the definitions as
+    /// different. When in doubt, it differs.
     /// </summary>
-    public static bool SameButOwnId(byte[] a, byte[] b, Guid idA, Guid idB)
+    public static byte[]? NormaliseDefinition(byte[] data, IReadOnlyList<Guid> members, Guid own)
     {
-        if (a.Length != b.Length) return false;
-        var x = (byte[])a.Clone();
-        byte[] own = idA.ToByteArray(), other = idB.ToByteArray();
-        for (int at = x.AsSpan().IndexOf(own); at >= 0;)
-        {
-            other.CopyTo(x, at);
-            int next = x.AsSpan(at + 16).IndexOf(own);
-            at = next < 0 ? -1 : at + 16 + next;
-        }
-        for (int i = 0; i < x.Length; i++)
-        {
-            if (x[i] == b[i]) continue;
-            int found = -1;
-            for (int w = Math.Max(0, i - 3); w <= i && found < 0; w++)
-                if (w + 4 <= x.Length && CrcEnds(a, w) && CrcEnds(b, w)) found = w;
-            if (found < 0) return false;
-            i = found + 3;
-        }
-        return true;
+        if (!OwnIdField(data, own, out int idAt, out var crcs)) return null;
+        var bytes = Normalise(data, members);
+        if (bytes.Length != data.Length || !bytes.AsSpan(idAt, 16).SequenceEqual(own.ToByteArray())) return null;
+        bytes.AsSpan(idAt, 16).Clear();
+        foreach (int c in crcs) bytes.AsSpan(c, 4).Clear();
+        return bytes;
     }
 
-    /// <summary>Whether the 4 bytes at <paramref name="w"/> are the CRC ending a chunk with a CRC whose header says it ends there.</summary>
-    private static bool CrcEnds(byte[] buf, int w)
+    /// <summary>
+    /// Where a block definition's own id is in its serialization (opennurbs 8, <c>ON_InstanceDefinition::Write</c>, measured
+    /// on Rhino 8): a class chunk that is the whole serialization, holding its class id chunk and then its class data chunk;
+    /// the class data is one anonymous chunk (and the class data's CRC); that chunk's content is two ints, then the model
+    /// component attributes chunk (<c>WriteModelComponentAttributes</c>), whose content is its version int, an int, a bool,
+    /// the "has an id" bool (1), then the 16-byte id, which must be <paramref name="own"/>. Every chunk is bounded by its
+    /// parent. <paramref name="crcs"/>: the CRCs of the attributes chunk and the chunks that enclose it. False anywhere else.
+    /// </summary>
+    public static bool OwnIdField(ReadOnlySpan<byte> d, Guid own, out int idAt, out List<int> crcs)
     {
-        for (int start = w; start >= 12; start--)
-        {
-            uint tcode = BinaryPrimitives.ReadUInt32LittleEndian(buf.AsSpan(start - 12, 4));
-            long length = BinaryPrimitives.ReadInt64LittleEndian(buf.AsSpan(start - 8, 8));
-            if (length != w + 4 - start || (tcode & ShortBit) != 0 || (tcode & CrcBit) == 0) continue;
-            if (Crc32.Append(0, buf.AsSpan(start, w - start)) == BinaryPrimitives.ReadUInt32LittleEndian(buf.AsSpan(w, 4))) return true;
-        }
-        return false;
+        idAt = -1;
+        crcs = [];
+        if (!Header(d, 0, out uint tcode, out int length) || tcode != ClassChunk || 12 + length != d.Length) return false;
+        int pos = 12, end = 12 + length;
+        if (!Header(d, pos, out tcode, out length) || tcode != ClassId || pos + 12 + length > end) return false;
+        pos += 12 + length;
+        if (!Header(d, pos, out tcode, out int dataLength) || tcode != ClassData || pos + 12 + dataLength > end) return false;
+        bool dataCrc = (tcode & CrcBit) != 0;
+        int dataStart = pos + 12, dataEnd = dataStart + dataLength;
+        if (!Header(d, dataStart, out uint inner, out int innerLength) || (inner & ShortBit) != 0
+            || 12 + innerLength + (dataCrc ? 4 : 0) != dataLength)
+            return false;
+        int innerStart = dataStart + 12, innerEnd = innerStart + innerLength;
+        int at = innerStart + 8;
+        if (!Header(d, at, out uint attributes, out int attributesLength) || (attributes & ShortBit) != 0 || (attributes & CrcBit) == 0
+            || at + 12 + attributesLength > innerEnd || attributesLength < 10 + 16 + 4)
+            return false;
+        int content = at + 12;
+        if (d[content + 9] != 1 || !d.Slice(content + 10, 16).SequenceEqual(own.ToByteArray())) return false;
+        idAt = content + 10;
+        crcs.Add(content + attributesLength - 4);
+        if ((inner & CrcBit) != 0 && innerLength >= 4) crcs.Add(innerEnd - 4);
+        if (dataCrc) crcs.Add(dataEnd - 4);
+        return true;
     }
 
     /// <summary>The CRC-32 opennurbs puts on its chunks (zlib's).</summary>

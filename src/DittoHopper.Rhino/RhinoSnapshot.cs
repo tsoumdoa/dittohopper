@@ -63,11 +63,26 @@ public sealed class RhinoSnapshot : IDisposable
     /// <summary>A live origin has changed or closed since, looked up now.</summary>
     public bool LiveOutOfDate => LiveOrigins.Any(o => o.OutOfDate);
 
+    /// <summary>Each definition's members' attributes (copies), index by index with <see cref="DefinitionGeometry"/>.</summary>
+    internal IReadOnlyDictionary<Guid, IReadOnlyList<ObjectAttributes>> DefinitionAttributes { get; set; } = new Dictionary<Guid, IReadOnlyList<ObjectAttributes>>();
+
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<Guid, string?> definitionKeys = new();
+
     /// <summary>
-    /// Each definition's members' attribute hashes (grid-free), index by index with <see cref="DefinitionGeometry"/>: what a
-    /// definition is compared with on another grid besides its geometry (round 2, item 3).
+    /// A block definition's exact content key (round 3): each member's geometry and attributes (its own id aside) as
+    /// opennurbs serialises them, normalised (<see cref="ModelFingerprint"/>), as a sorted multiset. Equal keys mean the
+    /// members are byte for byte the same; null when the definition's members can't all be read (a linked one, say).
+    /// Computed on first use, for a tally across grids or units.
     /// </summary>
-    internal IReadOnlyDictionary<Guid, IReadOnlyList<ulong>> DefinitionAttributes { get; set; } = new Dictionary<Guid, IReadOnlyList<ulong>>();
+    internal string? DefinitionKey(Guid definitionId) => (owner ?? this).definitionKeys.GetOrAdd(definitionId, id =>
+    {
+        var geometry = DefinitionGeometry(id);
+        if (!DefinitionAttributes.TryGetValue(id, out var attributes) || attributes.Count != geometry.Count
+            || Model.Blocks.FirstOrDefault(b => b.Id == id) is not { } record || record.Members.Count != geometry.Count)
+            return null;
+        var keys = geometry.Select((g, i) => ModelFingerprint.MemberKey(g, attributes[i])).Order(StringComparer.Ordinal);
+        return string.Join("|", keys);
+    });
 
     /// <summary>Owned copies of the top-level geometry, by object id.</summary>
     internal IReadOnlyDictionary<Guid, Entry> Geometry

@@ -267,6 +267,14 @@ public static class ModelFingerprint
         return fp;
     }
 
+    /// <summary>A block member's exact key: its geometry (a settled copy) and attributes without its own id, normalised, as hex.</summary>
+    internal static string MemberKey(GeometryBase g, ObjectAttributes a)
+    {
+        using var copy = g.Duplicate();
+        Settle(copy);
+        return new ExactHash("member").Add(copy.GetType().Name).Add(Normalised(copy)).Add(Normalised(Anonymous(a))).Finish().ToString("x32");
+    }
+
     private static UInt128 Entry(GeometryBase g, ObjectAttributes a)
     {
         Settle(g);

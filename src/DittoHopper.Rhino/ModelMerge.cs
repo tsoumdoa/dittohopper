@@ -547,13 +547,17 @@ public static class ModelMerge
 
         /// <summary>
         /// A definition's own data, serialised whole (user data included), against another's of the same name: each side's
-        /// member ids cleared, and the definition's own id (and the CRC over it) set aside
-        /// (<see cref="ArchiveNormaliser.SameButOwnId"/>). A definition can't be copied through its serialization to set its id
-        /// (RhinoCommon can't read one back), nor its id set once its file is closed: both measured.
+        /// member ids cleared, and each one's own id field, found where the layout puts it, cleared with the CRCs around it
+        /// (<see cref="ArchiveNormaliser.NormaliseDefinition"/>). Nothing else is touched: an id in user data stays data. When
+        /// either field can't be found, they differ. (A definition can't be copied through its serialization to set its id,
+        /// nor its id set once its file is closed: both measured.)
         /// </summary>
         internal static bool SameDefinitionData(InstanceDefinitionGeometry d, InstanceDefinitionGeometry like) =>
             d.Name == like.Name && d.GetObjectIds().Length == like.GetObjectIds().Length
-            && ArchiveNormaliser.SameButOwnId(ModelFingerprint.Normalised(d, d.GetObjectIds()), ModelFingerprint.Normalised(like, like.GetObjectIds()), d.Id, like.Id);
+            && Own(d) is { } mine && Own(like) is { } theirs && mine.AsSpan().SequenceEqual(theirs);
+
+        private static byte[]? Own(InstanceDefinitionGeometry d) =>
+            ArchiveNormaliser.NormaliseDefinition(ModelFingerprint.Data(d.ToJSON(new SerializationOptions { WriteUserData = true, WriteRenderMeshes = false, WriteAnalysisMeshes = false })), d.GetObjectIds(), d.Id);
 
         /// <summary>
         /// The model's dimension styles, parents first, scaled when the model is, their arrow blocks and parent mapped into
@@ -782,42 +786,33 @@ public static class ModelMerge
             }
             using var effective = ann.GetDimensionStyle(parent);
             var wanted = effective.Duplicate();
-            if (scale != 1) wanted.ScaleLengthValues(scale);
+            // Each length it overrides (round 3, item 2): the value wanted, from the original's value and its units, set
+            // explicitly (never ScaleLengthValues, which doesn't convert every field), then read back below.
+            var expected = new List<(References.Length Spec, double Value)>();
+            foreach (var f in overridden)
+                if (References.Lengths.TryGetValue(f, out var spec))
+                {
+                    double value = spec.Get(effective) * spec.Factor(effective, scale);
+                    spec.Set(wanted, value);
+                    expected.Add((spec, value));
+                }
             if (Block(wanted.ArrowBlockId1) is var w1 && w1 != wanted.ArrowBlockId1) wanted.ArrowBlockId1 = w1;
             if (Block(wanted.ArrowBlockId2) is var w2 && w2 != wanted.ArrowBlockId2) wanted.ArrowBlockId2 = w2;
             if (Block(wanted.LeaderArrowBlockId) is var wl && wl != wanted.LeaderArrowBlockId) wanted.LeaderArrowBlockId = wl;
             wanted.ClearAllFieldOverrides();
             foreach (var f in overridden) wanted.SetFieldOverride(f);
             bool set = c.SetOverrideDimStyle(wanted);
-            // Kept: every field still overridden, with the value wanted (lengths and arrow blocks checked by value).
+            // Kept: every field still overridden; each length read back as the value wanted, and the arrow blocks as mapped.
             var target = MergedStyles(style) ?? parent;
             using var now = c.GetDimensionStyle(target);
-            if (!set || overridden.Any(f => !c.IsPropertyOverridden(f)) || !SameOverrides(now, wanted, overridden)) unrestored++;
-            return c;
-        }
-
-        /// <summary>Whether <paramref name="now"/> has <paramref name="wanted"/>'s values in the overridden lengths, text height and arrow blocks.</summary>
-        private static bool SameOverrides(DimensionStyle now, DimensionStyle wanted, IReadOnlyList<DimensionStyle.Field> overridden)
-        {
             static bool Near(double p, double q) => Math.Abs(p - q) <= 1e-9 * Math.Max(1, Math.Max(Math.Abs(p), Math.Abs(q)));
-            foreach (var f in overridden)
-            {
-                bool ok = f switch
-                {
-                    DimensionStyle.Field.TextHeight => Near(now.TextHeight, wanted.TextHeight),
-                    DimensionStyle.Field.Arrowsize => Near(now.ArrowLength, wanted.ArrowLength),
-                    DimensionStyle.Field.LeaderArrowsize => Near(now.LeaderArrowLength, wanted.LeaderArrowLength),
-                    DimensionStyle.Field.TextGap => Near(now.TextGap, wanted.TextGap),
-                    DimensionStyle.Field.ExtensionLineExtension => Near(now.ExtensionLineExtension, wanted.ExtensionLineExtension),
-                    DimensionStyle.Field.ExtensionLineOffset => Near(now.ExtensionLineOffset, wanted.ExtensionLineOffset),
-                    DimensionStyle.Field.ArrowBlockId1 => now.ArrowBlockId1 == wanted.ArrowBlockId1,
-                    DimensionStyle.Field.ArrowBlockId2 => now.ArrowBlockId2 == wanted.ArrowBlockId2,
-                    DimensionStyle.Field.LeaderArrowBlock => now.LeaderArrowBlockId == wanted.LeaderArrowBlockId,
-                    _ => true,
-                };
-                if (!ok) return false;
-            }
-            return true;
+            bool kept = set && overridden.All(c.IsPropertyOverridden)
+                && expected.All(x => Near(x.Spec.Get(now), x.Value))
+                && (!overridden.Contains(DimensionStyle.Field.ArrowBlockId1) || now.ArrowBlockId1 == wanted.ArrowBlockId1)
+                && (!overridden.Contains(DimensionStyle.Field.ArrowBlockId2) || now.ArrowBlockId2 == wanted.ArrowBlockId2)
+                && (!overridden.Contains(DimensionStyle.Field.LeaderArrowBlock) || now.LeaderArrowBlockId == wanted.LeaderArrowBlockId);
+            if (!kept) unrestored++;
+            return c;
         }
 
         private GeometryBase Geometry(GeometryBase g)

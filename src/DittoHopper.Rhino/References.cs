@@ -68,15 +68,39 @@ internal static class References
     }
 
     /// <summary>
-    /// The dimension style fields that are lengths: an annotation that overrides one of these (other than the text height,
-    /// which Merge scales) can't be scaled into other units, and is listed.
+    /// A dimension style field that is a length: how to read and set it, and the factor a merge into other units converts
+    /// it by. Model lengths scale with the model; a roundoff is in its style's display units, so it scales only when those
+    /// are the model's units.
     /// </summary>
-    public static readonly DimensionStyle.Field[] LengthFields =
-    [
-        DimensionStyle.Field.ExtensionLineExtension, DimensionStyle.Field.ExtensionLineOffset, DimensionStyle.Field.Arrowsize,
-        DimensionStyle.Field.LeaderArrowsize, DimensionStyle.Field.Centermark, DimensionStyle.Field.TextGap,
-        DimensionStyle.Field.DimensionLineExtension, DimensionStyle.Field.BaselineSpacing, DimensionStyle.Field.FixedExtensionLength,
-        DimensionStyle.Field.LeaderLandingLength, DimensionStyle.Field.MaskBorder, DimensionStyle.Field.ToleranceUpperValue,
-        DimensionStyle.Field.ToleranceLowerValue, DimensionStyle.Field.Round, DimensionStyle.Field.AltRound,
-    ];
+    public sealed record Length(Func<DimensionStyle, double> Get, Action<DimensionStyle, double> Set, Func<DimensionStyle, double, double> Factor);
+
+    private static Length Model(Func<DimensionStyle, double> get, Action<DimensionStyle, double> set) => new(get, set, (_, s) => s);
+
+    /// <summary>
+    /// Every dimension style field that is a length (RhinoCommon 8.20's <see cref="DimensionStyle.Field"/>, audited, round 3):
+    /// what Merge converts in an annotation's overrides, and checks by value after. The rest are not lengths: flags, colours,
+    /// enums, text, ids, angles, ratios (length factors, dimension scale, tolerance and stack height scales), resolutions
+    /// (digits), and plot weights (in millimetres whatever the model's units).
+    /// </summary>
+    public static readonly IReadOnlyDictionary<DimensionStyle.Field, Length> Lengths = new Dictionary<DimensionStyle.Field, Length>
+    {
+        [DimensionStyle.Field.ExtensionLineExtension] = Model(d => d.ExtensionLineExtension, (d, v) => d.ExtensionLineExtension = v),
+        [DimensionStyle.Field.ExtensionLineOffset] = Model(d => d.ExtensionLineOffset, (d, v) => d.ExtensionLineOffset = v),
+        [DimensionStyle.Field.Arrowsize] = Model(d => d.ArrowLength, (d, v) => d.ArrowLength = v),
+        [DimensionStyle.Field.LeaderArrowsize] = Model(d => d.LeaderArrowLength, (d, v) => d.LeaderArrowLength = v),
+        [DimensionStyle.Field.Centermark] = Model(d => d.CentermarkSize, (d, v) => d.CentermarkSize = v),
+        [DimensionStyle.Field.TextGap] = Model(d => d.TextGap, (d, v) => d.TextGap = v),
+        [DimensionStyle.Field.TextHeight] = Model(d => d.TextHeight, (d, v) => d.TextHeight = v),
+        [DimensionStyle.Field.DimensionLineExtension] = Model(d => d.DimensionLineExtension, (d, v) => d.DimensionLineExtension = v),
+        [DimensionStyle.Field.ToleranceUpperValue] = Model(d => d.ToleranceUpperValue, (d, v) => d.ToleranceUpperValue = v),
+        [DimensionStyle.Field.ToleranceLowerValue] = Model(d => d.ToleranceLowerValue, (d, v) => d.ToleranceLowerValue = v),
+        [DimensionStyle.Field.BaselineSpacing] = Model(d => d.BaselineSpacing, (d, v) => d.BaselineSpacing = v),
+        [DimensionStyle.Field.MaskBorder] = Model(d => d.MaskOffset, (d, v) => d.MaskOffset = v),
+        [DimensionStyle.Field.FixedExtensionLength] = Model(d => d.FixedExtensionLength, (d, v) => d.FixedExtensionLength = v),
+        [DimensionStyle.Field.LeaderLandingLength] = Model(d => d.LeaderLandingLength, (d, v) => d.LeaderLandingLength = v),
+        [DimensionStyle.Field.Round] = new(d => d.Roundoff, (d, v) => d.Roundoff = v,
+            (d, s) => d.DimensionLengthDisplay == DimensionStyle.LengthDisplay.ModelUnits ? s : 1),
+        [DimensionStyle.Field.AltRound] = new(d => d.AlternateRoundoff, (d, v) => d.AlternateRoundoff = v,
+            (d, s) => d.AlternateDimensionLengthDisplay == DimensionStyle.LengthDisplay.ModelUnits ? s : 1),
+    };
 }

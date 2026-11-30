@@ -31,20 +31,6 @@ public interface IGeometryService
     StructureArrays? Structure(Guid a, Guid b);
 }
 
-/// <summary>
-/// Verifies a block definition's content when the two snapshots hashed on different grids, so their member hashes can't
-/// be compared (Sol's review round 2, item 3). A tally's geometry service may implement it.
-/// </summary>
-public interface IDefinitionVerifier
-{
-    /// <summary>
-    /// Whether definition <paramref name="a"/> (the whole's) and <paramref name="b"/> (the part's) hold the same members,
-    /// compared on a grid both can use: each member's geometry, attributes and layer (through <paramref name="layer"/>),
-    /// and each nested instance's definition (through <paramref name="block"/>) and placement. Null when it can't tell.
-    /// </summary>
-    bool? SameDefinition(Guid a, Guid b, Func<Guid, Guid?> layer, Func<Guid, Guid?> block);
-}
-
 public readonly record struct ShapeDeviation(double Max, double? Mean = null);
 
 public sealed record PointCorrespondence(IReadOnlyList<Vec3> A, IReadOnlyList<Vec3> B);

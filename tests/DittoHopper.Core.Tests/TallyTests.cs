@@ -225,25 +225,13 @@ public sealed class TallyTests
         Assert.Contains("Block definition Door changed", review.Rows.Single(r => r.Filter == RowFilter.Changed).Description);
     }
 
-    /// <summary>A geometry service that answers only the definition question, as told.</summary>
-    private sealed class Verifier(bool? answer) : IGeometryService, IDefinitionVerifier
-    {
-        public int Asked;
-        public bool? SameDefinition(Guid a, Guid b, Func<Guid, Guid?> layer, Func<Guid, Guid?> block) { Asked++; return answer; }
-        public ShapeDeviation? Deviation(Guid a, Guid b, Xform? moveA, double tolerance) => null;
-        public PointCorrespondence? CorrespondingPoints(Guid a, Guid b) => null;
-        public string? DataOnlyReason(Guid a, Guid b) => null;
-        public StructureArrays? Structure(Guid a, Guid b) => null;
-    }
-
     /// <summary>
-    /// Sol's review round 2, item 3: when the whole and a part hash on different grids, member hashes can't be compared,
-    /// and a member edit passed. The tally passes only on positive verification: each definition a paired instance uses is
-    /// compared on a common grid by the part's verifier; without one, or when it can't tell, the instance is ambiguous
-    /// ("can't verify block X"); when it differs, the instance is changed; only when it is the same does the tally pass.
+    /// Round 3 (coordinator decision: no geometric verifier): when the whole and a part hash on different grids, a
+    /// definition an instance uses is verified only by the same exact content key on both sides. No key, or another key,
+    /// makes the instance ambiguous: "can't verify block X (different tolerance or units)". Equal keys pass.
     /// </summary>
     [Fact]
-    public void ABlockOnAnotherGridPassesOnlyWhenVerified()
+    public void ABlockOnAnotherGridPassesOnlyWhenByteEqual()
     {
         var w = new SnapshotBuilder();
         var layer = w.Layer("Blocks");
@@ -252,31 +240,25 @@ public sealed class TallyTests
         var placed = w.Instance(layer, door);
         var part = w.Clone();
         part.Info = part.Info with { AbsoluteTolerance = 0.001, HashGrid = 0.001 };
-        part.EditBlock(inner, x => x with { ContentHash = 8 }); // the member edit the grids hide
 
-        TallyResult With(bool? answer, out Verifier v)
-        {
-            var verifier = v = new Verifier(answer);
-            return Tally.Run(w.Build(), [new TallyInput("B", part.Build())], geometry: _ => verifier);
-        }
-        var none = Run(w, null, part);
+        TallyResult With(Func<int?, Guid, string?>? keys) => Tally.Run(w.Build(), [new TallyInput("B", part.Build())], definitions: keys);
+        var none = With(null);
         Assert.False(none.Pass);
         var item = Assert.Single(none.Ambiguous);
         Assert.Equal(placed, item.Whole);
         Assert.Contains("can't verify block", item.Detail, StringComparison.Ordinal);
+        Assert.Contains("(different tolerance or units)", item.Detail, StringComparison.Ordinal);
 
-        var unknown = With(null, out _);
-        Assert.False(unknown.Pass);
-        Assert.Contains("can't verify block", Assert.Single(unknown.Ambiguous).Detail, StringComparison.Ordinal);
-
-        var differs = With(false, out _);
-        Assert.False(differs.Pass);
-        Assert.Contains(differs.Changed, i => i.Whole == placed && i.Change!.Change!.Property == PropertyKind.BlockContent);
-        Assert.Empty(differs.Ambiguous);
-
-        var same = With(true, out var asked);
+        var asked = new List<(int?, Guid)>();
+        var same = With((k, id) => { asked.Add((k, id)); return "key:" + id; });
         Assert.True(same.Pass, string.Join("; ", same.Why));
-        Assert.Equal(2, asked.Asked); // Door and Inner, each once
+        Assert.Contains((null, door), asked);
+        Assert.Contains((0, inner), asked); // the nested definition too
+
+        var nested = With((k, id) => id == inner && k == 0 ? "edited" : "key:" + id);
+        Assert.False(nested.Pass);
+        Assert.Contains("Inner", Assert.Single(nested.Ambiguous).Detail, StringComparison.Ordinal);
+        Assert.False(With((k, id) => k is null ? "key:" + id : null).Pass); // a key that can't be read
     }
 
     /// <summary>A GUID pairing whose geometry is exactly another object's is ambiguous, not a change.</summary>

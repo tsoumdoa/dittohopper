@@ -655,34 +655,56 @@ public sealed class SplitMergeTests(RhinoHost host, ITestOutputHelper output)
     });
 
     /// <summary>
-    /// Sol's review round 2, item 3: a part saved at a finer tolerance hashes on another grid, so the diff can't compare a
-    /// definition's member hashes, and a member moved 5 mm passed. The definition is now compared on the coarser grid: the
-    /// edit is a change of the instance; the unedited part, on the same finer grid, still passes.
+    /// Round 3 (coordinator decision): a definition on another grid or in other units passes only when its members are
+    /// byte for byte the same; otherwise the tally fails, as changed or "can't verify block X". Sol's three repros, each a
+    /// part saved at another tolerance or in other units: a member moved 0.98 mm; a nested placement scaled ×1000 with the
+    /// part in metres; two members' layers swapped inside a nested definition. And the same block, unchanged, passes, on the
+    /// same grid and (byte for byte) on another.
     /// </summary>
     [RhinoFact]
-    public void ReviewABlockMemberEditOnAnotherToleranceGridIsAChange() => host.Run(() =>
+    public void ReviewABlockOnAnotherGridOrUnitPassesOnlyByteForByte() => host.Run(() =>
     {
         string folder = Folder("review-block-grid");
-        DModel Make(string name, double tolerance, double offset) => Read(folder, name, f =>
+        DModel Make(string name, double tolerance, double offset = 0, global::Rhino.UnitSystem units = global::Rhino.UnitSystem.Millimeters,
+            double nestedScale = 1, bool swapLayers = false) => Read(folder, name, f =>
         {
             Model.Setup(f);
+            f.Settings.ModelUnitSystem = units;
             f.Settings.ModelAbsoluteTolerance = tolerance;
-            int layer = Model.Layer(f, "Blocks");
+            int red = Model.Layer(f, "Red"), blue = Model.Layer(f, "Blue");
             var leaf = Brep.CreateFromBox(new BoundingBox(new Point3d(offset, 0, 0), new Point3d(offset + 400, 50, 2000)));
-            int def = f.AllInstanceDefinitions.Add("Door", "", Point3d.Origin, [leaf], [Model.Attr(layer, "leaf")]);
-            var attributes = Model.Attr(layer, "door");
+            var frame = new LineCurve(new Point3d(0, 0, 0), new Point3d(0, 0, 2000));
+            f.AllInstanceDefinitions.Add("Handle", "", Point3d.Origin, [leaf, frame],
+                [Model.Attr(swapLayers ? blue : red, "leaf"), Model.Attr(swapLayers ? red : blue, "frame")]);
+            f.AllInstanceDefinitions.FindName("Handle")!.Id = Model.NameGuid("handle"); // one model's definitions, as a split's or a write's
+            var nested = new InstanceReferenceGeometry(Model.NameGuid("handle"), Transform.Scale(Point3d.Origin, nestedScale));
+            int door = f.AllInstanceDefinitions.Add("Door", "", Point3d.Origin, [nested], [Model.Attr(red, "nested")]);
+            f.AllInstanceDefinitions.FindName("Door")!.Id = Model.NameGuid("door-definition");
+            var attributes = Model.Attr(red, "door");
             attributes.ObjectId = Model.NameGuid("door");
-            f.Objects.AddInstanceObject(def, Transform.Translation(1000, 0, 0), attributes);
+            f.Objects.AddInstanceObject(door, Transform.Translation(1000, 0, 0), attributes);
         });
-        var whole = Make("whole.3dm", 0.01, 0);
-        var same = Make("same.3dm", 0.001, 0);
-        var edited = Make("edited.3dm", 0.001, 5);
-        Assert.False(RhinoDiff.Diff(whole.Snapshot, edited.Snapshot).Header.HashGridsMatch);
-        var t = Matched(whole, [edited]).Result;
-        Assert.False(t.Pass);
-        Assert.Contains(t.Changed, i => i.Change!.Change!.Property == PropertyKind.BlockContent && i.Change.Change.Key == "Door");
-        var ok = Matched(whole, [same]).Result;
-        Assert.True(ok.Pass, string.Join("; ", ok.Why));
+        var whole = Make("whole.3dm", 0.01);
+        static bool Fails(TallyResult t) =>
+            !t.Pass && (t.Changed.Count > 0 || t.Ambiguous.Any(i => i.Detail!.Contains("can't verify block", StringComparison.Ordinal)));
+
+        // Unchanged: passes on the same grid and units, and on another grid when the members are byte for byte the same.
+        var twin = Make("twin.3dm", 0.01);
+        Assert.True(Matched(whole, [twin]).Result.Pass);
+        var fine = Make("fine.3dm", 0.001);
+        Assert.False(RhinoDiff.Diff(whole.Snapshot, fine.Snapshot).Header.HashGridsMatch);
+        var unchanged = Matched(whole, [fine]).Result;
+        Assert.True(unchanged.Pass, string.Join("; ", unchanged.Why));
+
+        // A member moved 0.98 mm in a part on a finer grid.
+        var moved = Matched(whole, [Make("moved.3dm", 0.001, offset: 0.98)]).Result;
+        Assert.True(Fails(moved), string.Join("; ", moved.Why));
+        // The part in metres, the nested placement scaled ×1000.
+        var metres = Matched(whole, [Make("metres.3dm", 0.00001, units: global::Rhino.UnitSystem.Meters, nestedScale: 1000)]).Result;
+        Assert.True(Fails(metres), string.Join("; ", metres.Why));
+        // Two members' layers swapped inside the nested definition, on a finer grid.
+        var swapped = Matched(whole, [Make("swapped.3dm", 0.001, swapLayers: true)]).Result;
+        Assert.True(Fails(swapped), string.Join("; ", swapped.Why));
     });
 
     /// <summary>
@@ -722,6 +744,37 @@ public sealed class SplitMergeTests(RhinoHost host, ITestOutputHelper output)
         ModelWriter.Write(merged.Model, path, 8);
         using var back = File3dm.Read(path);
         Assert.Equal("FD30", back.AllInstanceDefinitions.FindName("Door (tagged)").UserDictionary.GetString("fire-rating"));
+    });
+
+    /// <summary>
+    /// Sol's review round 3, item 1: each definition's user dictionary holds its own GUID. Setting one definition's id aside
+    /// by replacing its bytes everywhere made the two dictionaries look alike, and they merged. Only the id field the layout
+    /// puts the id in is set aside now: the dictionaries differ, so the later one is renamed. Two definitions with the same
+    /// dictionary still merge.
+    /// </summary>
+    [RhinoFact]
+    public void ReviewAnIdInADefinitionsUserDataIsNeverSetAside() => host.Run(() =>
+    {
+        string folder = Folder("review-block-own-id");
+        DModel Make(string name, Action<InstanceDefinitionGeometry> data) => Read(folder, name, f =>
+        {
+            Model.Setup(f);
+            int layer = Model.Layer(f, "Blocks");
+            var leaf = Brep.CreateFromBox(new BoundingBox(new Point3d(0, 0, 0), new Point3d(400, 50, 2000)));
+            int def = f.AllInstanceDefinitions.Add("Door", "a door", Point3d.Origin, [leaf], [Model.Attr(layer, "leaf")]);
+            data(f.AllInstanceDefinitions.FindName("Door")!);
+            f.Objects.AddInstanceObject(def, Transform.Translation(1000, 0, 0), Model.Attr(layer, "door"));
+        });
+        var first = Make("first.3dm", d => d.UserDictionary.Set("self", d.Id));
+        var second = Make("second.3dm", d => d.UserDictionary.Set("self", d.Id));
+        Assert.NotEqual(first.Blocks.Single().Id, second.Blocks.Single().Id);
+        Assert.Equal(first.Blocks.Single().Id, first.Blocks.Single().Definition!.UserDictionary.GetGuid("self")); // the repro's premise
+        var merged = ModelMerge.Merge([first, second], []);
+        Assert.Equal(["Door", "Door (second)"], merged.Model.Blocks.Select(b => b.Name).Order(StringComparer.Ordinal));
+        Assert.Contains(merged.Report, l => l.Contains("Door (second)", StringComparison.Ordinal));
+
+        var rated = ModelMerge.Merge([Make("a.3dm", d => d.UserDictionary.Set("rating", "FD30")), Make("b.3dm", d => d.UserDictionary.Set("rating", "FD30"))], []);
+        Assert.Single(rated.Model.Blocks);
     });
 
     /// <summary>Item 6: same-named layers that differ only in user text are renamed, not merged (no field-picking).</summary>
@@ -965,6 +1018,58 @@ public sealed class SplitMergeTests(RhinoHost host, ITestOutputHelper output)
         Assert.Equal(500, seen.TextHeight, 6);
         Assert.Equal(250, seen.TextGap, 6);
         Assert.DoesNotContain(merged.Model.Losses, l => l.Contains("annotation", StringComparison.Ordinal));
+    });
+
+    /// <summary>
+    /// Sol's review round 3, item 2: a block member dimension overrides its upper tolerance, 0.19 m, in a model merged into
+    /// millimetres. The override was scaled by <c>ScaleLengthValues</c>, which doesn't convert it, and written at 0.19 with no
+    /// loss. Each length is now set from the original and its units, and read back: 190, or a loss listed before Write.
+    /// </summary>
+    [RhinoFact]
+    public void ReviewAMemberDimensionsToleranceOverrideIsConvertedOrListed() => host.Run(() =>
+    {
+        string folder = Folder("review-member-tolerance");
+        var mm = Read(folder, "base.3dm", f => { Model.Setup(f); Model.Add(f, new Point(Point3d.Origin), Model.Layer(f, "A"), "origin"); });
+        var site = Read(folder, "site.3dm", f =>
+        {
+            Model.Setup(f);
+            f.Settings.ModelUnitSystem = global::Rhino.UnitSystem.Meters;
+            f.Settings.ModelAbsoluteTolerance = 0.001;
+            int layer = Model.Layer(f, "Site");
+            Model.Block(f, "Gauge", [new LineCurve(Point3d.Origin, new Point3d(1, 0, 0))], [new ObjectAttributes { LayerIndex = layer }]);
+            Model.Add(f, new InstanceReferenceGeometry(f.AllInstanceDefinitions.FindName("Gauge")!.Id, Transform.Identity), layer, "gauge");
+        });
+        // The member dimension, made in memory with the site's style: 2 m long, its upper tolerance overridden.
+        var style = site.DimStyles[0];
+        var dimension = LinearDimension.Create(AnnotationType.Aligned, style, Plane.WorldXY, Vector3d.XAxis,
+            new Point3d(0, 0, 0), new Point3d(2, 0, 0), new Point3d(1, 0.5, 0), 0);
+        Assert.NotNull(dimension);
+        var own = style.Duplicate();
+        own.ToleranceUpperValue = 0.19;
+        own.SetFieldOverride(DimensionStyle.Field.ToleranceUpperValue);
+        Assert.True(dimension.SetOverrideDimStyle(own));
+        Assert.True(dimension.IsPropertyOverridden(DimensionStyle.Field.ToleranceUpperValue)); // the repro's premise
+        var edit = site.Edit();
+        var gauge = edit.Blocks.Single(x => x.Name == "Gauge");
+        var member = gauge.Members.Single();
+        edit.Blocks[edit.Blocks.IndexOf(gauge)] = gauge with { Members = [.. gauge.Members, new ObjectEntry(Model.NameGuid("dimension"), dimension, member.Attributes)] };
+        site = edit.Build();
+        // One template: the base's style has the site's id, so the scaled style is a new entry and the member is restyled.
+        var baseEdit = mm.Edit();
+        var baseStyle = baseEdit.DimStyles[0].Duplicate();
+        baseStyle.Id = style.Id;
+        baseStyle.Name = style.Name;
+        baseEdit.DimStyles[0] = baseStyle;
+        mm = baseEdit.Build();
+
+        var merged = ModelMerge.Merge([mm, site], []);
+        var result = merged.Model.Blocks.Single(x => x.Name == "Gauge").Members.Select(e => e.Shared).OfType<LinearDimension>().Single();
+        var mergedStyle = merged.Model.DimStyles.Single(d => d.Id == result.DimensionStyleId);
+        using var seen = result.GetDimensionStyle(mergedStyle);
+        bool listed = merged.Model.Losses.Any(l => l.Contains("annotation", StringComparison.Ordinal));
+        output.WriteLine($"upper tolerance {seen.ToleranceUpperValue}, overridden {result.IsPropertyOverridden(DimensionStyle.Field.ToleranceUpperValue)}, listed {listed}");
+        Assert.True(listed || result.IsPropertyOverridden(DimensionStyle.Field.ToleranceUpperValue) && Math.Abs(seen.ToleranceUpperValue - 190) < 1e-6,
+            $"upper tolerance {seen.ToleranceUpperValue}, and no loss listed");
     });
 
     /// <summary>
