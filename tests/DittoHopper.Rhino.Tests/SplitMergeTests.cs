@@ -815,6 +815,88 @@ public sealed class SplitMergeTests(RhinoHost host, ITestOutputHelper output)
     });
 
     /// <summary>
+    /// Sol's review round 6, item 1: a block holds a clipping plane whose participation list stores one layer index, Red's in
+    /// the whole and, its layer table reordered, Blue's in the part saved at a finer tolerance. Participation was checked
+    /// after the member was normalised into a Brep, which has none, so it passed. It is checked on the member as read now:
+    /// such a definition can't be verified across grids, and the tally fails.
+    /// </summary>
+    [RhinoFact]
+    public void ReviewAClippingPlanesParticipationInABlockIsNeverVerifiedAcrossGrids() => host.Run(() =>
+    {
+        string folder = Folder("review-clip-participation");
+        DModel Make(string name, double tolerance, bool reverse) => Read(folder, name, f =>
+        {
+            Model.Setup(f);
+            f.Settings.ModelAbsoluteTolerance = tolerance;
+            int red, blue;
+            if (reverse) (blue, red) = (Model.Layer(f, "Blue"), Model.Layer(f, "Red"));
+            else (red, blue) = (Model.Layer(f, "Red"), Model.Layer(f, "Blue"));
+            var clip = new ClippingPlaneSurface(Plane.WorldXY);
+            clip.SetClipParticipation([], [Math.Min(red, blue)], false); // the same stored index: Red in the whole, Blue in the part
+            clip.ParticipationListsEnabled = true;
+            int section = f.AllInstanceDefinitions.Add("Section", "", Point3d.Origin, [clip, new LineCurve(Point3d.Origin, new Point3d(100, 0, 0))],
+                [Model.Attr(red, "clip"), Model.Attr(red, "line")]);
+            f.AllInstanceDefinitions.FindName("Section")!.Id = Model.NameGuid("section");
+            var attributes = Model.Attr(red, "section");
+            attributes.ObjectId = Model.NameGuid("section-instance");
+            f.Objects.AddInstanceObject(section, Transform.Identity, attributes);
+        });
+        var whole = Make("whole.3dm", 0.01, reverse: false);
+        var part = Make("part.3dm", 0.001, reverse: true);
+        var clipped = whole.Blocks.Single().Members.Select(m => m.Shared).OfType<ClippingPlaneSurface>().Single();
+        Assert.NotNull(References.Participation(clipped)); // the repro's premise: the participation list survives the file
+        var t = Matched(whole, [part]).Result;
+        Assert.False(t.Pass);
+        Assert.Contains(t.Ambiguous, i => i.Detail!.Contains("can't verify block Section", StringComparison.Ordinal));
+    });
+
+    /// <summary>
+    /// Sol's review round 6, item 2: a block member text's parent style changes its font from Arial to Courier New, same id
+    /// and name, in a part saved at a finer tolerance. The font was read from the annotation alone, without its style, and
+    /// it passed. The effective style is resolved now (the parent from the model's own table, the annotation's overrides on
+    /// top), its font and its whole content compared: the font fails, and so does any other property the text inherits (a
+    /// gap, a height); the unedited part passes.
+    /// </summary>
+    [RhinoFact]
+    public void ReviewAMembersInheritedStyleIsComparedAcrossGrids() => host.Run(() =>
+    {
+        string folder = Folder("review-inherited-font");
+        var whole = Read(folder, "whole.3dm", f =>
+        {
+            Model.Setup(f);
+            int layer = Model.Layer(f, "Notes");
+            var text = TextEntity.Create("Gate", Plane.WorldXY, new DimensionStyle(), false, 0, 0);
+            int sign = f.AllInstanceDefinitions.Add("Sign", "", Point3d.Origin, [text], [Model.Attr(layer, "text")]);
+            var attributes = Model.Attr(layer, "sign");
+            attributes.ObjectId = Model.NameGuid("sign-instance");
+            f.Objects.AddInstanceObject(sign, Transform.Identity, attributes);
+        });
+        var member = (TextEntity)whole.Blocks.Single().Members.Single().Shared;
+        int k = whole.DimStyles.ToList().FindIndex(d => d.Id == member.DimensionStyleId);
+        Assert.True(k >= 0);
+        DModel Part(Action<DimensionStyle>? change)
+        {
+            var edit = whole.Edit();
+            edit.Settings = whole.Settings with { AbsoluteTolerance = 0.001 };
+            if (change is not null)
+            {
+                var style = edit.DimStyles[k].Duplicate(); // the same id and name
+                change(style);
+                edit.DimStyles[k] = style;
+            }
+            return edit.Build();
+        }
+        Assert.False(RhinoDiff.Diff(whole.Snapshot, Part(null).Snapshot).Header.HashGridsMatch);
+        Assert.True(Matched(whole, [Part(null)]).Result.Pass, "the unedited part passes");
+        Assert.NotEqual("Courier New", whole.DimStyles[k].Font.FamilyName);
+        var courier = Matched(whole, [Part(s => s.Font = global::Rhino.DocObjects.Font.FromQuartetProperties("Courier New", false, false))]).Result;
+        Assert.False(courier.Pass, "the parent style's font");
+        Assert.Contains(courier.Ambiguous, i => i.Detail!.Contains("can't verify block Sign", StringComparison.Ordinal));
+        Assert.False(Matched(whole, [Part(s => s.TextGap *= 2)]).Result.Pass, "the parent style's text gap");
+        Assert.False(Matched(whole, [Part(s => s.TextHeight *= 2)]).Result.Pass, "the parent style's text height");
+    });
+
+    /// <summary>
     /// Sol's review round 3, item 1: each definition's user dictionary holds its own GUID. Setting one definition's id aside
     /// by replacing its bytes everywhere made the two dictionaries look alike, and they merged. Only the id field the layout
     /// puts the id in is set aside now: the dictionaries differ, so the later one is renamed. Two definitions with the same
