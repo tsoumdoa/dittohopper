@@ -157,8 +157,10 @@ ambiguous. Parts straight from Split Model, or the Models a merge was made from,
 recorded when it made them (each object's and table entry's id in the whole), so a move to another layer or a
 duplicate in a missing object's place always shows. Parts read from files are matched by id, stable key and geometry;
 where those disagree (an id points at one object, the geometry at another, or a name at a third) the row is
-**ambiguous** and the tally fails. A tally passes only on what it could verify: a block definition it can't compare
-(a part saved at another tolerance whose members it can't read) is ambiguous too, "can't verify block X". An instance whose block definition changed, its own or a nested one, is changed. Table events (a layer renamed
+**ambiguous** and the tally fails. A tally passes only on what it could verify. **Known limit:** where the whole and a part have different
+tolerances or units, a block definition is verified only when its members are byte for byte the same; otherwise its
+instances are ambiguous, "can't verify block X (different tolerance or units)". So a merge of models in different
+units that holds blocks fails its tally with that reason, and says so. An instance whose block definition changed, its own or a nested one, is changed. Table events (a layer renamed
 by a prefix or a clash) are listed and never fail a tally. Pass is always set, and turns False when a live document
 the whole or a part came from changes; a Gate limits the tally to layers.
 

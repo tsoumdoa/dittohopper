@@ -278,8 +278,8 @@
        document it came from, and Model Diff watches and checks each;
     2. a name pairing hid a template's GUID after a round trip through disk: name pairings are evidence, apart from a
        `diff:uid`, and one the GUID or geometry contradicts is ambiguous (every heuristic pass audited: design.md);
-    3. a block member edit passed when the whole and a part had other tolerances: definitions are compared on the
-       coarser grid, and one that can't be compared is "can't verify block X";
+    3. a block member edit passed when the whole and a part had other tolerances: one that can't be verified is
+       "can't verify block X" (round 3 replaced the comparison on a common grid: below);
     4. same-named definitions merged though their own user data differed: compared whole now, identity aside; the
        writer carries a definition's user dictionary;
     5. a block member leader's arrow block didn't follow the merge when listed after its definition: member
@@ -287,6 +287,15 @@
     6. restyling a block member dropped its scaled text height override: every override is captured, scaled and set
        again (length overrides are scaled now, not listed);
     7. a Model merged with itself shared one provenance map on the tally: keyed by occurrence.
+  - Fixed after Sol's third review (at 9819a4a), each with its repro as a test that fails with the fix undone:
+    - no geometric verifier (coordinator decision): round 2's comparison on a common grid passed a 0.98 mm move, a
+      nested placement scaled ×1000 and a swap of members' layers. Across tolerances or units, a block definition is
+      verified only byte for byte; otherwise "can't verify block X (different tolerance or units)", and the tally
+      fails (a known limit for cross-unit merges with blocks);
+    - a definition's own id was set aside by replacing its bytes everywhere, so a dictionary entry holding the id
+      matched another's: only the id field the layout puts it in is cleared now, or the definitions differ;
+    - an annotation's tolerance override was written unconverted, unlisted: every length an annotation overrides is
+      set from the original's value and units, read back, and any mismatch listed.
   - **Breaking:** several items on Model Diff's B are a tally, not "the first, with a warning" (several on A are still
     the first, with a warning).
   - **Fixed in the writer:** v3a passed a text's face name ("Regular") as its font to `AddText`, which made a style
