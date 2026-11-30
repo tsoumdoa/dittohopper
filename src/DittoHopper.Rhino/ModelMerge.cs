@@ -522,8 +522,11 @@ public static class ModelMerge
         /// <summary>
         /// Two definitions of one name are the same when their members serialise alike (geometry, with nested definitions
         /// through the merge's map, and attributes with layers and other tables through it, their own ids aside), and their
-        /// description, URL, user text and link agree. Exact: when in doubt they differ, and the later one is renamed. A
-        /// definition holding an annotation is compared before the styles are merged, so it differs ("when in doubt").
+        /// description, URL, user text and link agree, and the definitions themselves serialise alike with their identity
+        /// (id, name, index) and member ids set aside (Sol's review round 2, item 4: no field-picking, so a definition's user
+        /// dictionary, other user data and units count). Exact: when in doubt they differ, and the later one is renamed. A
+        /// definition holding an annotation is compared before the styles are merged, so it differs ("when in doubt"); so
+        /// does one read from a file beside one made in code, whose definition data can't be compared.
         /// </summary>
         private static bool SameBlock(BlockEntry blk, List<ObjectEntry> members, BlockEntry existing)
         {
@@ -531,10 +534,22 @@ public static class ModelMerge
                 || blk.SourceArchive != existing.SourceArchive || !blk.UserText.SequenceEqual(existing.UserText) || members.Count != existing.Members.Count
                 || members.Any(e => e.Shared is AnnotationBase) || existing.Members.Any(e => e.Shared is AnnotationBase))
                 return false;
+            if ((blk.Definition is null) != (existing.Definition is null)) return false;
+            if (blk.Definition is { } mine && existing.Definition is { } theirs && !SameDefinitionData(mine, theirs)) return false;
             static string Key(ObjectEntry e) =>
                 Convert.ToHexString(ModelFingerprint.Normalised(e.Shared)) + "|" + Convert.ToHexString(ModelFingerprint.Normalised(ModelFingerprint.Anonymous(e.SharedAttributes)));
             return members.Select(Key).Order(StringComparer.Ordinal).SequenceEqual(existing.Members.Select(Key).Order(StringComparer.Ordinal), StringComparer.Ordinal);
         }
+
+        /// <summary>
+        /// A definition's own data, serialised whole (user data included), against another's of the same name: each side's
+        /// member ids cleared, and the definition's own id (and the CRC over it) set aside
+        /// (<see cref="ArchiveNormaliser.SameButOwnId"/>). A definition can't be copied through its serialization to set its id
+        /// (RhinoCommon can't read one back), nor its id set once its file is closed: both measured.
+        /// </summary>
+        internal static bool SameDefinitionData(InstanceDefinitionGeometry d, InstanceDefinitionGeometry like) =>
+            d.Name == like.Name && d.GetObjectIds().Length == like.GetObjectIds().Length
+            && ArchiveNormaliser.SameButOwnId(ModelFingerprint.Normalised(d, d.GetObjectIds()), ModelFingerprint.Normalised(like, like.GetObjectIds()), d.Id, like.Id);
 
         /// <summary>
         /// The model's dimension styles, parents first, scaled when the model is, their arrow blocks and parent mapped into

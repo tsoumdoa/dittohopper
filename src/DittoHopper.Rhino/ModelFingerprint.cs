@@ -34,6 +34,9 @@ internal static class ModelSnapshots
             snapshot.DocumentSerialNumber = live.Document;
             snapshot.DocumentVersion = live.ChangeCount;
         }
+        // Every live origin, not only the first (Sol's review round 2, item 1): a merge of two open documents is stale when
+        // either changes. An origin without a count can't be checked, so it is out of date at once (count -1).
+        snapshot.LiveOrigins = [.. m.Sources.Where(s => s.Document is not null).Select(s => new LiveOrigin(s.Document!.Value, s.ChangeCount ?? -1)).Distinct()];
         return snapshot;
     }
 }

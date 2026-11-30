@@ -125,7 +125,11 @@ internal static class SnapshotReader
         var definitions = src.Blocks.Where(b => !b.Linked).ToDictionary(b => b.Id,
             b => (IReadOnlyList<GeometryBase>)[.. b.Members.Where(m => m.Geometry is not null)
                 .Select(m => shared ? Normalised(m.Geometry!) : Owned(m.Geometry!))]);
-        return new RhinoSnapshot(model, geometry, names, definitions, owns: !shared);
+        var (materialNames, linetypeNames) = (Names(src.Materials), Names(src.Linetypes));
+        var attributes = src.Blocks.Where(b => !b.Linked).ToDictionary(b => b.Id,
+            b => (IReadOnlyList<ulong>)[.. b.Members.Where(m => m.Geometry is not null)
+                .Select(m => MemberHash(0, m.Attributes, 1, materialNames, linetypeNames))]);
+        return new RhinoSnapshot(model, geometry, names, definitions, owns: !shared) { DefinitionAttributes = attributes };
     }
 
     private static Dictionary<int, Guid> IndexToId(IEnumerable<ModelComponent> items)

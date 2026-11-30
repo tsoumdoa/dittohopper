@@ -181,7 +181,9 @@ public sealed class ModelDiffComponent : DittoComponent, IReviewHost
         if (liveB && !InRecordedSolution) return true;
         if (start is not { } moment) return run.BOutOfDate || run.BDocumentClosed;
         if (liveB && run.B.DocumentSerialNumber != startOpen) return true;
-        return run.B.DocumentSerialNumber is uint sn && run.B.DocumentVersion is long v && moment.Outdates(sn, v);
+        if (run.B.DocumentSerialNumber is uint sn && run.B.DocumentVersion is long v && moment.Outdates(sn, v)) return true;
+        // Every live origin of a B Model built from several documents (Sol's review round 2, item 1).
+        return run.B.LiveOrigins.Any(o => moment.Outdates(o.Document, o.Version));
     }
 
     /// <summary>The documents' change counts, opens and closes as of the start of the current (or last) top-level solution.</summary>
@@ -691,13 +693,14 @@ public sealed class ModelDiffComponent : DittoComponent, IReviewHost
     /// <summary>True while this component listens to B's document: only with a live B, a solved result, and a loaded definition.</summary>
     public bool Watching => watched.Count > 0;
 
-    private void Watch(DiffRun? run) => WatchDocuments(run?.B.DocumentSerialNumber is uint sn ? [sn] : []);
+    private void Watch(DiffRun? run) =>
+        WatchDocuments(run is null ? [] : run.B.LiveOrigins.Select(o => o.Document).Concat(run.B.DocumentSerialNumber is uint sn ? [sn] : []));
 
     /// <summary>
     /// The live documents a tally's whole and parts were copied from (v3b review, item 5): a tally is stale when any of
     /// them changes, as a diff is when its live B does.
     /// </summary>
-    private static IEnumerable<uint> LiveSources(TallyRun t) => t.Parts.Prepend(t.Whole).Select(s => s.DocumentSerialNumber).OfType<uint>().Distinct();
+    private static IEnumerable<uint> LiveSources(TallyRun t) => t.LiveOrigins.Select(o => o.Document).Distinct();
 
     /// <summary>Listens to what is shown: the diff's live B, the tally's live sources, or nothing.</summary>
     private void Rewatch()
@@ -736,11 +739,12 @@ public sealed class ModelDiffComponent : DittoComponent, IReviewHost
     /// </summary>
     private bool TallyStaleAtStart(TallyRun t)
     {
-        var live = t.Parts.Prepend(t.Whole).Where(s => s.DocumentSerialNumber is not null).ToList();
+        // Every live origin of the whole and of each part, a Model merged from several documents included (round 2, item 1).
+        var live = t.LiveOrigins;
         if (live.Count == 0) return false;
         if (!InRecordedSolution) return true;
         if (start is not { } moment) return t.OutOfDate;
-        return live.Any(s => s.DocumentVersion is long v ? moment.Outdates(s.DocumentSerialNumber!.Value, v) : true);
+        return live.Any(o => moment.Outdates(o.Document, o.Version));
     }
 
     /// <summary>Another document is the open one: a live B's card turns STALE at once (it reads it live), and a True Pass expires.</summary>

@@ -97,7 +97,12 @@ public sealed record TableEvent
 }
 
 /// <summary>How a pair was found. <see cref="Provenance"/>: a tally's part recorded which object of the whole it is (Split, Merge).</summary>
-public enum MatchedBy { StableKey, Guid, GeometryHash, ShapeSignature, Fuzzy, Manual, Provenance }
+public enum MatchedBy
+{
+    StableKey, Guid, GeometryHash, ShapeSignature, Fuzzy, Manual, Provenance,
+    /// <summary>A tally's pairing by a name unique in both models, kept apart from an explicit stable key (round 2, item 2).</summary>
+    Name,
+}
 
 /// <summary>One A object paired with one B object, with the evidence for it. Fuzzy pairs carry their score as confidence.</summary>
 public sealed record Match(Guid A, Guid B, MatchedBy By, double Confidence, int UnchangedProperties)

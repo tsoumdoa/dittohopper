@@ -94,6 +94,9 @@ public static class ModelWriter
                 // nesting level: each definition is an entry of its own. Set before the id: a definition whose id was set
                 // can't be read in this file any more.
                 foreach (var (key, value) in b.UserText) d.SetUserString(key, value);
+                // Its user dictionary too (round 2, item 4): a file keeps it. What else a definition holds that this can't carry
+                // (another plug-in's user data, its units) the audit lists.
+                if (b.Definition?.UserDictionary is { Count: > 0 } dictionary) d.UserDictionary.ReplaceContentsWith(dictionary);
                 if (!b.Linked && d.GetObjectIds() is { } members && members.Length == b.Members.Count)
                     for (int i = 0; i < members.Length; i++)
                     {

@@ -225,6 +225,60 @@ public sealed class TallyTests
         Assert.Contains("Block definition Door changed", review.Rows.Single(r => r.Filter == RowFilter.Changed).Description);
     }
 
+    /// <summary>A geometry service that answers only the definition question, as told.</summary>
+    private sealed class Verifier(bool? answer) : IGeometryService, IDefinitionVerifier
+    {
+        public int Asked;
+        public bool? SameDefinition(Guid a, Guid b, Func<Guid, Guid?> layer, Func<Guid, Guid?> block) { Asked++; return answer; }
+        public ShapeDeviation? Deviation(Guid a, Guid b, Xform? moveA, double tolerance) => null;
+        public PointCorrespondence? CorrespondingPoints(Guid a, Guid b) => null;
+        public string? DataOnlyReason(Guid a, Guid b) => null;
+        public StructureArrays? Structure(Guid a, Guid b) => null;
+    }
+
+    /// <summary>
+    /// Sol's review round 2, item 3: when the whole and a part hash on different grids, member hashes can't be compared,
+    /// and a member edit passed. The tally passes only on positive verification: each definition a paired instance uses is
+    /// compared on a common grid by the part's verifier; without one, or when it can't tell, the instance is ambiguous
+    /// ("can't verify block X"); when it differs, the instance is changed; only when it is the same does the tally pass.
+    /// </summary>
+    [Fact]
+    public void ABlockOnAnotherGridPassesOnlyWhenVerified()
+    {
+        var w = new SnapshotBuilder();
+        var layer = w.Layer("Blocks");
+        var inner = w.Block("Inner", content: 7);
+        var door = w.Block("Door", 1, inner);
+        var placed = w.Instance(layer, door);
+        var part = w.Clone();
+        part.Info = part.Info with { AbsoluteTolerance = 0.001, HashGrid = 0.001 };
+        part.EditBlock(inner, x => x with { ContentHash = 8 }); // the member edit the grids hide
+
+        TallyResult With(bool? answer, out Verifier v)
+        {
+            var verifier = v = new Verifier(answer);
+            return Tally.Run(w.Build(), [new TallyInput("B", part.Build())], geometry: _ => verifier);
+        }
+        var none = Run(w, null, part);
+        Assert.False(none.Pass);
+        var item = Assert.Single(none.Ambiguous);
+        Assert.Equal(placed, item.Whole);
+        Assert.Contains("can't verify block", item.Detail, StringComparison.Ordinal);
+
+        var unknown = With(null, out _);
+        Assert.False(unknown.Pass);
+        Assert.Contains("can't verify block", Assert.Single(unknown.Ambiguous).Detail, StringComparison.Ordinal);
+
+        var differs = With(false, out _);
+        Assert.False(differs.Pass);
+        Assert.Contains(differs.Changed, i => i.Whole == placed && i.Change!.Change!.Property == PropertyKind.BlockContent);
+        Assert.Empty(differs.Ambiguous);
+
+        var same = With(true, out var asked);
+        Assert.True(same.Pass, string.Join("; ", same.Why));
+        Assert.Equal(2, asked.Asked); // Door and Inner, each once
+    }
+
     /// <summary>A GUID pairing whose geometry is exactly another object's is ambiguous, not a change.</summary>
     [Fact]
     public void AGuidPairingWhoseGeometryIsAnotherObjectsIsAmbiguous()
@@ -241,6 +295,70 @@ public sealed class TallyTests
         // The geometry pairs b with the part's a, whose GUID is a's: ambiguous; a is then in no part.
         Assert.Contains(t.Ambiguous, i => i.Whole == b && i.PartObject == a && i.Detail!.Contains("GUID", StringComparison.Ordinal));
         Assert.Equal(a, Assert.Single(t.Missing).Whole);
+    }
+
+    /// <summary>
+    /// Sol's review round 2, item 2: two parts from one template, merged and read back from disk. The merge gave the later
+    /// part's object a new id; on disk that part still has the template's id, which in the whole is the first part's
+    /// object. Names unique in both models paired them before, as a stable key would, and the tally passed: the GUID says
+    /// otherwise, so the pairing is ambiguous and the tally fails.
+    /// </summary>
+    [Fact]
+    public void ANameMatchWhoseGuidIsAnotherObjectsIsAmbiguous()
+    {
+        var w = new SnapshotBuilder();
+        var layer = w.Layer("Walls");
+        var column = w.Object(layer, o => o with { Name = "column" }, hash: 111);
+        var beam = w.Object(layer, o => o with { Name = "beam" }, hash: 222); // the merge's new id for the later part's object
+        var first = w.Clone();
+        first.RemoveObject(beam);
+        var second = w.Clone();
+        second.RemoveObject(column);
+        second.Edit(beam, o => o with { Id = column }); // on disk: the template's id
+        var t = Run(w, null, first, second);
+        Assert.False(t.Pass);
+        var item = Assert.Single(t.Ambiguous);
+        Assert.Equal(beam, item.Whole);
+        Assert.Equal(column, item.PartObject);
+        Assert.Contains("paired by name", item.Detail, StringComparison.Ordinal);
+        // A name pairing is recorded as one, never as a stable key.
+        Assert.Equal(MatchedBy.Name, t.Diffs[1].MatchOfA(beam)!.By);
+    }
+
+    /// <summary>The same pairing by an explicit stable key (<c>diff:uid</c>) is the user's identity: it decides, and the tally passes.</summary>
+    [Fact]
+    public void AStableKeyDecidesOverATemplateGuid()
+    {
+        var w = new SnapshotBuilder();
+        var layer = w.Layer("Walls");
+        var column = w.Object(layer, o => o with { Name = "column", UserText = new Dictionary<string, string> { ["diff:uid"] = "c" } }, hash: 111);
+        var beam = w.Object(layer, o => o with { Name = "beam", UserText = new Dictionary<string, string> { ["diff:uid"] = "b" } }, hash: 222);
+        var first = w.Clone();
+        first.RemoveObject(beam);
+        var second = w.Clone();
+        second.RemoveObject(column);
+        second.Edit(beam, o => o with { Id = column });
+        var t = Run(w, null, first, second);
+        Assert.True(t.Pass, string.Join("; ", t.Why));
+        Assert.Equal(MatchedBy.StableKey, t.Diffs[1].MatchOfA(beam)!.By);
+    }
+
+    /// <summary>The audit: a hash pairing whose names are each another object's is ambiguous too.</summary>
+    [Fact]
+    public void AGeometryPairingWhoseNameIsAnotherObjectsIsAmbiguous()
+    {
+        var w = new SnapshotBuilder();
+        var layer = w.Layer("Walls");
+        var left = w.Object(layer, o => o with { Name = "left" }, hash: 111);
+        var right = w.Object(layer, o => o with { Name = "right" }, hash: 222);
+        var part = w.Clone();
+        // In the part, left has new ids and the names swapped, so names pair them one way and the geometry the other;
+        // the names claim first, and both name pairings are ambiguous by their geometry.
+        part.Edit(left, o => o with { Id = Guid.NewGuid(), Name = "right" });
+        part.Edit(right, o => o with { Id = Guid.NewGuid(), Name = "left" });
+        var t = Run(w, null, part);
+        Assert.False(t.Pass);
+        Assert.Equal(2, t.Ambiguous.Count);
     }
 
     /// <summary>A changed object keeps its id, so it is still found by GUID once no part found it by its geometry.</summary>

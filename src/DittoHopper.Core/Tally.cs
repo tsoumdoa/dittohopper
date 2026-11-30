@@ -167,6 +167,7 @@ public static class Tally
         var diffs = new List<DiffIndex>();
         var ambiguous = new List<TallyItem>();
         var partPairs = new List<List<Pair>>();
+        var definitionEdits = new List<IReadOnlySet<Guid>>();
         for (int k = 0; k < parts.Count; k++)
         {
             var ctx = contexts[k];
@@ -177,6 +178,13 @@ public static class Tally
                     ambiguous.Add(new TallyItem(TallyKind.Ambiguous, pair.A.Id, [k], pair.B.Id, "?") { Detail = why });
             var matched = ModelDiff.Finish(ctx, whole, parts[k].Snapshot, pairs, services[k]);
             diffs.Add(new DiffIndex(ModelDiff.Flag(matched, []), whole, parts[k].Snapshot));
+            var (edits, unverified) = VerifyDefinitions(ctx, pairs, services[k] as IDefinitionVerifier);
+            definitionEdits.Add(edits);
+            foreach (var (pair, name) in unverified)
+                ambiguous.Add(new TallyItem(TallyKind.Ambiguous, pair.A.Id, [k], pair.B.Id, "?")
+                {
+                    Detail = $"can't verify block {name}: the whole and {parts[k].Name} hash on different tolerance grids, and its content couldn't be compared on a common one",
+                });
         }
 
         var patterns = new LayerPatterns(gate ?? []);
@@ -212,7 +220,7 @@ public static class Tally
                 foreach (var pair in set.Objects) Add(pair, set);
             // An instance is changed when any definition it uses changed: its own (a diff reports that as a table event
             // only) or a nested one, whatever the comparer said.
-            foreach (var (pair, set) in DefinitionEdits(d, partPairs[k])) Add(pair, set);
+            foreach (var (pair, set) in DefinitionEdits(d, partPairs[k], definitionEdits[k])) Add(pair, set);
         }
         var ambiguousWhole = ambiguous.Select(i => i.Whole!.Value).ToHashSet();
         var missing = new List<TallyItem>();
@@ -320,23 +328,49 @@ public static class Tally
     }
 
     /// <summary>
-    /// Pairings the evidence disagrees about, in a part without provenance: a hash pairing of two objects whose GUIDs each
-    /// name another object on the other side (a duplicate moved into a missing object's place, or a template id), and a
-    /// GUID pairing whose geometry hash differs while another object on the other side has its partner's exact geometry.
+    /// Pairings the evidence disagrees about, in a part without provenance. Each heuristic pass is weighed against the other
+    /// evidence (Sol's review round 2, item 2: the audit):
+    /// <list type="bullet">
+    /// <item>a name pairing (a name unique in both models) whose GUIDs name another object on the other side, or whose
+    /// geometry differs while another object on the other side has its partner's exact geometry: a template's id after a
+    /// round trip through disk, or two names swapped;</item>
+    /// <item>a hash pairing whose GUIDs name another object on the other side (a duplicate moved into a missing object's
+    /// place, a template id), or whose names are each another object's;</item>
+    /// <item>a GUID pairing whose geometry is exactly another object's, or whose names are each another object's.</item>
+    /// </list>
+    /// A stable key (<c>diff:uid</c>) is an explicit identity the user stamped, not a heuristic: it decides, as provenance
+    /// does, and a difference in geometry is then a change.
     /// </summary>
     private static IEnumerable<(Pair Pair, string Why)> Conflicts(DiffContext ctx, List<Pair> pairs)
     {
         bool grids = ctx.Header.HashGridsMatch;
         var hashA = ctx.A.Objects.ToLookup(o => (o.Kind, o.Geometry.Hash));
         var hashB = ctx.B.Objects.ToLookup(o => (o.Kind, o.Geometry.Hash));
+        static Dictionary<string, Guid> Unique(IEnumerable<ObjectRecord> objects) =>
+            objects.Where(o => o.Name is { Length: > 0 }).GroupBy(o => o.Name!, StringComparer.Ordinal).Where(g => g.Count() == 1)
+                .ToDictionary(g => g.Key, g => g.Single().Id, StringComparer.Ordinal);
+        var namesA = Unique(ctx.A.Objects);
+        var namesB = Unique(ctx.B.Objects);
         foreach (var pair in pairs)
         {
             var (a, b) = (pair.A, pair.B);
-            if (pair.By == MatchedBy.GeometryHash && a.Id != b.Id && (ctx.A.ObjectById.ContainsKey(b.Id) || ctx.B.ObjectById.ContainsKey(a.Id)))
-                yield return (pair, "paired by geometry, but the part's object has the GUID of another object of the whole, or the whole's object's GUID is another object in the part");
-            else if (pair.By == MatchedBy.Guid && grids && a.Geometry.Hash != b.Geometry.Hash
-                && (hashA[(b.Kind, b.Geometry.Hash)].Any(o => o.Id != a.Id) || hashB[(a.Kind, a.Geometry.Hash)].Any(o => o.Id != b.Id)))
-                yield return (pair, "paired by GUID, but its geometry is exactly another object's");
+            bool guidElsewhere = a.Id != b.Id && (ctx.A.ObjectById.ContainsKey(b.Id) || ctx.B.ObjectById.ContainsKey(a.Id));
+            bool geometryElsewhere = grids && (a.Kind != b.Kind || a.Geometry.Hash != b.Geometry.Hash)
+                && (hashA[(b.Kind, b.Geometry.Hash)].Any(o => o.Id != a.Id) || hashB[(a.Kind, a.Geometry.Hash)].Any(o => o.Id != b.Id));
+            bool nameElsewhere = !string.Equals(a.Name ?? "", b.Name ?? "", StringComparison.Ordinal)
+                && (a.Name is { Length: > 0 } na && namesB.TryGetValue(na, out var ob) && ob != b.Id
+                    || b.Name is { Length: > 0 } nb && namesA.TryGetValue(nb, out var oa) && oa != a.Id);
+            string? why = pair.By switch
+            {
+                MatchedBy.Name when guidElsewhere => "paired by name, but the part's object has the GUID of another object of the whole, or the whole's object's GUID is another object in the part",
+                MatchedBy.Name when geometryElsewhere => "paired by name, but its geometry is exactly another object's",
+                MatchedBy.GeometryHash when guidElsewhere => "paired by geometry, but the part's object has the GUID of another object of the whole, or the whole's object's GUID is another object in the part",
+                MatchedBy.GeometryHash when nameElsewhere => "paired by geometry, but its name is another object's",
+                MatchedBy.Guid when geometryElsewhere => "paired by GUID, but its geometry is exactly another object's",
+                MatchedBy.Guid when nameElsewhere => "paired by GUID, but its name is another object's",
+                _ => null,
+            };
+            if (why is not null) yield return (pair, why);
         }
     }
 
@@ -345,29 +379,17 @@ public static class Tally
     /// nested ones, at any depth) that the part's diff reports as edited. Each is a change set of its own, caused by the
     /// definition's event.
     /// </summary>
-    private static IEnumerable<(ObjectPair Pair, ChangeSet Set)> DefinitionEdits(DiffIndex d, List<Pair> pairs)
+    private static IEnumerable<(ObjectPair Pair, ChangeSet Set)> DefinitionEdits(DiffIndex d, List<Pair> pairs, IReadOnlySet<Guid> verifiedEdits)
     {
         var edited = d.Result.TableEvents
             .Where(e => e is { Table: TableKind.Block, Kind: TableEventKind.PropertyChanged, Property: PropertyKind.Content } && e.B is not null)
-            .GroupBy(e => e.B!.Value).ToDictionary(g => g.Key, g => g.First());
+            .GroupBy(e => e.B!.Value).ToDictionary(g => g.Key, g => (string?)g.First().Id);
+        foreach (var def in verifiedEdits) edited.TryAdd(def, null);
         if (edited.Count == 0) yield break;
         var blocks = d.ModelB.Blocks.ToDictionary(b => b.Id);
-        HashSet<Guid> Closure(Guid def)
-        {
-            var set = new HashSet<Guid>();
-            var stack = new Stack<Guid>([def]);
-            while (stack.Count > 0)
-            {
-                var x = stack.Pop();
-                if (set.Add(x) && blocks.TryGetValue(x, out var b))
-                    foreach (var n in b.Nested) stack.Push(n.DefinitionId);
-            }
-            return set;
-        }
         foreach (var p in pairs.Where(p => p.A.BlockDefinitionId is not null && p.B.BlockDefinitionId is Guid))
-            foreach (var def in Closure(p.B.BlockDefinitionId!.Value).Where(edited.ContainsKey).Order())
+            foreach (var def in Closure(blocks, p.B.BlockDefinitionId!.Value).Where(edited.ContainsKey).Order())
             {
-                var e = edited[def];
                 string name = blocks.TryGetValue(def, out var b) ? b.Name : def.ToString();
                 var set = new ChangeSet
                 {
@@ -375,9 +397,62 @@ public static class Tally
                     Kind = ChangeKind.Modified,
                     Change = new PropertyChange(PropertyKind.BlockContent, name, null, null),
                     Objects = [],
-                    RootCauseEventId = e.Id,
+                    RootCauseEventId = edited[def],
                 };
                 yield return (new ObjectPair(p.A.Id, p.B.Id), set);
             }
+    }
+
+    /// <summary>A definition and every definition nested in it, at any depth.</summary>
+    private static HashSet<Guid> Closure(IReadOnlyDictionary<Guid, BlockRecord> blocks, Guid def)
+    {
+        var set = new HashSet<Guid>();
+        var stack = new Stack<Guid>([def]);
+        while (stack.Count > 0)
+        {
+            var x = stack.Pop();
+            if (set.Add(x) && blocks.TryGetValue(x, out var b))
+                foreach (var n in b.Nested) stack.Push(n.DefinitionId);
+        }
+        return set;
+    }
+
+    /// <summary>
+    /// Sol's review round 2, item 3: when the whole and a part hash on different grids, a definition's member hashes
+    /// can't be compared, and the diff compares only its nested definitions and member layers. The tally passes only on
+    /// positive verification, so every definition a paired instance uses (its own and the nested ones) is compared on a
+    /// common grid by the part's verifier: one that differs is an edit (its instances are changed), and one it can't
+    /// compare (no verifier, or it can't tell) makes each of those instances ambiguous: "can't verify block X".
+    /// </summary>
+    private static (IReadOnlySet<Guid> Edited, List<(Pair Pair, string Name)> Unverified) VerifyDefinitions(DiffContext ctx, List<Pair> pairs, IDefinitionVerifier? verifier)
+    {
+        var edited = new HashSet<Guid>();
+        var unverified = new List<(Pair, string)>();
+        if (ctx.Header.HashGridsMatch) return (edited, unverified);
+        var blocksB = ctx.B.Blocks.ToDictionary(b => b.Id);
+        var wholeOf = new Dictionary<Guid, Guid>();
+        foreach (var da in ctx.A.Blocks)
+            if (ctx.Blocks.Map(da.Id) is Guid b) wholeOf[b] = da.Id;
+        var verdicts = new Dictionary<Guid, bool?>();
+        bool? Verdict(Guid db)
+        {
+            if (verdicts.TryGetValue(db, out var v)) return v;
+            // A definition with no partner in the whole is a table event (added) the diff reports; its content has nothing to match.
+            v = !wholeOf.TryGetValue(db, out var da) ? true
+                : verifier?.SameDefinition(da, db, ctx.Layers.Map, ctx.Blocks.Map);
+            return verdicts[db] = v;
+        }
+        foreach (var p in pairs.Where(p => p.A.BlockDefinitionId is not null && p.B.BlockDefinitionId is Guid))
+        {
+            string? cannot = null;
+            foreach (var db in Closure(blocksB, p.B.BlockDefinitionId!.Value).Order())
+            {
+                var v = Verdict(db);
+                if (v == false) edited.Add(db);
+                else if (v is null) cannot ??= blocksB.TryGetValue(db, out var b) ? b.Name : db.ToString();
+            }
+            if (cannot is not null) unverified.Add((p, cannot));
+        }
+        return (edited, unverified);
     }
 }

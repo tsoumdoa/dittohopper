@@ -654,6 +654,76 @@ public sealed class SplitMergeTests(RhinoHost host, ITestOutputHelper output)
         Assert.Empty(RhinoDiff.Diff(a.Snapshot, gapped.Snapshot).ChangeSets);
     });
 
+    /// <summary>
+    /// Sol's review round 2, item 3: a part saved at a finer tolerance hashes on another grid, so the diff can't compare a
+    /// definition's member hashes, and a member moved 5 mm passed. The definition is now compared on the coarser grid: the
+    /// edit is a change of the instance; the unedited part, on the same finer grid, still passes.
+    /// </summary>
+    [RhinoFact]
+    public void ReviewABlockMemberEditOnAnotherToleranceGridIsAChange() => host.Run(() =>
+    {
+        string folder = Folder("review-block-grid");
+        DModel Make(string name, double tolerance, double offset) => Read(folder, name, f =>
+        {
+            Model.Setup(f);
+            f.Settings.ModelAbsoluteTolerance = tolerance;
+            int layer = Model.Layer(f, "Blocks");
+            var leaf = Brep.CreateFromBox(new BoundingBox(new Point3d(offset, 0, 0), new Point3d(offset + 400, 50, 2000)));
+            int def = f.AllInstanceDefinitions.Add("Door", "", Point3d.Origin, [leaf], [Model.Attr(layer, "leaf")]);
+            var attributes = Model.Attr(layer, "door");
+            attributes.ObjectId = Model.NameGuid("door");
+            f.Objects.AddInstanceObject(def, Transform.Translation(1000, 0, 0), attributes);
+        });
+        var whole = Make("whole.3dm", 0.01, 0);
+        var same = Make("same.3dm", 0.001, 0);
+        var edited = Make("edited.3dm", 0.001, 5);
+        Assert.False(RhinoDiff.Diff(whole.Snapshot, edited.Snapshot).Header.HashGridsMatch);
+        var t = Matched(whole, [edited]).Result;
+        Assert.False(t.Pass);
+        Assert.Contains(t.Changed, i => i.Change!.Change!.Property == PropertyKind.BlockContent && i.Change.Change.Key == "Door");
+        var ok = Matched(whole, [same]).Result;
+        Assert.True(ok.Pass, string.Join("; ", ok.Why));
+    });
+
+    /// <summary>
+    /// Sol's review round 2, item 4: two same-named definitions with the same members, one with a user dictionary on the
+    /// definition itself, merged as one and the dictionary was lost. Definitions are compared whole now: the later one is
+    /// renamed and reported; two that agree still merge; and what the writer can't keep of a definition is listed.
+    /// </summary>
+    [RhinoFact]
+    public void ReviewDefinitionsDifferingInTheirOwnUserDataAreRenamed() => host.Run(() =>
+    {
+        string folder = Folder("review-block-data");
+        DModel Make(string name, string? rating) => Read(folder, name, f =>
+        {
+            Model.Setup(f);
+            int layer = Model.Layer(f, "Blocks");
+            var leaf = Brep.CreateFromBox(new BoundingBox(new Point3d(0, 0, 0), new Point3d(400, 50, 2000)));
+            int def = f.AllInstanceDefinitions.Add("Door", "a door", Point3d.Origin, [leaf], [Model.Attr(layer, "leaf")]);
+            if (rating is not null) f.AllInstanceDefinitions.FindName("Door").UserDictionary.Set("fire-rating", rating);
+            f.Objects.AddInstanceObject(def, Transform.Translation(1000, 0, 0), Model.Attr(layer, "door"));
+        });
+        var first = Make("first.3dm", null);
+        var second = Make("second.3dm", null);
+        var plain = ModelMerge.Merge([first, second], []);
+        Assert.Single(plain.Model.Blocks); // the same definition: merged
+        Assert.DoesNotContain(plain.Report, l => l.Contains("Door (second)", StringComparison.Ordinal));
+
+        var tagged = Make("tagged.3dm", "FD30");
+        Assert.Equal("FD30", tagged.Blocks.Single().Definition!.UserDictionary.GetString("fire-rating"));
+        var merged = ModelMerge.Merge([first, tagged], []);
+        Assert.Equal(["Door", "Door (tagged)"], merged.Model.Blocks.Select(b => b.Name).Order(StringComparer.Ordinal));
+        Assert.Contains(merged.Report, l => l.Contains("Door (tagged)", StringComparison.Ordinal));
+        Assert.Equal("FD30", merged.Model.Blocks.Single(b => b.Name == "Door (tagged)").Definition!.UserDictionary.GetString("fire-rating"));
+        // The writer carries a definition's user dictionary, so nothing is lost; the audit would list what it couldn't carry.
+        foreach (string loss in merged.Model.Losses) output.WriteLine("loss: " + loss);
+        Assert.DoesNotContain(merged.Model.Losses, l => l.Contains("'Door (tagged)'", StringComparison.Ordinal));
+        string path = Path.Combine(folder, "merged.3dm");
+        ModelWriter.Write(merged.Model, path, 8);
+        using var back = File3dm.Read(path);
+        Assert.Equal("FD30", back.AllInstanceDefinitions.FindName("Door (tagged)").UserDictionary.GetString("fire-rating"));
+    });
+
     /// <summary>Item 6: same-named layers that differ only in user text are renamed, not merged (no field-picking).</summary>
     [RhinoFact]
     public void ReviewLayersDifferingInUserTextAreRenamed() => host.Run(() =>

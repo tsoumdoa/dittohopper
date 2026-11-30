@@ -91,8 +91,10 @@ public sealed class TallyRun
     public RhinoSnapshot SnapshotOf(int? part) => part is int k ? Parts[k] : Whole;
 
     /// <summary>A live document the whole or a part was copied from has changed or closed since: the tally is stale.</summary>
-    public bool OutOfDate => Parts.Prepend(Whole).Any(s => s.DocumentSerialNumber is uint sn
-        && (DocumentChanges.IsClosed(sn) || RhinoDoc.FromRuntimeSerialNumber(sn) is not { } doc || s.DocumentVersion is long v && DocumentChanges.Count(doc) != v));
+    public bool OutOfDate => Parts.Prepend(Whole).Any(s => s.LiveOutOfDate);
+
+    /// <summary>Every live document the whole and the parts were copied from, each with its count then (round 2, item 1).</summary>
+    public IReadOnlyList<LiveOrigin> LiveOrigins => [.. Parts.Prepend(Whole).SelectMany(s => s.LiveOrigins).Distinct()];
 
     /// <summary>The factor into a Rhino document's units of a snapshot's lengths (the whole's units without a document).</summary>
     public double Scale(int? part, RhinoDoc? doc)

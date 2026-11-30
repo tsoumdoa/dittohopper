@@ -327,6 +327,50 @@ public static class ArchiveNormaliser
         }
     }
 
+    /// <summary>
+    /// Whether two serializations are the same but for an entry's own id: <paramref name="a"/> with
+    /// <paramref name="idA"/> read as <paramref name="idB"/> is <paramref name="b"/>, except in 4-byte fields that are,
+    /// on each side, the CRC of the chunk that ends with them (a chunk's CRC covers its direct bytes, the id among them).
+    /// Every other difference counts (Sol's review round 2, item 4: two definitions compared whole, their identity aside).
+    /// A CRC is accepted only where a chunk header's length ends exactly there and the CRC holds on both sides, so a real
+    /// difference can't pass for one. When in doubt, they differ.
+    /// </summary>
+    public static bool SameButOwnId(byte[] a, byte[] b, Guid idA, Guid idB)
+    {
+        if (a.Length != b.Length) return false;
+        var x = (byte[])a.Clone();
+        byte[] own = idA.ToByteArray(), other = idB.ToByteArray();
+        for (int at = x.AsSpan().IndexOf(own); at >= 0;)
+        {
+            other.CopyTo(x, at);
+            int next = x.AsSpan(at + 16).IndexOf(own);
+            at = next < 0 ? -1 : at + 16 + next;
+        }
+        for (int i = 0; i < x.Length; i++)
+        {
+            if (x[i] == b[i]) continue;
+            int found = -1;
+            for (int w = Math.Max(0, i - 3); w <= i && found < 0; w++)
+                if (w + 4 <= x.Length && CrcEnds(a, w) && CrcEnds(b, w)) found = w;
+            if (found < 0) return false;
+            i = found + 3;
+        }
+        return true;
+    }
+
+    /// <summary>Whether the 4 bytes at <paramref name="w"/> are the CRC ending a chunk with a CRC whose header says it ends there.</summary>
+    private static bool CrcEnds(byte[] buf, int w)
+    {
+        for (int start = w; start >= 12; start--)
+        {
+            uint tcode = BinaryPrimitives.ReadUInt32LittleEndian(buf.AsSpan(start - 12, 4));
+            long length = BinaryPrimitives.ReadInt64LittleEndian(buf.AsSpan(start - 8, 8));
+            if (length != w + 4 - start || (tcode & ShortBit) != 0 || (tcode & CrcBit) == 0) continue;
+            if (Crc32.Append(0, buf.AsSpan(start, w - start)) == BinaryPrimitives.ReadUInt32LittleEndian(buf.AsSpan(w, 4))) return true;
+        }
+        return false;
+    }
+
     /// <summary>The CRC-32 opennurbs puts on its chunks (zlib's).</summary>
     public static class Crc32
     {

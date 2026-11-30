@@ -729,8 +729,9 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
             // A setting changed without an event to count it: count it now, so the live copy is taken again and the next
             // solution reviews the document as it is.
             foreach (var e in changed)
-                if (e.Model.LiveSource is { Document: uint sn } && RhinoDoc.FromRuntimeSerialNumber(sn) is { } live && !e.Model.OutOfDate)
-                    DocumentChanges.Note(live);
+                if (!e.Model.OutOfDate)
+                    foreach (var origin in e.Model.Sources)
+                        if (origin.Document is uint sn && RhinoDoc.FromRuntimeSerialNumber(sn) is { } live) DocumentChanges.Note(live);
             Say("Model changed since this review: Write waits for the next solution.");
             return;
         }

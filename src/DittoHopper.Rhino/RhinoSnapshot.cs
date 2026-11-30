@@ -52,6 +52,23 @@ public sealed class RhinoSnapshot : IDisposable
     /// </summary>
     public long? DocumentVersion { get; internal set; }
 
+    /// <summary>
+    /// Every live document this snapshot's content was copied from, each with its <see cref="DocumentChanges.Count"/> when
+    /// it was copied (Sol's review round 2, item 1): one for a live snapshot, all of them for a Model built from several (a
+    /// merge of two open documents). The snapshot is out of date when any of them has changed or closed.
+    /// <see cref="DocumentSerialNumber"/> and <see cref="DocumentVersion"/> stay the first, the document a live B is.
+    /// </summary>
+    public IReadOnlyList<LiveOrigin> LiveOrigins { get; internal set; } = [];
+
+    /// <summary>A live origin has changed or closed since, looked up now.</summary>
+    public bool LiveOutOfDate => LiveOrigins.Any(o => o.OutOfDate);
+
+    /// <summary>
+    /// Each definition's members' attribute hashes (grid-free), index by index with <see cref="DefinitionGeometry"/>: what a
+    /// definition is compared with on another grid besides its geometry (round 2, item 3).
+    /// </summary>
+    internal IReadOnlyDictionary<Guid, IReadOnlyList<ulong>> DefinitionAttributes { get; set; } = new Dictionary<Guid, IReadOnlyList<ulong>>();
+
     /// <summary>Owned copies of the top-level geometry, by object id.</summary>
     internal IReadOnlyDictionary<Guid, Entry> Geometry
     {
@@ -85,7 +102,7 @@ public sealed class RhinoSnapshot : IDisposable
     /// the view does nothing, and it is unusable once this snapshot is disposed.
     /// </summary>
     public RhinoSnapshot WithModel(ModelSnapshot model) =>
-        new(model, Geometry, Names, definitions, owner ?? this, owns) { DocumentSerialNumber = DocumentSerialNumber, DocumentVersion = DocumentVersion };
+        new(model, Geometry, Names, definitions, owner ?? this, owns) { DocumentSerialNumber = DocumentSerialNumber, DocumentVersion = DocumentVersion, LiveOrigins = LiveOrigins, DefinitionAttributes = DefinitionAttributes };
 
     /// <summary>
     /// A block definition's member geometry, in definition space (empty for a linked or unknown definition). Nested
@@ -192,6 +209,7 @@ public sealed class RhinoSnapshot : IDisposable
         var snapshot = SnapshotReader.Read(src);
         snapshot.DocumentSerialNumber = doc.RuntimeSerialNumber;
         snapshot.DocumentVersion = version;
+        snapshot.LiveOrigins = [new LiveOrigin(doc.RuntimeSerialNumber, version)];
         return snapshot;
     }
 
@@ -230,4 +248,12 @@ public static class RhinoDiff
     /// <summary>The scope-free part of the diff (<see cref="ModelDiff.Match"/>), with Rhino answering the geometry ladder.</summary>
     public static MatchedDiff Match(RhinoSnapshot a, RhinoSnapshot b, DiffSettings? settings = null) =>
         ModelDiff.Match(a.Model, b.Model, settings, new RhinoGeometryService(a, b));
+}
+
+/// <summary>A live document a snapshot was copied from, and its <see cref="DocumentChanges.Count"/> then.</summary>
+public readonly record struct LiveOrigin(uint Document, long Version)
+{
+    /// <summary>The document has changed or closed since, looked up now.</summary>
+    public bool OutOfDate =>
+        DocumentChanges.IsClosed(Document) || RhinoDoc.FromRuntimeSerialNumber(Document) is not { } doc || DocumentChanges.Count(doc) != Version;
 }

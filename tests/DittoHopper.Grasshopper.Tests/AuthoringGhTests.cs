@@ -236,6 +236,59 @@ public sealed class AuthoringGhTests(RhinoHost host, ITestOutputHelper output)
     });
 
     /// <summary>
+    /// Sol's review round 2, item 1: a Model merged from two open documents is out of date when either changes. The two
+    /// documents are merged, the merge is split, and both are held back; then the second document changes. Before the fix
+    /// a Model's snapshot named only its first live document, so the tally watched and checked that one and kept Pass True.
+    /// </summary>
+    [RhinoFact]
+    public void ATallyOfAMergeOfTwoOpenDocumentsGoesStaleWhenTheSecondChanges() => host.Run(() =>
+    {
+        Gh.Load();
+        string folder = Folder("tally-two-live");
+        var first = global::Rhino.RhinoDoc.OpenHeadless(Consultant(folder, "first.3dm", loose: 2));
+        var second = global::Rhino.RhinoDoc.OpenHeadless(Consultant(folder, "second.3dm", loose: 3));
+        try
+        {
+            DocumentChanges.Start();
+            var merged = ModelMerge.Merge([ModelReader.FromDocument(first), ModelReader.FromDocument(second)], []).Model;
+            Assert.Equal(2, merged.Sources.Count(s => s.Document is not null));
+            var split = ModelSplit.Split(merged, SplitRules.ByTopLevel());
+            Assert.Null(split.Error);
+            Assert.True(split.Models.Count >= 2);
+
+            using var doc = new GH_Document { Enabled = true, FilePath = Path.Combine(folder, "definition.gh") };
+            var heldA = new global::Grasshopper.Kernel.Parameters.Param_GenericObject();
+            heldA.CreateAttributes();
+            doc.AddObject(heldA, false);
+            heldA.PersistentData.Append(new ModelGoo(merged));
+            var heldB = new global::Grasshopper.Kernel.Parameters.Param_GenericObject();
+            heldB.CreateAttributes();
+            doc.AddObject(heldB, false);
+            foreach (var part in split.Models) heldB.PersistentData.Append(new ModelGoo(part));
+            var tally = Gh.Add<ModelDiffComponent>(doc);
+            Gh.Wire(heldA, tally.Params.Input[0]);
+            Gh.Wire(heldB, tally.Params.Input[1]);
+            Gh.Solve(doc);
+            Assert.Equal("TALLY PASS", tally.Verdict.Badge);
+            Assert.True(((GH_Boolean)Gh.Out(tally, 3).Single()).Value);
+
+            // The second document changes; a solution that expires nothing upstream follows.
+            var moved = second.Objects.First(o => o.Attributes.GetUserString(Model.TruthKey) == "loose-1");
+            second.Objects.Transform(moved, Transform.Translation(0, 0, 50), true);
+            DocumentChanges.Note(second);
+            Assert.True(tally.Stale);
+            doc.NewSolution(false, GH_SolutionMode.Silent);
+            Assert.False(((GH_Boolean)Gh.Out(tally, 3).Single()).Value);
+            Assert.Equal(VerdictTone.Stale, tally.Verdict.Tone);
+        }
+        finally
+        {
+            first.Dispose();
+            second.Dispose();
+        }
+    });
+
+    /// <summary>
     /// Sol's review, item 5: a stale tally never keeps a True Pass. The whole is the open document (Open Model, live), the
     /// parts are Split Model's; both are held back (as a Data Dam would), then the document changes. A solution that
     /// expires nothing upstream (another component's, say) must still turn Pass False: Model Diff watches every live source

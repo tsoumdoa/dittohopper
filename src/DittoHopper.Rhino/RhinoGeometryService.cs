@@ -14,7 +14,7 @@ namespace DittoHopper.Rhino;
 /// can't hide inside the other shape. Types with no shape to sample (text, dots, hatches, lights) compare their
 /// canonical hash after the move, when the hash grid is fine enough. Each pair's geometry is touched by one call at a time.
 /// </summary>
-public sealed class RhinoGeometryService : IGeometryService
+public sealed class RhinoGeometryService : IGeometryService, IDefinitionVerifier
 {
     private readonly RhinoSnapshot a, b;
     /// <summary>Multiplies B lengths into A's units.</summary>
@@ -30,6 +30,47 @@ public sealed class RhinoGeometryService : IGeometryService
         tolerance = a.Model.Info.AbsoluteTolerance;
         _ = a.Geometry; // throws if either snapshot was disposed
         _ = b.Geometry;
+    }
+
+    /// <summary>
+    /// A definition compared on the coarser of the two hash grids, B's geometry scaled into A's units first (Sol's review
+    /// round 2, item 3): each member as (layer, attributes, geometry hash), a nested instance as (definition, placement),
+    /// compared as multisets. Null when a definition's members aren't all known (a linked definition, say). Hashing on a
+    /// coarser grid can round two nearly equal members apart, never two different ones together beyond it: a difference
+    /// is reported, never hidden.
+    /// </summary>
+    public bool? SameDefinition(Guid da, Guid db, Func<Guid, Guid?> layer, Func<Guid, Guid?> block)
+    {
+        var ra = a.Model.Blocks.FirstOrDefault(x => x.Id == da);
+        var rb = b.Model.Blocks.FirstOrDefault(x => x.Id == db);
+        if (ra is null || rb is null) return null;
+        var (ga, gb) = (a.DefinitionGeometry(da), b.DefinitionGeometry(db));
+        if (!a.DefinitionAttributes.TryGetValue(da, out var aa) || !b.DefinitionAttributes.TryGetValue(db, out var ab)
+            || ga.Count != ra.Members.Count || gb.Count != rb.Members.Count || aa.Count != ga.Count || ab.Count != gb.Count)
+            return null;
+        if (ga.Count != gb.Count) return false;
+        double grid = Math.Max(a.Model.Info.HashGrid, b.Model.Info.HashGrid * scale);
+        var keysA = new List<(Guid?, ulong, ulong)>();
+        for (int i = 0; i < ga.Count; i++)
+        {
+            var g = ga[i];
+            keysA.Add(g is InstanceReferenceGeometry n
+                ? (block(n.ParentIdefId), aa[i], GeometryHasher.NestedPlacement(n, grid))
+                : (ra.Members[i].LayerId == Guid.Empty ? Guid.Empty : layer(ra.Members[i].LayerId), aa[i], GeometryHasher.Hash(g, grid, a.Names)));
+        }
+        var keysB = new List<(Guid?, ulong, ulong)>();
+        for (int i = 0; i < gb.Count; i++)
+        {
+            using var scaled = scale == 1 ? null : Transformed(gb[i], Transform.Scale(Point3d.Origin, scale));
+            var g = scaled ?? gb[i];
+            keysB.Add(g is InstanceReferenceGeometry n
+                ? (n.ParentIdefId, ab[i], GeometryHasher.NestedPlacement(n, grid))
+                : (rb.Members[i].LayerId, ab[i], GeometryHasher.Hash(g, grid, b.Names)));
+        }
+        static IEnumerable<(Guid?, ulong, ulong)> Sorted(List<(Guid?, ulong, ulong)> x) =>
+            x.OrderBy(k => k.Item1).ThenBy(k => k.Item2).ThenBy(k => k.Item3);
+        if (keysA.Any(k => k.Item1 is null)) return false; // a member's layer or nested definition has no partner in the part
+        return Sorted(keysA).SequenceEqual(Sorted(keysB));
     }
 
     public ShapeDeviation? Deviation(Guid ia, Guid ib, Xform? moveA, double tolerance)
