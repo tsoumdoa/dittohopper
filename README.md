@@ -165,8 +165,9 @@ delete. A file another write still holds (in another session, say) is left where
 
 With a **Gate**, a file that fails it stops the whole write. Writes happen only when you press **Write** or
 **Run** goes True (once per press); there is no automatic write (Write on every change was removed in
-0.3.0-beta.1; a definition saved with it on opens with a remark and writes nothing by itself). Five writes of one
-file within a minute by Run stop Run until you press Write.
+0.3.0-beta.1; a definition saved with it on opens with a remark and writes nothing by itself). Undo or Redo setting a
+connected toggle True isn't a press: nothing is written. Five writes of one file within a minute by Run pause Run for
+that file until you press Write (however long you wait).
 
 Some data can't be carried, and the body says so on each file it affects, before you press Write:
 

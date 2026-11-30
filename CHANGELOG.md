@@ -204,6 +204,9 @@
     happen only on a press of Write or Run. A definition saved with it on, or with round 7/8's exclusions, opens with
     a remark and writes nothing by itself. Clean up leaves a side file another write still holds ("in use by another
     write").
+  - Sol's twelfth review (round 12): a solution started by Undo or Redo never fires Run (a connected toggle restored
+    to True isn't a press; its value is the next edge's baseline); Run's five-a-minute pause is latched until a press
+    of Write for the file, which clears it and its history.
   - Limits found in RhinoCommon 8 (see design.md, "v3a as built"), each listed on the file it affects before Write:
     - `File3dm.AllViews` shares one table with `AllNamedViews` and, read first, empties both, so model views aren't
       carried and a file on disk is marked "not checked" for them; named views are carried.

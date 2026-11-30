@@ -121,6 +121,122 @@ public sealed class WriteSafetyGhTests(RhinoHost host, ITestOutputHelper output)
     });
 
     /// <summary>
+    /// Round 12, item 1 (Sol's repro): a Boolean Toggle on Run, restored to True by Undo or by Redo, isn't a press. The
+    /// toggle pressed True (written) and then False; another program saves the target; Undo (the toggle back to True),
+    /// Undo, another save, then Redo (True again): nothing is written. The restored value is the baseline: a later real
+    /// press, False then True, writes.
+    /// </summary>
+    [RhinoFact]
+    public void RunSetByUndoOrRedoNeverWrites() => host.Run(() =>
+    {
+        Gh.Load();
+        string folder = Folder("run-undo");
+        long now = 0;
+        SnapshotSource.Clock = () => now;
+        int saves = 0;
+        string target = Path.Combine(folder, "b.3dm");
+        void SavedElsewhere(GH_Document doc)
+        {
+            Small(folder, "b.3dm", z: 1000 + ++saves); // another program's save: the plan wants to write again
+            now += 10_000;
+            Unrelated(doc);
+            Gh.Solve(doc);
+        }
+        try
+        {
+            using var d = Build(folder, Small(folder, "a.3dm"), "b.3dm");
+            var toggle = new global::Grasshopper.Kernel.Special.GH_BooleanToggle();
+            toggle.CreateAttributes();
+            d.Doc.AddObject(toggle, false);
+            d.Write.Params.Input[5].AddSource(toggle);
+            Gh.Solve(d.Doc);
+            void Press(bool value)
+            {
+                toggle.RecordUndoEvent("Toggle"); // as a click on the toggle does
+                toggle.Value = value;
+                toggle.ExpireSolution(true);
+                Gh.Idle();
+            }
+            Press(true);
+            Assert.Equal(1, d.Write.FilesWritten);
+            Press(false);
+            SavedElsewhere(d.Doc);
+            Assert.True(d.Write.Files[0].Plan.WillWrite);
+            byte[] saved = File.ReadAllBytes(target);
+
+            d.Doc.UndoServer.PerformUndo(); // the toggle back to True
+            Gh.Idle();
+            Assert.True(toggle.Value);
+            Assert.Equal(1, d.Write.FilesWritten);
+            Assert.Equal(saved, File.ReadAllBytes(target));
+            Assert.Contains("Undo or Redo", d.Write.Status);
+
+            d.Doc.UndoServer.PerformUndo(); // back to False
+            Gh.Idle();
+            SavedElsewhere(d.Doc);
+            saved = File.ReadAllBytes(target);
+            d.Doc.UndoServer.PerformRedo(); // True again
+            Gh.Idle();
+            Assert.True(toggle.Value);
+            Assert.Equal(1, d.Write.FilesWritten);
+            Assert.Equal(saved, File.ReadAllBytes(target));
+
+            Press(false); // a real press
+            Press(true);
+            Assert.Equal(2, d.Write.FilesWritten);
+        }
+        finally { SnapshotSource.Clock = () => System.Environment.TickCount64; }
+    });
+
+    /// <summary>
+    /// Round 12, item 2 (Sol's probes): once Run has written a file five times within a minute, Run is paused for it, and
+    /// time passing doesn't lift the pause (the clock moved far past the window); a press of Write does, and Run writes
+    /// it again straight after.
+    /// </summary>
+    [RhinoFact]
+    public void RunPausedByItsLimitResumesOnlyAfterAWritePress() => host.Run(() =>
+    {
+        Gh.Load();
+        string folder = Folder("run-latched");
+        long now = 0;
+        SnapshotSource.Clock = () => now;
+        int saves = 0;
+        void SavedElsewhere() => Small(folder, "b.3dm", z: 1000 + ++saves);
+        try
+        {
+            using var d = Build(folder, Small(folder, "a.3dm"), "b.3dm");
+            void PressRun()
+            {
+                SavedElsewhere();
+                now += 1_000;
+                Gh.Set(d.Write.Params.Input[5], new GH_Boolean(false));
+                Gh.Solve(d.Doc);
+                Gh.Set(d.Write.Params.Input[5], new GH_Boolean(true));
+                Gh.Solve(d.Doc);
+            }
+            for (int i = 0; i < RunLimit.Limit + 1; i++) PressRun();
+            Assert.Equal(RunLimit.Limit, d.Write.FilesWritten);
+            Assert.Contains("until you press Write", d.Write.Status);
+
+            now += 10 * RunLimit.WindowMs; // ten minutes later
+            PressRun();
+            Assert.Equal(RunLimit.Limit, d.Write.FilesWritten); // still paused
+            Assert.Contains("until you press Write", d.Write.Status);
+
+            SavedElsewhere();
+            now += 10_000;
+            Unrelated(d.Doc);
+            Gh.Solve(d.Doc);
+            d.Write.ClickWrite(); // a press of Write
+            Gh.Idle();
+            Assert.Equal(RunLimit.Limit + 1, d.Write.FilesWritten);
+            PressRun();
+            Assert.Equal(RunLimit.Limit + 2, d.Write.FilesWritten); // Run writes again at once
+        }
+        finally { SnapshotSource.Clock = () => System.Environment.TickCount64; }
+    });
+
+    /// <summary>
     /// Sol's probe 5: Run held True writes once per press. A plan that wants to write after every write (here another
     /// program saves the file again each time) used to loop: each write's refresh found Run still True and wrote again.
     /// </summary>
@@ -821,7 +937,8 @@ public sealed class WriteSafetyGhTests(RhinoHost host, ITestOutputHelper output)
         string folder = Folder("legacy-auto");
         string target = Small(folder, "b.3dm", z: 100);
         byte[] before = File.ReadAllBytes(target);
-        using var d = Build(folder, Small(folder, "a.3dm"), target);
+        string source = Small(folder, "a.3dm");
+        using var d = Build(folder, source, target);
         string Read(Action<GH_IO.Serialization.GH_IWriter>? legacy)
         {
             var chunk = new GH_IO.Serialization.GH_LooseChunk("component");
@@ -832,8 +949,18 @@ public sealed class WriteSafetyGhTests(RhinoHost host, ITestOutputHelper output)
             Assert.True(copy.Read(chunk));
             using var doc = new GH_Document { Enabled = true, FilePath = d.Doc.FilePath };
             doc.AddObject(copy, false);
-            Gh.Solve(doc);
+            // Round 12 (Sol's gap): the copy reconnected to a source, so it has something to write, and nothing asks it to.
+            var open = Gh.Add<OpenModelComponent>(doc);
+            Gh.Set(open.Params.Input[0], new GH_String(source));
+            Gh.Wire(open.Params.Output[0], copy.Params.Input[0]);
+            doc.NewSolution(true, GH_SolutionMode.Silent); // (the queue isn't drained: what is posted stays visible)
             Assert.Empty(copy.RuntimeMessages(GH_RuntimeMessageLevel.Error));
+            Assert.True(copy.Summary.CanWrite, copy.Summary.Blocked);
+            Assert.Equal(target, Assert.Single(copy.Files).Path);
+            Assert.Equal(0, UiQueue.Pending);
+            Assert.Equal(0, copy.PostedWrites);
+            Gh.Idle();
+            Assert.Equal(before, File.ReadAllBytes(target));
             return string.Join("\n", copy.RuntimeMessages(GH_RuntimeMessageLevel.Remark));
         }
         Assert.DoesNotContain(WriteModelComponent.LegacyAutoNote, Read(null));

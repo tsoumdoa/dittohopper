@@ -193,7 +193,9 @@ live Model whose named views changed (no event counts it) not written. Round 5: 
 with Clean up; a filtered live Model written unless its source changed; a live SubD inside a block written. Round 6:
 one recapture of a live document per write. Round 11 (Write on every change removed, and with it rounds 6 to 10's
 auto-write tests): a definition saved with "Auto" True, or with a legacy "ManualOnly", reading without error,
-writing nothing, and saying so in one remark (hand-built chunks, each against a control).
+writing nothing, and saying so in one remark (hand-built chunks, each against a control; round 12: the copy
+reconnected to a source, able to write, with nothing queued). Round 12: a connected toggle set True by Undo and by Redo
+writing nothing (a real press after it writing), and Run's pause outlasting the clock until a press of Write.
 
 `AuthoringTests` (Core, always run) covers the token parser, rejected token values, partly qualified and extended
 paths, aliases (an administrative share included) and collisions, the plan and its quiet-change wording, the

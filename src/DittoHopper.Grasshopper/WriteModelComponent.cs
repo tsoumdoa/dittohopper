@@ -304,7 +304,10 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
         // Run is edge-triggered: each False → True press is consumed once, after the solution ends (and only if this solve has
         // no error). The first solve takes Run as it finds it (a toggle saved True doesn't write on open), and a solution this
         // component's own write started never runs it, so holding Run True can't loop.
-        runRequested = run && lastRun == false && !solveFromOwnRefresh;
+        // Nor does a solution an Undo or Redo started (round 12): Grasshopper restoring a toggle to True isn't a press. The
+        // value it restores becomes the baseline, so the next real False → True press writes.
+        runRequested = run && lastRun == false && !solveFromOwnRefresh && !undoSolution;
+        if (run && lastRun == false && undoSolution) runRestoredByUndo = true;
         lastRun = run;
         da.GetData(6, ref backup);
         int v = 8;
@@ -603,12 +606,31 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
 
     private enum Cause { Click, Run }
 
+    /// <summary>The next solution is one an Undo or Redo started: Run doesn't act on it (round 12).</summary>
+    private bool undoSolution, runRestoredByUndo;
+
+    /// <summary>
+    /// An Undo or Redo in this definition (raised before the solution it starts, measured): that solution never acts on
+    /// Run, and a write already asked for is dropped (the generation moves), as for any edit.
+    /// </summary>
+    protected override void UndoneOrRedone(GH_Document document)
+    {
+        undoSolution = true;
+        generation++;
+    }
+
     /// <summary>
     /// The end of a solution of this component's definition. Nothing is written here (an outer definition may still be
     /// solving): a click or a Run press is posted with the plan it saw, and checked again when it runs.
     /// </summary>
     protected override void SolutionEnded(GH_Document document)
     {
+        undoSolution = false; // (only the one solution an Undo or Redo started)
+        if (runRestoredByUndo)
+        {
+            runRestoredByUndo = false;
+            Say("Run was set True by Undo or Redo, which isn't a press: nothing was written. Set Run False and True again to write.");
+        }
         solveFromOwnRefresh = false;
         bool run = runRequested;
         runRequested = false;
@@ -715,6 +737,13 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
             return;
         }
         var entries = only is null ? Files : [.. Files.Where(f => only.Contains(f.Path, StringComparer.OrdinalIgnoreCase))];
+        if (cause == Cause.Click)
+        {
+            // A press of Write is never limited, and lifts Run's pause on the files it covers (round 12): Run writes them
+            // again from now on, its count started afresh.
+            runWarning = null;
+            foreach (var e in entries) runs.Clear(e.Path);
+        }
         // A live document's Model that changed since this review (its objects and tables, or a setting the writer writes)
         // is stale now, even if it wasn't when the plan was made.
         var recaptured = new Dictionary<uint, string>(); // each live document captured and fingerprinted once for this commit
@@ -736,11 +765,10 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
             return;
         }
         long now = SnapshotSource.Clock();
-        if (cause == Cause.Click) runWarning = null; // a press of Write is never limited, and clears the warning
         if (cause == Cause.Run && targets.FirstOrDefault(t => !runs.Allows(t.Path, now)) is { } busy)
         {
             runWarning = $"{System.IO.Path.GetFileName(busy.Path)} was written {RunLimit.Limit} times within a minute by Run, " +
-                "so Run writes nothing more for now: look for a loop, then press Write.";
+                "so Run doesn't write it until you press Write: look for a loop first.";
             Say(runWarning);
             ExpireSolution(false);
             return;
