@@ -127,7 +127,7 @@ layer and carried tables win. **Prefix** (none by default) puts text before each
 for every model or one per model: `{File}::` nests a model's layers under a layer named after its file, `{File}-`
 renames them (`{Name}` and `{Index}` work too). Entries with the same name in two models (layers by full path, block
 definitions, materials, linetypes, dimension styles) merge when they're identical; otherwise the later one is
-renamed `Walls (facade)` and what uses it follows. Identical means every property, user text included; only a
+renamed `Walls (facade)` and what uses it follows. Identical means every property, user text and a block definition's own user data included; only a
 layer's visible, locked and expanded state doesn't count: the earlier model's is kept. Groups are never merged. An object id two models share (files from one template) gets a new
 id for the later object, derived from its inputs, so a rerun gives the same ids. A model in other units is scaled
 into the base's. The **Report** lists every clash, rename, conversion and id change; it travels on the Model, so Write
@@ -156,8 +156,9 @@ first reason, and rows for objects missing from every part, in two or more parts
 ambiguous. Parts straight from Split Model, or the Models a merge was made from, are matched by what DittoHopper
 recorded when it made them (each object's and table entry's id in the whole), so a move to another layer or a
 duplicate in a missing object's place always shows. Parts read from files are matched by id, stable key and geometry;
-where those disagree (an id points at one object, the geometry at another) the row is **ambiguous** and the tally
-fails. An instance whose block definition changed, its own or a nested one, is changed. Table events (a layer renamed
+where those disagree (an id points at one object, the geometry at another, or a name at a third) the row is
+**ambiguous** and the tally fails. A tally passes only on what it could verify: a block definition it can't compare
+(a part saved at another tolerance whose members it can't read) is ambiguous too, "can't verify block X". An instance whose block definition changed, its own or a nested one, is changed. Table events (a layer renamed
 by a prefix or a clash) are listed and never fail a tally. Pass is always set, and turns False when a live document
 the whole or a part came from changes; a Gate limits the tally to layers.
 

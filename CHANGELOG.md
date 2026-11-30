@@ -229,8 +229,8 @@
     earlier model's wins and the Report says so. Document user text keeps the base's value. Object ids two models
     share (one template) get name-based ids for the later object; so do table ids taken under another name. A model
     in other units is scaled about the origin into the base's (geometry, block definitions once and their placements,
-    hatch patterns, dimension styles, text height overrides), with a warning; linetype dash lengths and other
-    annotation overrides aren't scaled and are listed as losses. Named views and named construction planes merge into
+    hatch patterns, dimension styles, and every annotation override), with a warning; linetype dash lengths aren't
+    scaled and are listed as losses. Named views and named construction planes merge into
     the base's carried tables; another model's notes and lights are listed as lost. The Report travels on the Model,
     and Write Model's rows show it.
   - **Split Model** (Model and the rule's inputs → Models, Names, Leftovers), on the Model panel. Rules from the
@@ -272,6 +272,21 @@
         named view from other units is left out and listed, as are annotation length overrides (every carried length
         audited: design.md);
     11. a tighter tolerance in the same units wasn't warned: it is.
+  - Fixed after Sol's second review (at 7487bfd), each with its repro as a test that fails with the fix undone. The
+    tally passes only on positive verification: what it can't verify fails it, with a reason.
+    1. a merge of two open documents tallied True after the second changed: a Model's snapshot lists every live
+       document it came from, and Model Diff watches and checks each;
+    2. a name pairing hid a template's GUID after a round trip through disk: name pairings are evidence, apart from a
+       `diff:uid`, and one the GUID or geometry contradicts is ambiguous (every heuristic pass audited: design.md);
+    3. a block member edit passed when the whole and a part had other tolerances: definitions are compared on the
+       coarser grid, and one that can't be compared is "can't verify block X";
+    4. same-named definitions merged though their own user data differed: compared whole now, identity aside; the
+       writer carries a definition's user dictionary;
+    5. a block member leader's arrow block didn't follow the merge when listed after its definition: member
+       annotations are remapped once every definition and style is in;
+    6. restyling a block member dropped its scaled text height override: every override is captured, scaled and set
+       again (length overrides are scaled now, not listed);
+    7. a Model merged with itself shared one provenance map on the tally: keyed by occurrence.
   - **Breaking:** several items on Model Diff's B are a tally, not "the first, with a warning" (several on A are still
     the first, with a warning).
   - **Fixed in the writer:** v3a passed a text's face name ("Regular") as its font to `AddText`, which made a style
