@@ -109,6 +109,7 @@ public sealed class ReviewPanel
         RowFilter.Doubled => t.Doubled.Count,
         RowFilter.Extra => t.Extra.Count,
         RowFilter.Changed => t.Changed.Count,
+        RowFilter.Ambiguous => t.Ambiguous.Count,
         RowFilter.Events => t.Events.Count,
         _ => 0,
     };

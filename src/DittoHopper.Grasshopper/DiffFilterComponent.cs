@@ -21,7 +21,7 @@ public sealed class DiffFilterComponent : DittoComponent
     public static IEnumerable<string> Kinds => ObjectKinds.Concat(Vocabulary.Names).Concat(DetectorIds);
 
     /// <summary>A tally's kinds: objects of the whole in no part, in two or more, objects only a part has, and changed ones.</summary>
-    public static readonly string[] TallyKinds = ["missing", "doubled", "extra", "changed"];
+    public static readonly string[] TallyKinds = ["missing", "doubled", "extra", "changed", "ambiguous"];
 
     public DiffFilterComponent()
         : base("Diff Filter", "Filter",
@@ -43,7 +43,7 @@ public sealed class DiffFilterComponent : DittoComponent
             $"flagged (any detector), needs look (flagged and not yet intended) or a detector ({string.Join(", ", DetectorIds)}); " +
             "review (fuzzy pairings to check; a pairing alone is not a change). Several: any of them. Empty: every change and pairing to review. " +
             "Table events, such as a block definition edited directly or a layer renamed, are not objects: they are in Events. " +
-            "For a tally (Model Diff with parts on B): missing, doubled (in two or more parts), extra or changed.",
+            "For a tally (Model Diff with parts on B): missing, doubled (in two or more parts), extra, changed or ambiguous.",
             GH_ParamAccess.list);
         p[1].Optional = true;
         p.AddTextParameter("Layers", "Layers",
@@ -156,6 +156,9 @@ public sealed class DiffFilterComponent : DittoComponent
                 string change = i.Change?.Change is { } c ? Describe.Change(c, d.GeometryOf(pair)) : "changed";
                 rows.Add(new(i.Parts[0], i.PartObject!.Value, $"{Describe.Object(d.ObjectB(i.PartObject.Value), i.PartObject.Value)} · changed in {tally.Names[i.Parts[0]]}: {change} · {i.Layer}"));
             }
+        if (Want("ambiguous"))
+            foreach (var i in r.Ambiguous.Where(i => layers.Matches(i.Layer)))
+                rows.Add(new(i.Parts[0], i.PartObject!.Value, $"{Describe.Object(r.Diffs[i.Parts[0]].ObjectB(i.PartObject.Value), i.PartObject.Value)} · ambiguous in {tally.Names[i.Parts[0]]}: {i.Detail} · {i.Layer}"));
         return rows;
     }
 

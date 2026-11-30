@@ -55,7 +55,11 @@ public static class ModelWriter
             f.Settings.ModelAngleToleranceRadians = s.AngleTolerance;
             f.Settings.ModelRelativeTolerance = s.RelativeTolerance;
 
-            var patterns = Add(f.AllHatchPatterns, m.HatchPatterns);
+            // Hatch patterns by the Model's index for each (a pattern from a file reports -1), to their place in this file.
+            int before = f.AllHatchPatterns.Count();
+            foreach (var p in m.HatchPatterns) f.AllHatchPatterns.Add(p);
+            if (f.AllHatchPatterns.Count() != before + m.HatchPatterns.Count) throw new InvalidDataException("A hatch pattern could not be added.");
+            var patterns = new IndexMap(m.HatchPatternIndices.Select((old, k) => (old, k)).GroupBy(x => x.old).ToDictionary(g => g.Key, g => before + g.First().k));
             var linetypes = Add(f.AllLinetypes, m.Linetypes);
             var materials = Add(f.AllMaterials, m.Materials);
             Add(f.AllDimStyles, m.DimStyles);

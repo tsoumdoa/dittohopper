@@ -42,7 +42,9 @@ public sealed class ModelDiffComponent : DittoComponent, IReviewHost
     /// <summary>The last solve output Pass = True: the stale checks watch for it to stop holding.</summary>
     private bool lastPass;
     private BoundingBox focusBox = BoundingBox.Empty;
-    private uint? watched;
+    /// <summary>The live documents this component listens to: a live B's, or every live source of a tally's whole and parts.</summary>
+    private readonly HashSet<uint> watched = [];
+    private bool subscribed;
     private SizeF size = DefaultSize;
 
     public ModelDiffComponent()
@@ -410,7 +412,10 @@ public sealed class ModelDiffComponent : DittoComponent, IReviewHost
             AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, $"A tally has one whole on A; A has {count} items. Using the first.");
         RhinoSnapshot? whole;
         DiffSettings settings;
-        var parts = new List<(string Name, RhinoSnapshot Part)>();
+        var parts = new List<(string Name, RhinoSnapshot Part, Model? Model)>();
+        IGH_Goo? wholeGoo = null;
+        da.GetData(0, ref wholeGoo);
+        var wholeModel = Unwrap<Model>(wholeGoo);
         try
         {
             whole = Side(da, 0, live: false);
@@ -419,9 +424,9 @@ public sealed class ModelDiffComponent : DittoComponent, IReviewHost
             settings = given;
             foreach (var goo in onB)
             {
-                if (Unwrap<Model>(goo) is { } model) parts.Add((model.Name.Length > 0 ? model.Name : model.Label, model.Snapshot));
+                if (Unwrap<Model>(goo) is { } model) parts.Add((model.Name.Length > 0 ? model.Name : model.Label, model.Snapshot, model));
                 else if (goo is GH_String { Value: { Length: > 0 } path } && !string.IsNullOrWhiteSpace(path))
-                    parts.Add((System.IO.Path.GetFileNameWithoutExtension(path.Trim()), sources.File(path, out _)));
+                    parts.Add((System.IO.Path.GetFileNameWithoutExtension(path.Trim()), sources.File(path, out _), null));
                 else
                 {
                     AddRuntimeMessage(GH_RuntimeMessageLevel.Error, $"B's parts need DittoHopper Models (Split Model, Open Model) or .3dm paths, not {goo?.TypeName ?? "nothing"}.");
@@ -447,7 +452,7 @@ public sealed class ModelDiffComponent : DittoComponent, IReviewHost
         {
             try
             {
-                run = TallyRun.Run(whole, parts, key, gate.Text);
+                run = TallyRun.Run(whole, parts, wholeModel, key, gate.Text);
             }
             catch (Exception ex) when (ex is InvalidDataException or ArgumentException or ObjectDisposedException)
             {
@@ -463,7 +468,7 @@ public sealed class ModelDiffComponent : DittoComponent, IReviewHost
             AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, $"No layer of the whole or a part matches {string.Join(", ", run.Result.GateUnmatched)}.");
         if (!ReferenceEquals(State.Review, review)) State.Attach(review);
         Tally = solvedTally = run;
-        Watch(null);
+        WatchDocuments(LiveSources(run));
         var doc = SnapshotSource.OpenDocument(this);
         da.SetData(0, new TallyGoo(run));
         da.SetData(1, new TallyGoo(run.Subset(State.Visible)));
@@ -472,9 +477,10 @@ public sealed class ModelDiffComponent : DittoComponent, IReviewHost
             da.SetDataList(2, run.GeometryOf(focus, doc).Select(g => Geometry.ToGoo(g)));
             AddFocus(run.Of(focus, doc));
         }
-        staleAtSolve = sources.StaleRead || run.OutOfDate;
+        // Pass as of the start of this solution, as for a live B (v3b review, item 5).
+        staleAtSolve = sources.StaleRead || TallyStaleAtStart(run);
         lastPass = State.Verdict(staleAtSolve).Pass is true;
-        if (staleAtSolve && sources.StaleRead && OnPingDocument() is { } owner) FollowUp(owner);
+        if (staleAtSolve && OnPingDocument() is { } owner) FollowUp(owner);
         da.SetData(3, lastPass);
         Message = lastPass ? "Tally pass" : "Tally fail";
     }
@@ -683,25 +689,58 @@ public sealed class ModelDiffComponent : DittoComponent, IReviewHost
     // ---- Stale: follow B's document while it is the open document. ----
 
     /// <summary>True while this component listens to B's document: only with a live B, a solved result, and a loaded definition.</summary>
-    public bool Watching => watched is not null;
+    public bool Watching => watched.Count > 0;
 
-    private void Watch(DiffRun? run)
+    private void Watch(DiffRun? run) => WatchDocuments(run?.B.DocumentSerialNumber is uint sn ? [sn] : []);
+
+    /// <summary>
+    /// The live documents a tally's whole and parts were copied from (v3b review, item 5): a tally is stale when any of
+    /// them changes, as a diff is when its live B does.
+    /// </summary>
+    private static IEnumerable<uint> LiveSources(TallyRun t) => t.Parts.Prepend(t.Whole).Select(s => s.DocumentSerialNumber).OfType<uint>().Distinct();
+
+    /// <summary>Listens to what is shown: the diff's live B, the tally's live sources, or nothing.</summary>
+    private void Rewatch()
+    {
+        if (Run is { } run) Watch(run);
+        else WatchDocuments(Tally is { } t ? LiveSources(t) : []);
+    }
+
+    private void WatchDocuments(IEnumerable<uint> serials)
     {
         // An unloaded or closing definition listens to nothing, even when forced to solve; loading it watches again.
-        uint? sn = OnPingDocument()?.Context is GH_DocumentContext.Unloaded or GH_DocumentContext.Close ? null : run?.B.DocumentSerialNumber;
-        if (sn == watched) return;
-        if (watched is not null)
+        var set = OnPingDocument()?.Context is GH_DocumentContext.Unloaded or GH_DocumentContext.Close ? [] : serials.ToHashSet();
+        if (set.SetEquals(watched)) return;
+        watched.Clear();
+        watched.UnionWith(set);
+        if (watched.Count > 0 && !subscribed)
+        {
+            DocumentChanges.Start();
+            DocumentChanges.Changed += OnDocumentChanged;
+            DocumentChanges.Closed += OnDocumentChanged;
+            RhinoDoc.ActiveDocumentChanged += OnActiveDocumentChanged;
+            subscribed = true;
+        }
+        else if (watched.Count == 0 && subscribed)
         {
             DocumentChanges.Changed -= OnDocumentChanged;
             DocumentChanges.Closed -= OnDocumentChanged;
             RhinoDoc.ActiveDocumentChanged -= OnActiveDocumentChanged;
+            subscribed = false;
         }
-        watched = sn;
-        if (sn is null) return;
-        DocumentChanges.Start();
-        DocumentChanges.Changed += OnDocumentChanged;
-        DocumentChanges.Closed += OnDocumentChanged;
-        RhinoDoc.ActiveDocumentChanged += OnActiveDocumentChanged;
+    }
+
+    /// <summary>
+    /// The tally's staleness as of the solution's start, judged as a live B's is: a live source whose document changed or
+    /// closed since it was copied, or a solution with no start record for this component, is stale.
+    /// </summary>
+    private bool TallyStaleAtStart(TallyRun t)
+    {
+        var live = t.Parts.Prepend(t.Whole).Where(s => s.DocumentSerialNumber is not null).ToList();
+        if (live.Count == 0) return false;
+        if (!InRecordedSolution) return true;
+        if (start is not { } moment) return t.OutOfDate;
+        return live.Any(s => s.DocumentVersion is long v ? moment.Outdates(s.DocumentSerialNumber!.Value, v) : true);
     }
 
     /// <summary>Another document is the open one: a live B's card turns STALE at once (it reads it live), and a True Pass expires.</summary>
@@ -722,7 +761,7 @@ public sealed class ModelDiffComponent : DittoComponent, IReviewHost
     /// </summary>
     private void OnDocumentChanged(RhinoDoc doc)
     {
-        if (doc.RuntimeSerialNumber != watched) return;
+        if (!watched.Contains(doc.RuntimeSerialNumber)) return;
         global::Grasshopper.Instances.InvalidateCanvas();
         ExpireIfStale();
     }
@@ -803,7 +842,7 @@ public sealed class ModelDiffComponent : DittoComponent, IReviewHost
         bool filesChanged = sources.Preflight();
         if (Locked) return;
         // A file read last time changed (or came back): even with no result shown, so a missing file is read again.
-        if (filesChanged || (lastPass && Run is { } run && StaleAtStart(run))) ExpireSolution(false);
+        if (filesChanged || (lastPass && Run is { } run && StaleAtStart(run)) || (lastPass && Tally is { } t && TallyStaleAtStart(t))) ExpireSolution(false);
     }
 
     /// <summary>Pasted into another definition: the old one's solution-start record and pending callbacks don't apply.</summary>
@@ -814,7 +853,7 @@ public sealed class ModelDiffComponent : DittoComponent, IReviewHost
         expiryPending = followUpPending = false;
         followUpExpired = fromFollowUp = false;
         sources.Moved();
-        Watch(Run);
+        Rewatch();
     }
 
     public override void RemovedFromDocument(GH_Document document)
@@ -832,10 +871,10 @@ public sealed class ModelDiffComponent : DittoComponent, IReviewHost
     {
         sources.ContextChanged(context);
         if (context is GH_DocumentContext.Close or GH_DocumentContext.Unloaded) Watch(null);
-        else if (context == GH_DocumentContext.Loaded && Run is not null)
+        else if (context == GH_DocumentContext.Loaded && (Run is not null || Tally is not null))
         {
             // Edits (or a close) while this definition was in the background weren't heard: check now.
-            Watch(Run);
+            Rewatch();
             global::Grasshopper.Instances.InvalidateCanvas();
             ExpireIfStale();
         }

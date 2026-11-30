@@ -91,6 +91,7 @@ public static class Describe
         MatchedBy.GeometryHash => "hash",
         MatchedBy.ShapeSignature => "shape",
         MatchedBy.Fuzzy => "fuzzy",
+        MatchedBy.Provenance => "provenance",
         _ => "manual",
     };
 

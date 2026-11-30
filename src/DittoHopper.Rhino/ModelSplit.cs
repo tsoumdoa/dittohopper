@@ -90,6 +90,7 @@ public static class ModelSplit
             var b = model.Edit();
             b.Name = name;
             b.Label = name;
+            b.Lineage = new ModelLineage { SplitOf = whole }; // its ids are the whole's: a tally of the whole against it decides by that
             b.Report.Add($"Part '{name}' of {(whole.Label.Length > 0 ? whole.Label : "the model")}: {Describe.Plural(objects.Count, "object")}.");
             // A part can't keep a current layer it doesn't hold: it has none of its own, and the file written makes one current.
             if (whole.Settings.CurrentLayer is Guid current && !model.Layers.Any(l => l.Id == current))

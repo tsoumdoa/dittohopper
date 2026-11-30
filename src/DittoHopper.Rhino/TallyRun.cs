@@ -27,19 +27,61 @@ public sealed class TallyRun
     /// Tallies <paramref name="whole"/> against <paramref name="parts"/> with Rhino answering the geometry ladder for pairs
     /// whose hashes differ. Part names repeat? Each later one gets "#2", "#3", so the rows can tell them apart.
     /// </summary>
-    public static TallyRun Run(RhinoSnapshot whole, IReadOnlyList<(string Name, RhinoSnapshot Part)> parts, DiffSettings? settings = null, IReadOnlyList<string>? gate = null)
+    public static TallyRun Run(RhinoSnapshot whole, IReadOnlyList<(string Name, RhinoSnapshot Part)> parts, DiffSettings? settings = null, IReadOnlyList<string>? gate = null) =>
+        Run(whole, [.. parts.Select(p => (p.Name, p.Part, (Model?)null))], null, settings, gate);
+
+    /// <summary>
+    /// The tally, with the Models where there are some: a part Split Model cut from this whole, or the whole a Merge Models
+    /// made from this part, carries provenance, and it decides (v3b review). Parts without it are matched (the fallback).
+    /// </summary>
+    public static TallyRun Run(RhinoSnapshot whole, IReadOnlyList<(string Name, RhinoSnapshot Part, Model? Model)> parts, Model? wholeModel,
+        DiffSettings? settings = null, IReadOnlyList<string>? gate = null)
     {
         var names = new List<string>();
-        foreach (var (name, _) in parts)
+        foreach (var (name, _, _) in parts)
         {
             string n = name.Length > 0 ? name : $"part {names.Count}";
             string unique = n;
             for (int k = 2; names.Contains(unique, StringComparer.OrdinalIgnoreCase); k++) unique = $"{n} #{k}";
             names.Add(unique);
         }
-        var inputs = parts.Select((p, k) => new TallyInput(names[k], p.Part.Model)).ToList();
+        var inputs = parts.Select((p, k) => new TallyInput(names[k], p.Part.Model) { Provenance = ProvenanceOf(whole, wholeModel, p.Part, p.Model) }).ToList();
         var result = Tally.Run(whole.Model, inputs, settings, k => new RhinoGeometryService(whole, parts[k].Part), gate);
         return new TallyRun(result, whole, [.. parts.Select(p => p.Part)], names);
+    }
+
+    /// <summary>
+    /// What decides a part's identities, when anything does: the part is a Split part (or filtered from one) of this very
+    /// whole, so its ids are the whole's; or the whole is a Merge (or filtered from one) of this very part, which recorded
+    /// the id each of the part's entries has in it. "This very" is the same snapshot, so a whole or a part read again from
+    /// a file has no provenance and is matched instead.
+    /// </summary>
+    internal static TallyProvenance? ProvenanceOf(RhinoSnapshot whole, Model? wholeModel, RhinoSnapshot part, Model? partModel)
+    {
+        if (partModel?.Lineage?.SplitOf is { } splitOf && ReferenceEquals(splitOf.Snapshot, whole))
+        {
+            static Dictionary<Guid, Guid> Same(IEnumerable<Guid> ids) => ids.Distinct().ToDictionary(id => id, id => id);
+            return new TallyProvenance($"a part Split Model cut from {(splitOf.Label.Length > 0 ? splitOf.Label : "the whole")}")
+            {
+                Objects = Same(partModel.Objects.Select(o => o.Id)),
+                Layers = Same(partModel.Layers.Select(l => l.Id)),
+                Blocks = Same(partModel.Blocks.Select(b => b.Id)),
+                Materials = Same(partModel.Materials.Select(x => x.Id)),
+                Linetypes = Same(partModel.Linetypes.Select(x => x.Id)),
+                Groups = Same(partModel.Groups.Select(x => x.Id)),
+            };
+        }
+        if (wholeModel is not null && ReferenceEquals(wholeModel.Snapshot, whole)
+            && wholeModel.Lineage?.MergedFrom.FirstOrDefault(i => ReferenceEquals(i.Input.Snapshot, part)) is { } input)
+        {
+            var map = input.Map;
+            return new TallyProvenance(input.How)
+            {
+                Objects = map.Objects, Layers = map.Layers, Blocks = map.Blocks,
+                Materials = map.Materials, Linetypes = map.Linetypes, Groups = map.Groups,
+            };
+        }
+        return null;
     }
 
     /// <summary>The geometry of an object of the whole (<paramref name="part"/> null) or of a part, a copy the caller owns.</summary>
@@ -78,7 +120,7 @@ public sealed class TallyRun
         var r = Result;
         var missing = r.Missing.Select(i => i.Whole!.Value).ToHashSet();
         var doubled = r.Doubled.Select(i => i.Whole!.Value).ToHashSet();
-        var changed = r.Changed.Select(i => i.Whole!.Value).ToHashSet();
+        var changed = r.Changed.Concat(r.Ambiguous).Select(i => i.Whole!.Value).ToHashSet();
         var list = new List<DiffScene.Item>();
         var accounted = Whole.Model.Objects.Select(o => o.Id).Where(id => !missing.Contains(id) && !doubled.Contains(id) && !changed.Contains(id));
         list.AddRange(DiffScene.Of(WholeRun, accounted.Select(id => new ObjectPair(null, id)), DiffScene.Status.Unchanged, false, doc));
@@ -88,7 +130,7 @@ public sealed class TallyRun
         {
             int part = k;
             list.AddRange(DiffScene.Of(PartRun(k), r.Extra.Where(i => i.Parts[0] == part).Select(i => new ObjectPair(null, i.PartObject)), DiffScene.Status.Added, false, doc));
-            list.AddRange(DiffScene.Of(PartRun(k), r.Changed.Where(i => i.Parts[0] == part).Select(i => new ObjectPair(i.Whole, i.PartObject)), DiffScene.Status.Modified, ghost, doc));
+            list.AddRange(DiffScene.Of(PartRun(k), r.Changed.Concat(r.Ambiguous).Where(i => i.Parts[0] == part).Select(i => new ObjectPair(i.Whole, i.PartObject)).Distinct(), DiffScene.Status.Modified, ghost, doc));
         }
         return list;
     }
@@ -99,7 +141,7 @@ public sealed class TallyRun
         if (row.Part is int k)
         {
             var status = row.Filter == RowFilter.Extra ? DiffScene.Status.Added : row.Filter == RowFilter.Events ? DiffScene.Status.Event : DiffScene.Status.Modified;
-            return DiffScene.Of(PartRun(k), row.Objects, status, ghost: row.Filter == RowFilter.Changed, doc);
+            return DiffScene.Of(PartRun(k), row.Objects, status, ghost: row.Filter is RowFilter.Changed or RowFilter.Ambiguous, doc);
         }
         var whole = row.Filter == RowFilter.Missing ? DiffScene.Status.Removed : DiffScene.Status.Modified;
         return DiffScene.Of(WholeRun, row.Objects.Select(p => new ObjectPair(null, p.A ?? p.B)), whole, false, doc);
@@ -131,6 +173,7 @@ public sealed class TallyRun
             Doubled = [.. x.Doubled.Where(i => whole.Contains(i.Whole!.Value))],
             Extra = [.. x.Extra.Where(i => parts.Contains(((int?)i.Parts[0], i.PartObject)))],
             Changed = [.. x.Changed.Where(i => parts.Contains(((int?)i.Parts[0], i.PartObject)))],
+            Ambiguous = [.. x.Ambiguous.Where(i => parts.Contains(((int?)i.Parts[0], i.PartObject)))],
             Events = [.. x.Events.Where(e => events.Contains(((int?)e.Part, e.Event.Id)))],
         };
         return new TallyRun(subset, Whole, Parts, Names) { wholeRun = wholeRun, runs = runs };
@@ -138,5 +181,6 @@ public sealed class TallyRun
 
     public override string ToString() =>
         $"Tally {(Result.Pass ? "PASS" : "FAIL")}: {Whole.Model.Info.Source} vs {Describe.Plural(Parts.Count, "part")} · {Describe.Count(Result.Accounted)} accounted · " +
-        $"{Describe.Count(Result.Missing.Count)} missing · {Describe.Count(Result.Doubled.Count)} in two parts · {Describe.Count(Result.Extra.Count)} extra · {Describe.Count(Result.Changed.Count)} changed";
+        $"{Describe.Count(Result.Missing.Count)} missing · {Describe.Count(Result.Doubled.Count)} in two parts · {Describe.Count(Result.Extra.Count)} extra · {Describe.Count(Result.Changed.Count)} changed" +
+        (Result.Ambiguous.Count > 0 ? $" · {Describe.Count(Result.Ambiguous.Count)} ambiguous" : "");
 }

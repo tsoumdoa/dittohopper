@@ -119,7 +119,9 @@ public sealed class RhinoSnapshot : IDisposable
         foreach (var m in file.AllMaterials) src.Materials.Add(m);
         foreach (var l in file.AllLinetypes) src.Linetypes.Add(l);
         foreach (var g in file.AllGroups) src.Groups.Add(g);
-        foreach (var p in file.AllHatchPatterns) src.HatchPatterns[p.Index] = GeometryHasher.PatternKey(p);
+        // A pattern read from a file reports Index -1: its index is its place in the table (v3b review, item 4).
+        int pattern = 0;
+        foreach (var p in file.AllHatchPatterns) src.HatchPatterns[pattern++] = GeometryHasher.PatternKey(p);
         foreach (var d in file.AllDimStyles) src.DimStyles[d.Id] = d.Name ?? "";
 
         var members = new Dictionary<Guid, SourceObject>();

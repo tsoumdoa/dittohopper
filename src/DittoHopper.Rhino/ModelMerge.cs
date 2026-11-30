@@ -19,20 +19,27 @@ public sealed record MergeResult(Model Model, IReadOnlyList<string> Report)
 /// Merge Models: combines parts into one Model, in memory (nothing touches disk; only Write Model writes). Models merge
 /// in list order; the first is the base, whose settings, current layer and carried tables win.
 /// <para>
-/// The clash policy (decided): same-named layers (the same full path, after the prefix), block definitions, materials,
-/// linetypes, dimension styles and hatch patterns merge when identical, otherwise the later one is renamed
-/// <c>Name (file)</c> (a counter on a further clash) and reported, and its users follow it. Layers compare colour,
-/// linetype, material, print colour and print width; visible, locked and expanded are working state, so the earlier
-/// layer's win and the Report says so. Groups are never merged (a later same-named group is renamed). Document user text
-/// with the same key keeps the base's value. Named views and named construction planes merge into the base's carried
-/// tables, renamed when they differ; the other carried tables are the base's, and what that drops is listed.
+/// The clash policy (decided; "when in doubt, it differs", v3b review): same-named layers (the same full path, after the
+/// prefix), block definitions, materials, linetypes, dimension styles and hatch patterns merge only when their whole
+/// serialised content is the same once references are mapped into the merged tables and the identity fields (id, index,
+/// name, parent) set aside; for layers, visible, locked and expanded are working state too, so the earlier layer's win and
+/// the Report says so. Anything else that differs, user text included, renames the later one <c>Name (file)</c> (a
+/// counter on a further clash), reported, and its users follow it. Groups are never merged. Document user text with the
+/// same key keeps the base's value.
 /// </para>
 /// <para>
-/// A part in other units is scaled about the origin into the base's units: geometry, block definitions, instance
-/// placements, hatch patterns (<c>Hatch.ScalePattern</c>), dimension styles (<c>DimensionStyle.ScaleLengthValues</c>)
-/// and annotations' text height overrides. What can't be scaled (linetype patterns, other annotation overrides) is listed
-/// as a loss. Every id DittoHopper gives (a parent layer made by a prefix, an id reassigned on a collision) is a
-/// name-based UUID of its inputs, so a rerun gives the same Model with the same ids.
+/// References follow their entries: layers, materials, linetypes, groups and hatch patterns through the merged indices;
+/// instances, nested ones included, through the merged definitions; annotations through the merged styles, styles' and
+/// leaders' arrow blocks through the merged definitions, and clipping planes' participation lists. What can't follow (an
+/// arrow block an annotation overrides, a text field naming an object that got a new id, a re-pointed instance's plug-in
+/// user data) is listed as a loss.
+/// </para>
+/// <para>
+/// A part in other units is scaled about the origin into the base's units: geometry, block definitions (once) and
+/// instance placements, hatch patterns, dimension styles, text height overrides, and the named views and construction
+/// planes it brings; what can't be scaled is listed as a loss. Every id DittoHopper gives is a name-based UUID of its
+/// inputs and a counter, retried until it is free, so a rerun gives the same Model with the same ids. The merged Model
+/// records, for each input, the id every input entry has in it: a tally of the merge against its inputs decides by that.
 /// </para>
 /// </summary>
 public static class ModelMerge
@@ -57,6 +64,7 @@ public static class ModelMerge
     {
         private readonly List<string> report = [], warnings = [], lost = [];
         private readonly ModelBuilder b = new();
+        private readonly List<MergeInput> inputs = [];
 
         // The merged tables, by name (as Rhino compares names: without case) and by id.
         private readonly Dictionary<string, int> layerByPath = new(StringComparer.OrdinalIgnoreCase);
@@ -66,13 +74,12 @@ public static class ModelMerge
         private readonly HashSet<Guid> ids = [];
         private readonly Dictionary<string, int> materialByName = new(StringComparer.OrdinalIgnoreCase), linetypeByName = new(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<string, DimensionStyle> styleByName = new(StringComparer.OrdinalIgnoreCase);
-        private readonly Dictionary<string, int> hatchByName = new(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, int> hatchByName = new(StringComparer.OrdinalIgnoreCase); // name → place in b.HatchPatterns
         private readonly HashSet<string> groupNames = new(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<string, BlockEntry> blockByName = new(StringComparer.OrdinalIgnoreCase);
-        private readonly Dictionary<Guid, (int Model, BlockEntry Block)> blockSource = [];
         private readonly HashSet<Guid> objectIds = [];
         private readonly Dictionary<string, (int Model, string Value)> text = new(StringComparer.Ordinal);
-        private int nextLayer, nextMaterial, nextLinetype, nextStyle, nextGroup;
+        private int nextLayer, nextMaterial, nextLinetype, nextStyle, nextGroup, nextHatch;
         private int mergedLayers, mergedTables, layerState, reassigned, keyClashes;
         private readonly List<string> stateLayers = [];
         private readonly Dictionary<string, Guid> stableKeys = new(StringComparer.Ordinal);
@@ -93,7 +100,10 @@ public static class ModelMerge
             nextLinetype = first.Linetypes.Select(x => x.Index).DefaultIfEmpty(-1).Max() + 1;
             nextStyle = first.DimStyles.Select(x => x.Index).DefaultIfEmpty(-1).Max() + 1;
             nextGroup = first.Groups.Select(x => x.Index).DefaultIfEmpty(-1).Max() + 1;
-            for (int i = 0; i < models.Count; i++) Add(i);
+            nextHatch = first.HatchPatternIndices.DefaultIfEmpty(-1).Max() + 1;
+            var scales = new double[models.Count];
+            var objectMaps = new Dictionary<Guid, Guid>[models.Count];
+            for (int i = 0; i < models.Count; i++) (scales[i], objectMaps[i]) = Add(i);
             if (mergedLayers > 0) report.Add($"{Describe.Plural(mergedLayers, "layer")} in more than one model {(mergedLayers == 1 ? "is" : "are")} identical: merged.");
             if (mergedTables > 0) report.Add($"{Describe.Plural(mergedTables, "block definition, material, linetype, dimension style or hatch pattern", "block definitions, materials, linetypes, dimension styles or hatch patterns")} in more than one model {(mergedTables == 1 ? "is" : "are")} identical: merged.");
             if (layerState > 0)
@@ -101,7 +111,8 @@ public static class ModelMerge
             if (reassigned > 0) Warn($"{Describe.Plural(reassigned, "object id")} {(reassigned == 1 ? "was" : "were")} in more than one model (two files from one template, say): the later object{(reassigned == 1 ? " gets" : "s get")} a new id, derived from the old one, its model's position and file, so a rerun gives the same ids.");
             if (keyClashes > 0) Warn($"{Describe.Plural(keyClashes, "object")} share{(keyClashes == 1 ? "s" : "")} a stable key ({DiffSettings.DefaultStableKey}) with an object of another model: both keep their user text, and Model Diff will pair only one of each.");
 
-            var carried = CarriedTables.Merge(first.Carried, [.. models.Skip(1).Select((x, k) => (x.Carried, Tag(k + 1)))], report, warnings);
+            var carried = CarriedTables.Merge(first.Carried,
+                [.. models.Skip(1).Select((x, k) => new CarriedTables.MergePart(x.Carried, Tag(k + 1), scales[k + 1], objectMaps[k + 1]))], report, warnings);
             b.Carried = lost.Count == 0 ? carried : carried.WithLost(lost);
             foreach (var model in models)
                 foreach (var s in model.Skipped)
@@ -110,6 +121,7 @@ public static class ModelMerge
             b.Report.AddRange(report);
             if (first.Settings.CurrentLayer is Guid current && !b.Layers.Any(l => l.Id == current))
                 b.Settings = b.Settings with { CurrentLayer = null };
+            b.Lineage = new ModelLineage { MergedFrom = inputs };
             return new MergeResult(b.Build(), [.. report]) { Warnings = [.. warnings] };
         }
 
@@ -123,19 +135,30 @@ public static class ModelMerge
 
         private string Prefix(int i) => prefixes.Count == 0 ? "" : prefixes.Count == 1 ? prefixes[0] ?? "" : prefixes[i] ?? "";
 
-        private Guid FreshId(string table, Guid old, int i) => NameUuid.From(Space, table, old.ToString("D"), i.ToString(System.Globalization.CultureInfo.InvariantCulture), FileOf(models[i]));
+        /// <summary>
+        /// A new id for an entry whose id is taken: a name-based UUID of the table, the old id, the model's position and file
+        /// and a counter, the first one free in <paramref name="taken"/> (v3b review, item 8: a repeated merge could otherwise
+        /// hand out an id an earlier merge had already given). Claimed in <paramref name="taken"/>.
+        /// </summary>
+        private Guid Fresh(string table, Guid old, int i, HashSet<Guid> taken)
+        {
+            for (int n = 0; ; n++)
+            {
+                var id = NameUuid.From(Space, table, old.ToString("D"), i.ToString(System.Globalization.CultureInfo.InvariantCulture), FileOf(models[i]),
+                    n == 0 ? null : n.ToString(System.Globalization.CultureInfo.InvariantCulture));
+                if (taken.Add(id)) return id;
+            }
+        }
 
         /// <summary>A table entry's id, or a new one when another entry already has it.</summary>
         private Guid Own(string table, Guid id, int i, ref int collisions)
         {
             if (ids.Add(id)) return id;
             collisions++;
-            var fresh = FreshId(table, id, i);
-            ids.Add(fresh);
-            return fresh;
+            return Fresh(table, id, i, ids);
         }
 
-        private void Add(int i)
+        private (double Scale, Dictionary<Guid, Guid> Objects) Add(int i)
         {
             var model = models[i];
             var file = FileOf(model);
@@ -143,6 +166,7 @@ public static class ModelMerge
             double scale = Scale(i);
             var x = scale == 1 ? Transform.Identity : Transform.Scale(Point3d.Origin, scale);
             int idClashes = 0;
+            var idMap = new IdMap();
 
             // Linetypes (not scaled: their pattern lengths stay as they are, which is listed).
             var linetypes = new Dictionary<int, int>();
@@ -160,14 +184,13 @@ public static class ModelMerge
                 Guid id = Own("linetype", lt.Id, i, ref idClashes);
                 Linetype entry = lt;
                 if (!isBase || id != lt.Id || name != lt.Name)
-                {
                     entry = new Linetype(lt) { Name = name, Id = id, Index = isBase ? lt.Index : nextLinetype++ };
-                }
                 b.Linetypes.Add(entry);
                 linetypes[lt.Index] = entry.Index;
                 linetypeByName[name] = entry.Index;
             }
             if (patterned > 0) Lose($"{Tag(i)}: {Describe.Plural(patterned, "linetype")} with a dash pattern {(patterned == 1 ? "isn't" : "aren't")} scaled with the model (×{Num(scale)}): {(patterned == 1 ? "its" : "their")} dash lengths stay as they were");
+            foreach (var lt in model.Linetypes) if (linetypes.TryGetValue(lt.Index, out int n)) idMap.Linetypes[lt.Id] = b.Linetypes.First(t => t.Index == n).Id;
 
             var materials = new Dictionary<int, int>();
             foreach (var mat in model.Materials)
@@ -187,59 +210,33 @@ public static class ModelMerge
                 materials[mat.Index] = entry.Index;
                 materialByName[name] = entry.Index;
             }
+            foreach (var mat in model.Materials) if (materials.TryGetValue(mat.Index, out int n)) idMap.Materials[mat.Id] = b.Materials.First(t => t.Index == n).Id;
 
-            // Hatch patterns are numbered by their place in the table (a pattern read from a file has no index of its own).
+            // Hatch patterns by the Model's index for each (v3b review, item 4: a pattern from a file reports -1).
             var hatches = new Dictionary<int, int>();
             for (int k = 0; k < model.HatchPatterns.Count; k++)
             {
                 var p = model.HatchPatterns[k];
+                int index = model.HatchPatternIndices[k];
                 string pname = p.Name ?? "";
-                if (hatchByName.TryGetValue(pname, out int existing) && Same(Aligned(new HatchPattern(p)), Aligned(new HatchPattern(b.HatchPatterns[existing]))))
+                if (hatchByName.TryGetValue(pname, out int at) && Same(Aligned(new HatchPattern(p)), Aligned(new HatchPattern(b.HatchPatterns[at]))))
                 {
-                    hatches[k] = existing;
+                    hatches[index] = b.HatchIndices[at];
                     mergedTables++;
                     continue;
                 }
                 string name = hatchByName.ContainsKey(pname) ? Renamed("Hatch pattern", pname, file, hatchByName.ContainsKey, i) : pname;
                 Guid id = Own("hatch", p.Id, i, ref idClashes);
                 var entry = isBase && id == p.Id && name == pname ? p : new HatchPattern(p) { Name = name, Id = id };
-                hatches[k] = b.HatchPatterns.Count;
+                int merged = isBase ? index : nextHatch++;
+                hatches[index] = merged;
                 hatchByName[name] = b.HatchPatterns.Count;
                 b.HatchPatterns.Add(entry);
-            }
-
-            // Dimension styles, scaled first when the model is (their text heights, arrows and gaps are lengths).
-            var styles = new Dictionary<Guid, Guid>();
-            foreach (var d in model.DimStyles)
-            {
-                var candidate = d;
-                if (scale != 1)
-                {
-                    candidate = d.Duplicate();
-                    candidate.ScaleLengthValues(scale);
-                }
-                if (styleByName.TryGetValue(d.Name ?? "", out var existing) && Same(Aligned(candidate.Duplicate()), Aligned(existing.Duplicate())))
-                {
-                    styles[d.Id] = existing.Id;
-                    mergedTables++;
-                    continue;
-                }
-                string name = styleByName.ContainsKey(d.Name ?? "") ? Renamed("Dimension style", d.Name ?? "", file, styleByName.ContainsKey, i) : d.Name ?? "";
-                Guid id = Own("dimstyle", d.Id, i, ref idClashes);
-                var entry = candidate;
-                if (!isBase || id != d.Id || name != d.Name || !ReferenceEquals(candidate, d))
-                {
-                    entry = ReferenceEquals(candidate, d) ? d.Duplicate() : candidate;
-                    entry.Name = name;
-                    entry.Id = id;
-                    entry.Index = isBase ? d.Index : nextStyle++;
-                }
-                b.DimStyles.Add(entry);
-                styles[d.Id] = id;
-                styleByName[name] = entry;
+                b.HatchIndices.Add(merged);
             }
 
             var layers = AddLayers(i, file, materials, linetypes, ref idClashes);
+            foreach (var l in model.Layers) if (layers.TryGetValue(l.Index, out int n)) idMap.Layers[l.Id] = layerAt[n].Id;
 
             var groups = new Dictionary<int, int>();
             foreach (var g in model.Groups)
@@ -259,35 +256,44 @@ public static class ModelMerge
                     b.Groups.Add(made);
                     groups[g.Index] = made.Index;
                 }
+                idMap.Groups[g.Id] = id;
                 if (name.Length > 0) groupNames.Add(name);
             }
-            if (idClashes > 0) Warn($"{Tag(i)}: {Describe.Plural(idClashes, "table entry id")} (layers, materials, linetypes, styles or groups) {(idClashes == 1 ? "was" : "were")} taken by another model's entry under another name: given new ids, derived from the old ones.");
 
-            var remap = new Remapper(scale, x, layers, materials, linetypes, groups, hatches, styles, isBase);
-            var blocks = AddBlocks(i, file, remap);
-            remap.Blocks = blocks;
-
-            int annotations = 0;
+            // Object ids first, so references to objects (clipping planes, text fields) can follow them.
+            var objectMap = new Dictionary<Guid, Guid>();
             foreach (var o in model.Objects)
             {
                 Guid id = o.Id;
                 if (!objectIds.Add(id))
                 {
-                    id = FreshId("object", o.Id, i);
-                    objectIds.Add(id);
+                    id = Fresh("object", o.Id, i, objectIds);
                     reassigned++;
                 }
+                objectMap[o.Id] = id;
+            }
+
+            var remap = new Remapper(scale, x, layers, materials, linetypes, groups, hatches, objectMap, model.DimStyles);
+            var blocks = AddBlocks(i, file, remap);
+            var styles = AddStyles(i, file, scale, blocks, ref idClashes);
+            remap.Styles = styles;
+            remap.MergedStyles = id => b.DimStyles.FirstOrDefault(d => d.Id == id);
+            FixMembers(i, blocks, remap);
+            if (idClashes > 0) Warn($"{Tag(i)}: {Describe.Plural(idClashes, "table entry id")} (materials, linetypes, styles, hatch patterns or groups) {(idClashes == 1 ? "was" : "were")} taken by another model's entry under another name: given new ids, derived from the old ones.");
+            foreach (var (old, merged) in blocks) idMap.Blocks[old] = merged;
+
+            foreach (var o in model.Objects)
+            {
+                Guid id = objectMap[o.Id];
                 if (o.SharedAttributes.GetUserString(DiffSettings.DefaultStableKey) is { Length: > 0 } key)
                 {
                     if (stableKeys.TryGetValue(key, out var other) && other != id) keyClashes++;
                     else stableKeys[key] = id;
                 }
-                if (scale != 1 && o.Shared is AnnotationBase) annotations++;
-                var entry = remap.Entry(o, id);
-                b.Objects.Add(entry);
+                b.Objects.Add(remap.Entry(o, id));
+                idMap.Objects[o.Id] = id;
             }
-            if (annotations > 0)
-                Lose($"{Tag(i)}: {Describe.Plural(annotations, "annotation")} {(annotations == 1 ? "is" : "are")} scaled ×{Num(scale)} with {(annotations == 1 ? "its" : "their")} dimension style and text height; other per-object overrides of style lengths (arrow size, gaps) aren't scaled");
+            remap.Report(Tag(i), scale, Lose);
 
             foreach (var (key, value) in model.DocumentText)
             {
@@ -299,22 +305,29 @@ public static class ModelMerge
                 text[key] = (i, value);
                 b.DocumentText.Add(new(key, value));
             }
+            inputs.Add(new MergeInput(model, idMap, $"merge input {i} ({Tag(i)})"));
+            return (scale, objectMap);
         }
 
         /// <summary>Multiplies the model's lengths into the base's units; 1 for the base or the same units. Reported.</summary>
         private double Scale(int i)
         {
             var (from, to) = (models[i].Settings.Units, models[0].Settings.Units);
-            if (i == 0 || from == to) return 1;
-            if (from == global::Rhino.UnitSystem.CustomUnits || to == global::Rhino.UnitSystem.CustomUnits)
-                throw new MergeException($"{Tag(i)} is in {from} and the base ({Tag(0)}) in {to}: custom units can't be converted (RhinoCommon doesn't give their scale for a file).");
-            if (from == global::Rhino.UnitSystem.None || to == global::Rhino.UnitSystem.None)
+            if (i == 0) return 1;
+            double s = 1;
+            if (from != to)
             {
-                Warn($"{Tag(i)} is in {from} and the base ({Tag(0)}) in {to}: without units on both sides it isn't scaled.");
-                return 1;
+                if (from == global::Rhino.UnitSystem.CustomUnits || to == global::Rhino.UnitSystem.CustomUnits)
+                    throw new MergeException($"{Tag(i)} is in {from} and the base ({Tag(0)}) in {to}: custom units can't be converted (RhinoCommon doesn't give their scale for a file).");
+                if (from == global::Rhino.UnitSystem.None || to == global::Rhino.UnitSystem.None)
+                {
+                    Warn($"{Tag(i)} is in {from} and the base ({Tag(0)}) in {to}: without units on both sides it isn't scaled.");
+                    return 1;
+                }
+                s = global::Rhino.RhinoMath.UnitScale(from, to);
+                Warn($"{Tag(i)}: {from} → {to}, scaled ×{Num(s)} about the origin (geometry, block definitions, hatch patterns, dimension styles, named views and construction planes).");
             }
-            double s = global::Rhino.RhinoMath.UnitScale(from, to);
-            Warn($"{Tag(i)}: {from} → {to}, scaled ×{Num(s)} about the origin (geometry, block definitions, hatch patterns, dimension styles).");
+            // (v3b review, item 11: compared for a part in the same units too, with a factor of 1.)
             double tol = models[i].Settings.AbsoluteTolerance * s;
             if (tol < models[0].Settings.AbsoluteTolerance * (1 - 1e-9))
                 Warn($"{Tag(i)}'s absolute tolerance ({Num(tol)} {to}) is tighter than the base's ({Num(models[0].Settings.AbsoluteTolerance)} {to}): the merged model has the base's.");
@@ -341,7 +354,9 @@ public static class ModelMerge
 
         /// <summary>
         /// The model's layers, parents first: each top-level layer under the prefix (parent layers made by it get ids from
-        /// their path), each full path merged with an identical earlier layer or renamed when it differs.
+        /// their path), each full path merged with an earlier layer whose whole content is the same (v3b review, item 6: its
+        /// serialization, user text and all, once its references are mapped and its identity and working state set aside),
+        /// or renamed when it differs.
         /// </summary>
         private Dictionary<int, int> AddLayers(int i, string? file, Dictionary<int, int> materials, Dictionary<int, int> linetypes, ref int idClashes)
         {
@@ -373,7 +388,7 @@ public static class ModelMerge
                 if (layerByPath.TryGetValue(parentPath + name, out int existing))
                 {
                     var e = layerAt[existing];
-                    if (e.Color == l.Color && e.PlotColor == l.PlotColor && e.PlotWeight == l.PlotWeight && e.LinetypeIndex == linetype && e.RenderMaterialIndex == material)
+                    if (SameLayer(l, linetype, material, e))
                     {
                         map[l.Index] = existing;
                         if (layerOwner[existing] != i) mergedLayers++;
@@ -385,7 +400,7 @@ public static class ModelMerge
                         return;
                     }
                     string renamed = MergeNames.Rename(name, file, n => layerByPath.ContainsKey(parentPath + n));
-                    Warn($"Layer '{parentPath + name}' in {Tag(i)} differs from an earlier model's (colour, linetype, material or print settings): renamed '{parentPath + renamed}', and its objects follow it.");
+                    Warn($"Layer '{parentPath + name}' in {Tag(i)} differs from an earlier model's (its settings or user text): renamed '{parentPath + renamed}', and its objects follow it.");
                     name = renamed;
                 }
                 Guid id = Own("layer", l.Id, i, ref clashes);
@@ -409,9 +424,36 @@ public static class ModelMerge
             foreach (var l in model.Layers) Visit(l, 0);
             if (moved.Count > 0)
                 Warn($"{Tag(i)}: {Describe.Plural(moved.Count, "layer")} {(moved.Count == 1 ? "has" : "have")} the id of an earlier model's layer at another path (one template, or a layer two parts share, such as the one their block definitions' members sit on): " +
-                    $"a layer of {(moved.Count == 1 ? "its" : "their")} own with a new id ({string.Join(", ", moved.Take(Review.Names))}{(moved.Count > Review.Names ? $" and {Describe.Count(moved.Count - Review.Names)} more" : "")}). A diff against the original shows what moved to {(moved.Count == 1 ? "it" : "them")}; a tally matches by what the objects use.");
+                    $"a layer of {(moved.Count == 1 ? "its" : "their")} own with a new id ({string.Join(", ", moved.Take(Review.Names))}{(moved.Count > Review.Names ? $" and {Describe.Count(moved.Count - Review.Names)} more" : "")}). A diff against the original shows what moved to {(moved.Count == 1 ? "it" : "them")}; a tally of the merge decides by its provenance.");
             idClashes += clashes - moved.Count;
             return map;
+        }
+
+        /// <summary>
+        /// A layer is the earlier one when their serialisations are the same with references mapped into the merged tables
+        /// (linetype, render material), the identity fields (id, index, name, parent: the path is the identity) and the
+        /// working state (visible, locked, expanded, persistent visibility and locking) taken from the earlier layer. Nothing
+        /// else is set aside: user text, colours, print settings, section and every other field must agree.
+        /// </summary>
+        private static bool SameLayer(Layer later, int linetype, int material, Layer earlier)
+        {
+            var a = Copy(later);
+            var e = Copy(earlier);
+            foreach (var l in new[] { a, e })
+            {
+                l.Id = Guid.Empty;
+                l.Index = 0;
+                l.ParentLayerId = Guid.Empty;
+                l.Name = earlier.Name;
+            }
+            a.LinetypeIndex = linetype;
+            a.RenderMaterialIndex = material;
+            a.IsVisible = earlier.IsVisible;
+            a.IsLocked = earlier.IsLocked;
+            a.IsExpanded = earlier.IsExpanded;
+            a.SetPersistentVisibility(earlier.GetPersistentVisibility());
+            a.SetPersistentLocking(earlier.GetPersistentLocking());
+            return Same(a, e);
         }
 
         private static string PathIn(Model model, Layer l)
@@ -427,9 +469,10 @@ public static class ModelMerge
         {
             string path = (parent is int p ? pathOfLayer[p] + "::" : "") + name;
             if (layerByPath.TryGetValue(path, out int existing)) return existing;
-            var l = new Layer { Name = name, Id = NameUuid.From(Space, "layer-path", path), ParentLayerId = parent is int q ? layerAt[q].Id : Guid.Empty };
+            var id = NameUuid.From(Space, "layer-path", path);
+            if (!ids.Add(id)) id = Fresh("layer-path", id, 0, ids);
+            var l = new Layer { Name = name, Id = id, ParentLayerId = parent is int q ? layerAt[q].Id : Guid.Empty };
             l.Index = nextLayer++;
-            ids.Add(l.Id);
             Register(l, path, -1);
             report.Add($"Layer '{path}' made by the prefix.");
             return l.Index;
@@ -461,17 +504,15 @@ public static class ModelMerge
                 }
                 string name = blockByName.ContainsKey(blk.Name) ? Renamed("Block definition", blk.Name, file, blockByName.ContainsKey, i) : blk.Name;
                 Guid id = blk.Id;
-                if (blockSource.ContainsKey(id) || !ids.Add(id))
+                if (!ids.Add(id))
                 {
-                    id = FreshId("block", blk.Id, i);
-                    ids.Add(id);
+                    id = Fresh("block", blk.Id, i, ids);
                     idClashes++;
                 }
                 bool same = i == 0 && name == blk.Name && id == blk.Id && members.Zip(blk.Members).All(z => ReferenceEquals(z.First, z.Second));
                 var entry = same ? blk : blk with { Id = id, Name = name, Members = members };
                 b.Blocks.Add(entry);
                 blockByName[name] = entry;
-                blockSource[id] = (i, entry);
                 map[blk.Id] = id;
             }
             if (idClashes > 0) Warn($"{Tag(i)}: {Describe.Plural(idClashes, "block definition id")} {(idClashes == 1 ? "was" : "were")} taken by another model's definition: given new ids; {(idClashes == 1 ? "its" : "their")} instances follow.");
@@ -481,16 +522,87 @@ public static class ModelMerge
         /// <summary>
         /// Two definitions of one name are the same when their members serialise alike (geometry, with nested definitions
         /// through the merge's map, and attributes with layers and other tables through it, their own ids aside), and their
-        /// description, URL, user text and link agree. Exact: when in doubt they differ, and the later one is renamed.
+        /// description, URL, user text and link agree. Exact: when in doubt they differ, and the later one is renamed. A
+        /// definition holding an annotation is compared before the styles are merged, so it differs ("when in doubt").
         /// </summary>
         private static bool SameBlock(BlockEntry blk, List<ObjectEntry> members, BlockEntry existing)
         {
             if (blk.Description != existing.Description || blk.Url != existing.Url || blk.UrlDescription != existing.UrlDescription
-                || blk.SourceArchive != existing.SourceArchive || !blk.UserText.SequenceEqual(existing.UserText) || members.Count != existing.Members.Count)
+                || blk.SourceArchive != existing.SourceArchive || !blk.UserText.SequenceEqual(existing.UserText) || members.Count != existing.Members.Count
+                || members.Any(e => e.Shared is AnnotationBase) || existing.Members.Any(e => e.Shared is AnnotationBase))
                 return false;
             static string Key(ObjectEntry e) =>
                 Convert.ToHexString(ModelFingerprint.Normalised(e.Shared)) + "|" + Convert.ToHexString(ModelFingerprint.Normalised(ModelFingerprint.Anonymous(e.SharedAttributes)));
             return members.Select(Key).Order(StringComparer.Ordinal).SequenceEqual(existing.Members.Select(Key).Order(StringComparer.Ordinal), StringComparer.Ordinal);
+        }
+
+        /// <summary>
+        /// The model's dimension styles, parents first, scaled when the model is, their arrow blocks and parent mapped into
+        /// the merged tables before they are compared (v3b review, item 7), merged with an identical earlier one or renamed.
+        /// </summary>
+        private Dictionary<Guid, Guid> AddStyles(int i, string? file, double scale, Dictionary<Guid, Guid> blocks, ref int idClashes)
+        {
+            var model = models[i];
+            bool isBase = i == 0;
+            var map = new Dictionary<Guid, Guid>();
+            var byId = model.DimStyles.GroupBy(d => d.Id).ToDictionary(g => g.Key, g => g.First());
+            var order = new List<DimensionStyle>();
+            var seen = new HashSet<Guid>();
+            void Visit(DimensionStyle d, int depth)
+            {
+                if (!seen.Add(d.Id) || depth > 100) return;
+                if (d.ParentId != Guid.Empty && byId.TryGetValue(d.ParentId, out var p)) Visit(p, depth + 1);
+                order.Add(d);
+            }
+            foreach (var d in model.DimStyles) Visit(d, 0);
+            Guid Block(Guid id) => id == Guid.Empty ? id : blocks.TryGetValue(id, out var n) ? n : id;
+            foreach (var d in order)
+            {
+                var candidate = d.Duplicate();
+                if (scale != 1) candidate.ScaleLengthValues(scale);
+                // (Set only what moves: setting a style's arrow block, even to its own value, changes how it serialises.)
+                if (Block(d.ArrowBlockId1) is var a1 && a1 != d.ArrowBlockId1) candidate.ArrowBlockId1 = a1;
+                if (Block(d.ArrowBlockId2) is var a2 && a2 != d.ArrowBlockId2) candidate.ArrowBlockId2 = a2;
+                if (Block(d.LeaderArrowBlockId) is var la && la != d.LeaderArrowBlockId) candidate.LeaderArrowBlockId = la;
+                if (d.ParentId != Guid.Empty && map.TryGetValue(d.ParentId, out var parent) && parent != d.ParentId) candidate.ParentId = parent;
+                if (styleByName.TryGetValue(d.Name ?? "", out var existing) && Same(Aligned(candidate.Duplicate()), Aligned(existing.Duplicate())))
+                {
+                    map[d.Id] = existing.Id;
+                    mergedTables++;
+                    continue;
+                }
+                string name = styleByName.ContainsKey(d.Name ?? "") ? Renamed("Dimension style", d.Name ?? "", file, styleByName.ContainsKey, i) : d.Name ?? "";
+                Guid id = Own("dimstyle", d.Id, i, ref idClashes);
+                bool unchanged = isBase && id == d.Id && name == d.Name && Same(Aligned(candidate.Duplicate()), Aligned(d.Duplicate()));
+                var entry = unchanged ? d : candidate;
+                if (!unchanged)
+                {
+                    entry.Name = name;
+                    entry.Id = id;
+                    entry.Index = isBase ? d.Index : nextStyle++;
+                }
+                b.DimStyles.Add(entry);
+                map[d.Id] = id;
+                styleByName[name] = entry;
+            }
+            return map;
+        }
+
+        /// <summary>The model's definitions added in this merge, their member annotations pointed at the merged styles.</summary>
+        private void FixMembers(int i, Dictionary<Guid, Guid> blocks, Remapper remap)
+        {
+            var added = blocks.Values.ToHashSet();
+            for (int k = 0; k < b.Blocks.Count; k++)
+            {
+                var blk = b.Blocks[k];
+                if (!added.Contains(blk.Id) || !blk.Members.Any(e => e.Shared is AnnotationBase)) continue;
+                var members = blk.Members.Select(e => e.Shared is AnnotationBase ? remap.Restyle(e) : e).ToList();
+                if (members.Zip(blk.Members).All(z => ReferenceEquals(z.First, z.Second))) continue;
+                var fixedEntry = blk with { Members = members };
+                b.Blocks[k] = fixedEntry;
+                blockByName[blk.Name] = fixedEntry;
+            }
+            _ = i;
         }
 
         private static List<BlockEntry> Ordered(IReadOnlyList<BlockEntry> blocks)
@@ -538,13 +650,19 @@ public static class ModelMerge
 
     /// <summary>
     /// One model's objects and block members into the merged tables: attributes renumbered (layer, material, linetype,
-    /// groups), geometry scaled into the base's units, instances pointed at the merged definitions, hatches at the merged
-    /// patterns, annotations at the merged dimension styles. An entry nothing changes is shared.
+    /// groups), geometry scaled into the base's units, instances pointed at the merged definitions (keeping all their user
+    /// data where they can), hatches at the merged patterns, annotations at the merged styles and arrow blocks, clipping
+    /// planes' participation lists at the merged objects and layers. An entry nothing changes is shared. What can't follow
+    /// is counted, and <see cref="Report"/> lists it as a loss.
     /// </summary>
     private sealed class Remapper(double scale, Transform x, Dictionary<int, int> layers, Dictionary<int, int> materials, Dictionary<int, int> linetypes,
-        Dictionary<int, int> groups, Dictionary<int, int> hatches, Dictionary<Guid, Guid> styles, bool isBase)
+        Dictionary<int, int> groups, Dictionary<int, int> hatches, Dictionary<Guid, Guid> objects, IReadOnlyList<DimensionStyle> ownStyles)
     {
         public Dictionary<Guid, Guid> Blocks { get; set; } = [];
+        public Dictionary<Guid, Guid> Styles { get; set; } = [];
+        public Func<Guid, DimensionStyle?> MergedStyles { get; set; } = _ => null;
+
+        private int lengthOverrides, arrowOverrides, fields, userData, scaledAnnotations;
 
         public ObjectEntry Entry(ObjectEntry o, Guid id)
         {
@@ -552,6 +670,30 @@ public static class ModelMerge
             var g = Geometry(o.Shared);
             if (ReferenceEquals(a, o.SharedAttributes) && ReferenceEquals(g, o.Shared) && id == o.Id) return o;
             return new ObjectEntry(id, ReferenceEquals(g, o.Shared) ? g.Duplicate() : g, ReferenceEquals(a, o.SharedAttributes) ? a.Duplicate() : a, owned: true);
+        }
+
+        /// <summary>A block member annotation (already scaled) pointed at its merged style.</summary>
+        public ObjectEntry Restyle(ObjectEntry e)
+        {
+            if (e.Shared is not AnnotationBase ann || !Styles.TryGetValue(ann.DimensionStyleId, out var style) || style == ann.DimensionStyleId) return e;
+            var c = (AnnotationBase)ann.Duplicate();
+            c.DimensionStyleId = style;
+            return new ObjectEntry(e.Id, c, e.SharedAttributes.Duplicate(), owned: true);
+        }
+
+        /// <summary>Lists what this model's objects and members couldn't carry.</summary>
+        public void Report(string tag, double s, Action<string> lose)
+        {
+            static string S(int n) => n == 1 ? "" : "s";
+            if (lengthOverrides > 0)
+                lose($"{tag}: {Describe.Plural(lengthOverrides, "annotation")} override{(lengthOverrides == 1 ? "s" : "")} a length of {(lengthOverrides == 1 ? "its" : "their")} style (arrow size, gaps, extension lengths…), which isn't scaled ×{s.ToString("0.######", System.Globalization.CultureInfo.InvariantCulture)} with the model");
+            if (arrowOverrides > 0)
+                lose($"{tag}: {Describe.Plural(arrowOverrides, "annotation")} override{(arrowOverrides == 1 ? "s" : "")} an arrow block that the merge renamed or gave a new id: the override still names the old one");
+            if (fields > 0)
+                lose($"{tag}: {Describe.Plural(fields, "text")} {(fields == 1 ? "has a field" : "have fields")} naming an object the merge gave a new id: the field{S(fields)} still name{(fields == 1 ? "s" : "")} the old one");
+            if (userData > 0)
+                lose($"{tag}: {Describe.Plural(userData, "block instance")} pointed at a merged or renamed definition had plug-in user data that can't be kept on the new instance (user text and the user dictionary are): left out");
+            _ = scaledAnnotations;
         }
 
         private static int Map(Dictionary<int, int> map, int index) => map.TryGetValue(index, out int n) ? n : index;
@@ -578,35 +720,68 @@ public static class ModelMerge
             return c;
         }
 
+        private Guid Block(Guid id) => id == Guid.Empty ? id : Blocks.TryGetValue(id, out var n) ? n : id;
+
         private GeometryBase Geometry(GeometryBase g)
         {
             switch (g)
             {
                 case InstanceReferenceGeometry r:
                 {
-                    var def = Blocks.TryGetValue(r.ParentIdefId, out var d) ? d : r.ParentIdefId;
+                    var def = Block(r.ParentIdefId);
                     // A placement scaled into the base's units: the definition is scaled already, so S·T·S⁻¹, never twice.
                     var t = scale == 1 ? r.Xform : x * r.Xform * Transform.Scale(Point3d.Origin, 1 / scale);
-                    if (def == r.ParentIdefId && scale == 1) return g;
+                    if (def == r.ParentIdefId)
+                    {
+                        if (scale == 1) return g;
+                        // The same definition: the instance itself, re-placed (v3b review, item 9: all its user data stays).
+                        var placed = (InstanceReferenceGeometry)r.Duplicate();
+                        if (r.Xform.TryGetInverse(out var inverse)) placed.Transform(t * inverse);
+                        return placed;
+                    }
+                    // Another definition: a new instance (its definition can't be changed in place), with the user text and
+                    // the user dictionary copied; any other user data is counted as lost.
                     var made = new InstanceReferenceGeometry(def, t);
                     var strings = r.GetUserStrings();
                     foreach (string? k in strings.AllKeys) if (k is not null) made.SetUserString(k, strings[k]);
+                    if (r.UserDictionary.Count > 0) made.UserDictionary.ReplaceContentsWith(r.UserDictionary);
+                    if (made.UserData.Count < r.UserData.Count) userData++;
                     return made;
                 }
                 case AnnotationBase ann:
                 {
-                    bool restyle = styles.TryGetValue(ann.DimensionStyleId, out var style) && style != ann.DimensionStyleId;
-                    if (scale == 1 && !restyle) return g;
                     var c = (AnnotationBase)ann.Duplicate();
-                    if (restyle) c.DimensionStyleId = style;
+                    bool changed = false;
+                    if (Styles.TryGetValue(ann.DimensionStyleId, out var style) && style != ann.DimensionStyleId)
+                    {
+                        c.DimensionStyleId = style;
+                        changed = true;
+                    }
+                    if (c is Leader l && Block(l.LeaderArrowBlockId) is var la && la != l.LeaderArrowBlockId)
+                    {
+                        l.LeaderArrowBlockId = la;
+                        changed = true;
+                    }
+                    if (c is Centermark cm)
+                    {
+                        if (Block(cm.ArrowBlockId1) is var a1 && a1 != cm.ArrowBlockId1) { cm.ArrowBlockId1 = a1; changed = true; }
+                        if (Block(cm.ArrowBlockId2) is var a2 && a2 != cm.ArrowBlockId2) { cm.ArrowBlockId2 = a2; changed = true; }
+                    }
+                    // An arrow block an annotation overrides can't be re-pointed through RhinoCommon: listed when it moved.
+                    if (References.OverriddenArrows(ann).Any() && References.ArrowBlocks(ann, id => ownStyles.FirstOrDefault(d => d.Id == id)).Any(id => Block(id) != id))
+                        arrowOverrides++;
+                    if (References.FieldIds(ann).Any(id => objects.TryGetValue(id, out var n) && n != id)) fields++;
                     if (scale != 1)
                     {
+                        scaledAnnotations++;
+                        if (ann.HasPropertyOverrides && References.LengthFields.Any(ann.IsPropertyOverridden)) lengthOverrides++;
                         bool overridden = ann.IsPropertyOverridden(DimensionStyle.Field.TextHeight);
                         double height = ann.TextHeight;
                         c.Transform(x);
                         if (overridden) c.TextHeight = height * scale;
+                        changed = true;
                     }
-                    return c;
+                    return changed ? c : g;
                 }
                 case Hatch h:
                 {
@@ -621,6 +796,16 @@ public static class ModelMerge
                     }
                     return c;
                 }
+                case ClippingPlaneSurface clip when References.Participation(clip) is { } p:
+                {
+                    var objectIds = p.Objects.Select(id => objects.TryGetValue(id, out var n) ? n : id).ToList();
+                    var layerIndices = p.Layers.Select(l => Map(layers, l)).ToList();
+                    if (scale == 1 && objectIds.SequenceEqual(p.Objects) && layerIndices.SequenceEqual(p.Layers)) return g;
+                    var c = (ClippingPlaneSurface)clip.Duplicate();
+                    if (scale != 1) c.Transform(x);
+                    c.SetClipParticipation(objectIds, layerIndices, p.Exclusion);
+                    return c;
+                }
                 default:
                     if (scale == 1) return g;
                     var copy = g.Duplicate();
@@ -628,7 +813,5 @@ public static class ModelMerge
                     return copy;
             }
         }
-
-        public bool IsBase => isBase;
     }
 }

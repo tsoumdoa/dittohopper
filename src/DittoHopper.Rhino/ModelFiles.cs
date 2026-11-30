@@ -121,14 +121,22 @@ public static class ModelFilter
         var byId = m.Layers.GroupBy(l => l.Id).ToDictionary(g => g.Key, g => g.First());
         var byIndex = m.Layers.GroupBy(l => l.Index).ToDictionary(g => g.Key, g => g.First());
 
-        // Block definitions the kept objects use, nested ones at any depth.
+        // Block definitions the kept objects use, nested ones at any depth, and the arrow blocks of every kept style and
+        // annotation (v3b review, item 7: a style or a leader draws its arrows from a definition), with theirs.
         var definitions = m.Blocks.GroupBy(b => b.Id).ToDictionary(g => g.Key, g => g.First());
+        var styles = m.DimStyles.GroupBy(d => d.Id).ToDictionary(g => g.Key, g => g.First());
         var usedBlocks = new HashSet<Guid>();
-        void Use(global::Rhino.Geometry.GeometryBase g)
+        void UseBlock(Guid id)
         {
-            if (g is global::Rhino.Geometry.InstanceReferenceGeometry i && usedBlocks.Add(i.ParentIdefId) && definitions.TryGetValue(i.ParentIdefId, out var b))
+            if (usedBlocks.Add(id) && definitions.TryGetValue(id, out var b))
                 foreach (var member in b.Members) Use(member.Shared);
         }
+        void Use(global::Rhino.Geometry.GeometryBase g)
+        {
+            if (g is global::Rhino.Geometry.InstanceReferenceGeometry i) UseBlock(i.ParentIdefId);
+            foreach (var arrow in References.ArrowBlocks(g, id => styles.GetValueOrDefault(id))) UseBlock(arrow);
+        }
+        foreach (var d in m.DimStyles) foreach (var arrow in References.ArrowBlocks(d)) UseBlock(arrow);
         foreach (var o in objects) Use(o.Shared);
         blocks = usedBlocks;
         var keptBlocks = m.Blocks.Where(b => usedBlocks.Contains(b.Id)).ToList();
@@ -156,6 +164,14 @@ public static class ModelFilter
         builder.Materials.RemoveAll(x => !materials.Contains(x.Index));
         builder.Linetypes.RemoveAll(x => !linetypes.Contains(x.Index));
         builder.Groups.RemoveAll(x => !groups.Contains(x.Index));
+        // References to objects left out can't be carried: a text field naming one, a clipping plane's participation list.
+        var keptIds = objects.Select(o => o.Id).ToHashSet();
+        int fields = everything.Count(o => References.FieldIds(o.Shared).Any(id => !keptIds.Contains(id) && m.Objects.Any(x => x.Id == id)));
+        int clips = everything.Count(o => References.Participation(o.Shared) is { } p && p.Objects.Any(id => !keptIds.Contains(id)));
+        var lost = new List<string>();
+        if (fields > 0) lost.Add($"{Describe.Plural(fields, "text")} {(fields == 1 ? "has a field" : "have fields")} naming an object this Model doesn't hold");
+        if (clips > 0) lost.Add($"{Describe.Plural(clips, "clipping plane")} list{(clips == 1 ? "s" : "")} objects this Model doesn't hold in {(clips == 1 ? "its" : "their")} participation");
+        if (lost.Count > 0) builder.Carried = builder.Carried.WithLost(lost);
         return builder.Build();
     }
 }

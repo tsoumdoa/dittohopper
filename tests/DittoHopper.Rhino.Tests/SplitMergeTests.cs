@@ -7,6 +7,7 @@ using Rhino.Geometry;
 using Xunit;
 using Xunit.Abstractions;
 using DModel = DittoHopper.Rhino.Model;
+using Point = Rhino.Geometry.Point;
 
 namespace DittoHopper.Rhino.Tests;
 
@@ -45,7 +46,12 @@ public sealed class SplitMergeTests(RhinoHost host, ITestOutputHelper output)
         _ => SplitRules.ByUserText("Zone"),
     };
 
+    /// <summary>A tally of Models, with their provenance (Split's whole, Merge's inputs) where they have it.</summary>
     private static TallyRun Tally(DModel whole, IReadOnlyList<DModel> parts, IReadOnlyList<string>? gate = null) =>
+        TallyRun.Run(whole.Snapshot, [.. parts.Select(p => (p.Name, p.Snapshot, (DModel?)p))], whole, gate: gate);
+
+    /// <summary>The same tally matched without provenance (as for files read back): the fallback.</summary>
+    private static TallyRun Matched(DModel whole, IReadOnlyList<DModel> parts, IReadOnlyList<string>? gate = null) =>
         TallyRun.Run(whole.Snapshot, [.. parts.Select(p => (p.Name, p.Snapshot))], gate: gate);
 
     private static int ObjectChanges(DiffResult r) => r.ChangeSets.Count(s => !Describe.IsPairing(s));
@@ -137,6 +143,7 @@ public sealed class SplitMergeTests(RhinoHost host, ITestOutputHelper output)
         Assert.All(diff2.TableEvents, e => Assert.True(e.Table == TableKind.Layer || e is { Table: TableKind.Block, Kind: TableEventKind.PropertyChanged }, $"{e.Table} {e.Kind} {e.Label}"));
         Assert.Contains(prefixed.Model.LayerPaths, p => p.StartsWith("facade::L03::Facade", StringComparison.Ordinal));
         var tally = Tally(prefixed.Model, parts);
+        foreach (var c in tally.Result.Changed.Take(5)) output.WriteLine($"PROBE changed {c.Layer} {c.Change?.Change?.Property} {c.Change?.Change?.Key} {c.Change?.Change?.From} -> {c.Change?.Change?.To}");
         Assert.True(tally.Result.Pass, string.Join("; ", tally.Result.Why));
         Assert.NotEmpty(tally.Result.Events); // the prefix's reparents: table events, never a failure
     });
@@ -358,12 +365,16 @@ public sealed class SplitMergeTests(RhinoHost host, ITestOutputHelper output)
         Assert.Contains(first.Warnings, w => w.StartsWith("1 object id was in more than one model", StringComparison.Ordinal));
         Assert.Contains(first.Warnings, w => w.StartsWith("two.3dm: 1 layer has the id of an earlier model's layer at another path", StringComparison.Ordinal));
         var again = ModelMerge.Merge([one, two], []);
+        foreach (var section in Fingerprint.DifferingSections(first.Model.FingerprintFor(8), again.Model.FingerprintFor(8)))
+            foreach (var key in Fingerprint.Differing(first.Model.FingerprintFor(8), again.Model.FingerprintFor(8), section)) output.WriteLine($"PROBE differs {section} {key}");
         Assert.Equal(ids, again.Model.Objects.Select(o => o.Id));
         Assert.Equal(first.Model.Layers.Select(l => l.Id), again.Model.Layers.Select(l => l.Id));
         Assert.Equal(first.Model.FingerprintFor(8).Value, again.Model.FingerprintFor(8).Value);
         var reread = ModelMerge.Merge([ModelReader.FromFile(Path.Combine(folder, "one.3dm")), ModelReader.FromFile(Path.Combine(folder, "two.3dm"))], []);
         Assert.Equal(ids, reread.Model.Objects.Select(o => o.Id));
         var tally = Tally(first.Model, [one, two]);
+        foreach (var c in tally.Result.Changed) output.WriteLine($"PROBE changed {c.Layer} {c.Change?.Change?.Property} {c.Change?.Change?.Key} {c.Change?.Change?.From} -> {c.Change?.Change?.To}");
+        foreach (var n in tally.Result.Notes) output.WriteLine($"PROBE note {n}");
         Assert.True(tally.Result.Pass, string.Join("; ", tally.Result.Why));
     });
 
@@ -396,7 +407,7 @@ public sealed class SplitMergeTests(RhinoHost host, ITestOutputHelper output)
         var merged = ModelMerge.Merge([mm, site], []);
         foreach (var line in merged.Report) output.WriteLine(line);
 
-        Assert.Contains(merged.Warnings, w => w == "site.3dm: Meters → Millimeters, scaled ×1000 about the origin (geometry, block definitions, hatch patterns, dimension styles).");
+        Assert.Contains(merged.Warnings, w => w == "site.3dm: Meters → Millimeters, scaled ×1000 about the origin (geometry, block definitions, hatch patterns, dimension styles, named views and construction planes).");
         Assert.Contains(merged.Warnings, w => w.StartsWith("site.3dm's absolute tolerance (0.001 Millimeters) is tighter", StringComparison.Ordinal));
         var m = merged.Model;
         Assert.Equal(global::Rhino.UnitSystem.Millimeters, m.Settings.Units);
@@ -427,7 +438,8 @@ public sealed class SplitMergeTests(RhinoHost host, ITestOutputHelper output)
         // RhinoCommon's AddText gives text the file's first style with its font (here the base's Millimeter Small), and a
         // text's style can't be set in a File3dm: the audit lists it before Write, never silently.
         Assert.Contains(m.Losses, l => l == "1 text object can't be written with its words, height, plane or style as it is");
-        Assert.Contains(m.Losses, l => l.StartsWith("site.3dm: 1 annotation is scaled ×1000", StringComparison.Ordinal));
+        // Its only override is the text height, which is scaled: nothing about it is listed (a length override would be).
+        Assert.DoesNotContain(m.Losses, l => l.Contains("override", StringComparison.Ordinal));
         var tally = Tally(m, [mm, site]);
         Assert.Contains(tally.Result.Notes, n => n.Contains("Units differ", StringComparison.Ordinal));
         // Everything is accounted for. What the tally can't confirm is the scaled text and hatch: the geometry ladder measures
@@ -527,7 +539,315 @@ public sealed class SplitMergeTests(RhinoHost host, ITestOutputHelper output)
         using var back = File3dm.Read(target);
         Assert.Equal(["Level 3", "Level 3 (other)"], back.AllNamedConstructionPlanes.Select(c => c.Name).Order());
     });
+
+    // ---- Sol's review of PR #13 (9eff4dc): each test is Sol's repro, revert-checked. ----
+
+    /// <summary>Two parts from one template, as in <see cref="CollidingIdsAreReassignedDeterministically"/>.</summary>
+    private static (DModel One, DModel Two) Template(string folder, Action<File3dm, string>? also = null)
+    {
+        void Make(File3dm f, string who, double x)
+        {
+            Model.Setup(f);
+            int walls = Model.Layer(f, "Walls");
+            var a = Model.Attr(walls, "wall");
+            a.ObjectId = Model.NameGuid("template-wall");
+            f.Objects.AddCurve(new LineCurve(new Point3d(x, 0, 0), new Point3d(x + 4000, 0, 0)), a);
+            also?.Invoke(f, who);
+        }
+        return (Read(folder, "one.3dm", f => Make(f, "one", 0)), Read(folder, "two.3dm", f => Make(f, "two", 10000)));
+    }
+
+    /// <summary>
+    /// Item 1, with provenance: a Split part whose object moved to another layer the part already has is changed, not passed
+    /// (v3b's first head let a membership vote re-map the part's layer onto the object's old one).
+    /// </summary>
+    [RhinoFact]
+    public void ReviewAMoveToAnExistingLayerFailsTheTally() => host.Run(() =>
+    {
+        var whole = Building(Folder("review-move"), levels: 2);
+        var parts = ModelSplit.Split(whole, Rule("A")).Models.ToList();
+        var l00 = parts.Single(p => p.Name == "L00");
+        var paths = ModelFilter.Paths(l00);
+        int walls = l00.Layers.Single(l => paths[l.Index] == "L00::Walls").Index;
+        var column = l00.Objects.First(o => paths[o.SharedAttributes.LayerIndex] == "L00::Structure::Columns");
+        var edit = l00.Edit();
+        var attributes = column.Attributes;
+        attributes.LayerIndex = walls;
+        edit.Objects[edit.Objects.IndexOf(column)] = new ObjectEntry(column.Id, column.Geometry, attributes);
+        parts[parts.IndexOf(l00)] = edit.Build();
+        var tally = Tally(whole, parts).Result;
+        Assert.All(tally.Parts, p => Assert.True(p.ByProvenance));
+        Assert.False(tally.Pass);
+        var changed = Assert.Single(tally.Changed);
+        Assert.Equal(column.Id, changed.Whole);
+        Assert.Equal(PropertyKind.Layer, changed.Change!.Change!.Property);
+    });
+
+    /// <summary>
+    /// Item 2: with Merge's recorded reassignments a template merge tallies against its inputs; the same merge written and
+    /// read back has no provenance, and the shared GUID points one way while the geometry points another: ambiguous, a fail.
+    /// </summary>
+    [RhinoFact]
+    public void ReviewAGuidGeometryConflictIsAmbiguousWithoutProvenance() => host.Run(() =>
+    {
+        string folder = Folder("review-ambiguous");
+        var (one, two) = Template(folder);
+        var merged = ModelMerge.Merge([one, two], []).Model;
+        var proven = Tally(merged, [one, two]).Result;
+        Assert.True(proven.Pass, string.Join("; ", proven.Why));
+        Assert.All(proven.Parts, p => Assert.True(p.ByProvenance));
+        string path = Path.Combine(folder, "merged.3dm");
+        ModelWriter.Write(merged, path, 8);
+        var reread = ModelReader.FromFile(path);
+        var matched = Tally(reread, [ModelReader.FromFile(Path.Combine(folder, "one.3dm")), ModelReader.FromFile(Path.Combine(folder, "two.3dm"))]).Result;
+        Assert.All(matched.Parts, p => Assert.False(p.ByProvenance));
+        Assert.False(matched.Pass);
+        Assert.NotEmpty(matched.Ambiguous);
+    });
+
+    /// <summary>
+    /// Item 4: a custom hatch pattern replaced at the same index is a change. A pattern read from a file reports Index -1,
+    /// so v3b's first head keyed every pattern at -1 and a hatch's hash never saw its pattern.
+    /// </summary>
+    [RhinoFact]
+    public void ReviewAHatchPatternReplacedAtItsIndexIsAChange() => host.Run(() =>
+    {
+        string folder = Folder("review-hatch");
+        DModel Make(string name, HatchPattern custom) => Read(folder, name, f =>
+        {
+            Model.Setup(f); // Solid, at 0
+            custom.Name = "Custom";
+            f.AllHatchPatterns.Add(custom); // at 1
+            int layer = Model.Layer(f, "Hatches");
+            var attributes = Model.Attr(layer, "hatch");
+            attributes.ObjectId = Model.NameGuid("hatch"); // one object in both files
+            Model.Add(f, Hatch.Create(new ArcCurve(new Circle(Point3d.Origin, 500)), 1, 0, 1, Model.Tolerance)[0], attributes);
+        });
+        var a = Make("a.3dm", new HatchPattern(HatchPattern.Defaults.Hatch1));
+        var b = Make("b.3dm", new HatchPattern(HatchPattern.Defaults.Grid));
+        Assert.Equal([0, 1], a.HatchPatternIndices);
+        var diff = RhinoDiff.Diff(a.Snapshot, b.Snapshot);
+        Assert.NotEmpty(diff.ChangeSets);
+        var tally = Matched(a, [b]).Result;
+        Assert.False(tally.Pass);
+        Assert.Single(tally.Changed);
+        // The writer follows the index map: a Model whose pattern index has a gap (a document's, after a delete) writes its
+        // hatch pointing at that pattern's place in the new file.
+        var edit = a.Edit();
+        edit.HatchIndices[1] = 5;
+        var hatch = a.Objects.Single(o => o.Shared is Hatch);
+        var h = (Hatch)hatch.Geometry;
+        h.PatternIndex = 5;
+        edit.Objects[edit.Objects.IndexOf(hatch)] = new ObjectEntry(hatch.Id, h, hatch.Attributes);
+        var gapped = edit.Build();
+        string path = Path.Combine(folder, "gapped.3dm");
+        ModelWriter.Write(gapped, path, 8);
+        using var back = File3dm.Read(path);
+        var written = (Hatch)back.Objects.Single(o => o.Geometry is Hatch).Geometry;
+        Assert.Equal("Custom", back.AllHatchPatterns.ElementAt(written.PatternIndex).Name);
+        Assert.Empty(RhinoDiff.Diff(a.Snapshot, gapped.Snapshot).ChangeSets);
+    });
+
+    /// <summary>Item 6: same-named layers that differ only in user text are renamed, not merged (no field-picking).</summary>
+    [RhinoFact]
+    public void ReviewLayersDifferingInUserTextAreRenamed() => host.Run(() =>
+    {
+        string folder = Folder("review-layer-text");
+        var (one, two) = Template(folder);
+        var edit = two.Edit();
+        var walls = edit.Layers.Single(l => l.Name == "Walls");
+        var copy = (Layer)global::Rhino.Runtime.CommonObject.FromJSON(walls.ToJSON(new SerializationOptions()))!;
+        copy.Index = walls.Index;
+        copy.SetUserString("fire", "R60");
+        edit.Layers[edit.Layers.IndexOf(walls)] = copy;
+        var merged = ModelMerge.Merge([one, edit.Build()], []);
+        Assert.Contains("Walls (two)", merged.Model.LayerPaths);
+        Assert.Contains(merged.Warnings, w => w.StartsWith("Layer 'Walls' in two.3dm differs", StringComparison.Ordinal));
+        // Working state alone still merges.
+        var locked = two.Edit();
+        var l = locked.Layers.Single(x => x.Name == "Walls");
+        var lockedCopy = (Layer)global::Rhino.Runtime.CommonObject.FromJSON(l.ToJSON(new SerializationOptions()))!;
+        lockedCopy.Index = l.Index;
+        lockedCopy.IsLocked = true;
+        lockedCopy.IsVisible = false;
+        locked.Layers[locked.Layers.IndexOf(l)] = lockedCopy;
+        var same = ModelMerge.Merge([one, locked.Build()], []);
+        Assert.DoesNotContain("Walls (two)", same.Model.LayerPaths);
+    });
+
+    /// <summary>
+    /// Item 7: a dimension style's arrow block (used by no instance) is carried into every Split part; Merge maps a style's,
+    /// a leader's and a centre mark's arrow blocks through the final definition map (the template's arrow block, renamed
+    /// with a new id).
+    /// </summary>
+    [RhinoFact]
+    public void ReviewArrowBlocksAreCarriedAndRemapped() => host.Run(() =>
+    {
+        string folder = Folder("review-arrows");
+        DModel WithTick(DModel m, double size)
+        {
+            var edit = m.Edit();
+            var tickId = Model.NameGuid("template-tick");
+            var tick = new BlockEntry(tickId, "Tick", "", "", "", null,
+                [new ObjectEntry(Guid.NewGuid(), new LineCurve(Point3d.Origin, new Point3d(size, size, 0)), new ObjectAttributes { LayerIndex = edit.Layers[0].Index })]);
+            edit.Blocks.Add(tick);
+            var style = edit.DimStyles[0].Duplicate();
+            style.ArrowBlockId1 = tickId;
+            edit.DimStyles[0] = style;
+            var leader = Leader.Create("note", Plane.WorldXY, style, [new Point3d(0, 0, 0), new Point3d(500, 500, 0)])!;
+            leader.LeaderArrowBlockId = tickId;
+            edit.Objects.Add(new ObjectEntry(Guid.NewGuid(), leader, new ObjectAttributes { LayerIndex = edit.Layers[0].Index }));
+            return edit.Build();
+        }
+        var (one, two) = Template(folder);
+        one = WithTick(one, 10);
+        two = WithTick(two, 20); // the template's Tick, with other content
+        // Split: every part carries the style's arrow block.
+        var split = ModelSplit.Split(two, SplitRules.ByTopLevel());
+        Assert.Null(split.Error);
+        Assert.All(split.Models, p => Assert.Contains("Tick", p.BlockNames));
+        Assert.DoesNotContain(split.Remarks, r => r.Contains("Tick", StringComparison.Ordinal));
+        // Merge: Tick (two) has a new id, and two's style and leader point at it.
+        var merged = ModelMerge.Merge([one, two], []).Model;
+        var renamed = merged.Blocks.Single(x => x.Name == "Tick (two)");
+        Assert.NotEqual(Model.NameGuid("template-tick"), renamed.Id);
+        var twoStyle = merged.DimStyles.Single(d => d.ArrowBlockId1 == renamed.Id);
+        Assert.NotEqual(one.DimStyles[0].Id, twoStyle.Id);
+        var leaders = merged.Objects.Select(o => o.Shared).OfType<Leader>().ToList();
+        Assert.Equal(2, leaders.Count);
+        Assert.Contains(leaders, x => x.LeaderArrowBlockId == renamed.Id && x.DimensionStyleId == twoStyle.Id);
+        Assert.Contains(leaders, x => x.LeaderArrowBlockId == Model.NameGuid("template-tick"));
+    });
+
+    /// <summary>
+    /// Item 8: merging a merge with one of its inputs again (a repeated merge) never reuses an id an earlier merge
+    /// already gave: generated ids are retried with a counter until free.
+    /// </summary>
+    [RhinoFact]
+    public void ReviewARepeatedMergeNeverReusesAGeneratedId() => host.Run(() =>
+    {
+        string folder = Folder("review-repeat");
+        var (one, two) = Template(folder);
+        var once = ModelMerge.Merge([one, two], []).Model;
+        var twice = ModelMerge.Merge([once, two], []).Model;
+        Assert.Equal(twice.Objects.Count, twice.Objects.Select(o => o.Id).Distinct().Count());
+        Assert.Equal(3, twice.Objects.Count);
+        var again = ModelMerge.Merge([once, two], []).Model;
+        Assert.Equal(twice.Objects.Select(o => o.Id), again.Objects.Select(o => o.Id)); // still deterministic
+        string path = Path.Combine(folder, "twice.3dm");
+        ModelWriter.Write(twice, path, 8);
+        Assert.Equal(3, ModelReader.FromFile(path).Objects.Count);
+    });
+
+    /// <summary>
+    /// Item 9: an instance re-pointed at a renamed definition keeps its user dictionary and user text; a scaled one keeps
+    /// all its user data (it is the instance itself, re-placed).
+    /// </summary>
+    [RhinoFact]
+    public void ReviewARebuiltInstanceKeepsItsUserData() => host.Run(() =>
+    {
+        string folder = Folder("review-userdata");
+        void Door(File3dm f, string who)
+        {
+            int blocks = Model.Layer(f, "Blocks");
+            Model.Block(f, "Door", [new LineCurve(Point3d.Origin, new Point3d(who == "one" ? 900 : 1000, 0, 0))], [new ObjectAttributes { LayerIndex = blocks }]);
+            var def = f.AllInstanceDefinitions.FindName("Door")!;
+            def.Id = Model.NameGuid("template-door"); // the template's definition, with other content in two
+            var instance = new InstanceReferenceGeometry(def.Id, Transform.Translation(100, 0, 0));
+            instance.UserDictionary.Set("panel", who);
+            instance.SetUserString("mark", who);
+            f.Objects.Add(instance, Model.Attr(blocks, "door-" + who));
+        }
+        var (one, two) = Template(folder, Door);
+        var merged = ModelMerge.Merge([one, two], []);
+        var door = (InstanceReferenceGeometry)merged.Model.Objects.Single(o => o.SharedAttributes.GetUserString(Model.TruthKey) == "door-two").Shared;
+        Assert.Equal("Door (two)", merged.Model.Blocks.Single(x => x.Id == door.ParentIdefId).Name);
+        Assert.Equal("two", door.UserDictionary.GetString("panel"));
+        Assert.Equal("two", door.GetUserString("mark"));
+        Assert.DoesNotContain(merged.Model.Losses, l => l.Contains("plug-in user data", StringComparison.Ordinal));
+        // Scaled: the instance itself, re-placed.
+        var metres = Read(folder, "metres.3dm", f =>
+        {
+            Model.Setup(f);
+            f.Settings.ModelUnitSystem = global::Rhino.UnitSystem.Meters;
+            Door(f, "three");
+        });
+        var scaled = ModelMerge.Merge([one, metres], []).Model;
+        var three = (InstanceReferenceGeometry)scaled.Objects.Single(o => o.SharedAttributes.GetUserString(Model.TruthKey) == "door-three").Shared;
+        Assert.Equal("three", three.UserDictionary.GetString("panel"));
+        var at = Point3d.Origin;
+        at.Transform(three.Xform);
+        Assert.Equal(new Point3d(100000, 0, 0), at);
+    });
+
+    /// <summary>
+    /// Item 10: what a merge brings from a part in other units is converted: a named construction plane (origin, grid and
+    /// snap spacing), a named view (camera, target, frustum), and a block member's annotation; an annotation (a block member
+    /// too) that overrides a style length is listed.
+    /// </summary>
+    [RhinoFact]
+    public void ReviewAMergeConvertsCarriedLengthsAndListsWhatItCant() => host.Run(() =>
+    {
+        string folder = Folder("review-carried");
+        var mm = Read(folder, "base.3dm", f => { Model.Setup(f); Model.Add(f, new Point(Point3d.Origin), Model.Layer(f, "A"), "origin"); });
+        var site = Read(folder, "site.3dm", f =>
+        {
+            Model.Setup(f);
+            f.Settings.ModelUnitSystem = global::Rhino.UnitSystem.Meters;
+            f.Settings.ModelAbsoluteTolerance = 0.001;
+            int layer = Model.Layer(f, "Site");
+            f.AllNamedConstructionPlanes.Add(new ConstructionPlane { Name = "Deck", Plane = new Plane(new Point3d(1, 2, 3), Vector3d.ZAxis), GridSpacing = 1, SnapSpacing = 0.5 });
+            var view = new ViewInfo { Name = "Gate" };
+            view.Viewport.SetCameraLocation(new Point3d(10, 0, 5));
+            view.Viewport.SetCameraDirection(new Vector3d(-1, 0, 0));
+            view.Viewport.TargetPoint = new Point3d(0, 0, 5);
+            f.AllNamedViews.Add(view);
+            var text = TextEntity.Create("Gate", new Plane(new Point3d(0.001, 0, 0), Vector3d.ZAxis), new DimensionStyle(), false, 0, 0);
+            Model.Block(f, "Sign", [new LineCurve(Point3d.Origin, new Point3d(1, 0, 0)), text], [new ObjectAttributes { LayerIndex = layer }, new ObjectAttributes { LayerIndex = layer }]);
+            Model.Add(f, new InstanceReferenceGeometry(f.AllInstanceDefinitions.FindName("Sign")!.Id, Transform.Identity), layer, "sign");
+        });
+        // The block member's text overrides a length of its style (its text gap): made in memory, as a file read back keeps it.
+        var edit = site.Edit();
+        var sign = edit.Blocks.Single(x => x.Name == "Sign");
+        var member = sign.Members.Single(e => e.Shared is TextEntity);
+        var overriding = (TextEntity)member.Geometry;
+        var gap = site.DimStyles.Single(d => d.Id == overriding.DimensionStyleId).Duplicate();
+        gap.TextGap = 0.25;
+        Assert.True(overriding.SetOverrideDimStyle(gap));
+        Assert.True(overriding.IsPropertyOverridden(DimensionStyle.Field.TextGap)); // the repro's premise
+        edit.Blocks[edit.Blocks.IndexOf(sign)] = sign with { Members = [.. sign.Members.Select(e => ReferenceEquals(e, member) ? new ObjectEntry(e.Id, overriding, e.Attributes) : e)] };
+        site = edit.Build();
+        var merged = ModelMerge.Merge([mm, site], []);
+        string path = Path.Combine(folder, "merged.3dm");
+        ModelWriter.Write(merged.Model, path, 8);
+        using var back = File3dm.Read(path);
+        var deck = back.AllNamedConstructionPlanes.Single(c => c.Name == "Deck");
+        Assert.Equal(new Point3d(1000, 2000, 3000), deck.Plane.Origin);
+        Assert.Equal(1000, deck.GridSpacing, 9);
+        Assert.Equal(500, deck.SnapSpacing, 9);
+        // A named view can't be rewritten in other units through RhinoCommon: left out, and listed, never carried in metres.
+        Assert.DoesNotContain(back.AllNamedViews, v => v.Name == "Gate");
+        Assert.Contains(merged.Model.Losses, l => l == "site.3dm: 1 named view can't be converted into the merged units (RhinoCommon can't rewrite a view's camera in a file): left out");
+        // The block member's annotation is scaled, and its length override is listed.
+        var scaledMember = merged.Model.Blocks.Single(x => x.Name == "Sign").Members.Select(e => e.Shared).OfType<TextEntity>().Single();
+        Assert.Equal(new Point3d(1, 0, 0), scaledMember.Plane.Origin); // 0.001 m, as 1 mm
+        Assert.Contains(merged.Model.Losses, l => l.StartsWith("site.3dm: 1 annotation overrides a length of its style", StringComparison.Ordinal));
+        Assert.Contains(CarriedTables.ConvertedOnMerge, c => c.StartsWith("named construction plane", StringComparison.Ordinal));
+    });
+
+    /// <summary>Item 11: a part in the same units with a tighter tolerance is warned about too.</summary>
+    [RhinoFact]
+    public void ReviewATighterToleranceInTheSameUnitsIsWarned() => host.Run(() =>
+    {
+        string folder = Folder("review-tolerance");
+        var a = Read(folder, "a.3dm", f => { Model.Setup(f); Model.Add(f, new Point(Point3d.Origin), Model.Layer(f, "A"), "a"); });
+        var b = Read(folder, "b.3dm", f => { Model.Setup(f); f.Settings.ModelAbsoluteTolerance = 0.001; Model.Add(f, new Point(new Point3d(1, 0, 0)), Model.Layer(f, "A"), "b"); });
+        var merged = ModelMerge.Merge([a, b], []);
+        Assert.Contains(merged.Warnings, w => w.StartsWith("b.3dm's absolute tolerance (0.001 Millimeters) is tighter than the base's (0.01 Millimeters)", StringComparison.Ordinal));
+        Assert.DoesNotContain(merged.Warnings, w => w.Contains("scaled", StringComparison.Ordinal));
+    });
 }
+
 
 internal static class SplitTestExtensions
 {

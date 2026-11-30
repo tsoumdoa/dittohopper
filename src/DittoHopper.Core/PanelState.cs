@@ -4,7 +4,7 @@ namespace DittoHopper.Core;
 /// The kinds of row a filter chip hides: rows that need a look, or rows by what they are; a tally's rows are missing,
 /// doubled (in two parts), extra and changed.
 /// </summary>
-public enum RowFilter { NeedsLook, Modified, Added, Removed, Events, Missing, Doubled, Extra, Changed }
+public enum RowFilter { NeedsLook, Modified, Added, Removed, Events, Missing, Doubled, Extra, Changed, Ambiguous }
 
 /// <summary>The panel's two tabs.</summary>
 public enum ReviewTab { Changes, Unchanged }
@@ -237,6 +237,7 @@ public sealed class PanelState
     public string Counts => Review?.TallyResult is { } t
         ? $"{Describe.Count(t.Accounted)} accounted · {Describe.Count(t.Missing.Count)} missing · {Describe.Count(t.Doubled.Count)} in two parts · {Describe.Count(t.Extra.Count)} extra"
             + (t.Changed.Count > 0 ? $" · {Describe.Count(t.Changed.Count)} changed" : "")
+            + (t.Ambiguous.Count > 0 ? $" · {Describe.Count(t.Ambiguous.Count)} ambiguous" : "")
         : Describe.Plural(Total, "change") + (NeedsLookText is { Length: > 0 } needs ? " · " + needs : "");
 
     private static string Capital(string s) => s.Length == 0 ? s : char.ToUpperInvariant(s[0]) + s[1..];

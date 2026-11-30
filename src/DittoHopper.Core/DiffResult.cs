@@ -53,7 +53,7 @@ public sealed record DiffHeader
 
 public enum TableKind { Layer, Block, Material, Linetype, Group }
 
-public enum TableMatchedBy { Id, Path, Name, Members, Inferred }
+public enum TableMatchedBy { Id, Path, Name, Members, Inferred, Provenance }
 
 /// <summary>One entry of a table's A → B map.</summary>
 public sealed record TableMatch(TableKind Table, Guid A, Guid B, TableMatchedBy By, double Confidence);
@@ -96,7 +96,8 @@ public sealed record TableEvent
     public bool NeedsLook => Review != ReviewState.Intended && Flags.Count > 0;
 }
 
-public enum MatchedBy { StableKey, Guid, GeometryHash, ShapeSignature, Fuzzy, Manual }
+/// <summary>How a pair was found. <see cref="Provenance"/>: a tally's part recorded which object of the whole it is (Split, Merge).</summary>
+public enum MatchedBy { StableKey, Guid, GeometryHash, ShapeSignature, Fuzzy, Manual, Provenance }
 
 /// <summary>One A object paired with one B object, with the evidence for it. Fuzzy pairs carry their score as confidence.</summary>
 public sealed record Match(Guid A, Guid B, MatchedBy By, double Confidence, int UnchangedProperties)

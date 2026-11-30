@@ -22,7 +22,7 @@ internal static class ModelSnapshots
         src.Materials.AddRange(m.Materials);
         src.Linetypes.AddRange(m.Linetypes);
         src.Groups.AddRange(m.Groups);
-        foreach (var p in m.HatchPatterns) src.HatchPatterns[p.Index] = GeometryHasher.PatternKey(p);
+        for (int k = 0; k < m.HatchPatterns.Count; k++) src.HatchPatterns[m.HatchPatternIndices[k]] = GeometryHasher.PatternKey(m.HatchPatterns[k]);
         foreach (var d in m.DimStyles) src.DimStyles[d.Id] = d.Name ?? "";
         foreach (var b in m.Blocks)
             src.Blocks.Add(new SourceBlock(b.Id, b.Name, b.Linked, [.. b.Members.Select(e => new SourceObject(e.Id, e.Shared, e.SharedAttributes, e))]));

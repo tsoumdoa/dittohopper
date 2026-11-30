@@ -235,6 +235,67 @@ public sealed class AuthoringGhTests(RhinoHost host, ITestOutputHelper output)
         Assert.NotNull(tally.Run);
     });
 
+    /// <summary>
+    /// Sol's review, item 5: a stale tally never keeps a True Pass. The whole is the open document (Open Model, live), the
+    /// parts are Split Model's; both are held back (as a Data Dam would), then the document changes. A solution that
+    /// expires nothing upstream (another component's, say) must still turn Pass False: Model Diff watches every live source
+    /// of a tally and checks it at the solution's start, as it does for a live B.
+    /// </summary>
+    [RhinoFact]
+    public void AStaleTallyNeverKeepsATruePass() => host.Run(() =>
+    {
+        Gh.Load();
+        string folder = Folder("tally-stale");
+        var rhino = global::Rhino.RhinoDoc.OpenHeadless(Consultant(folder, loose: 2));
+        var previous = global::Rhino.RhinoDoc.ActiveDoc;
+        global::Rhino.RhinoDoc.ActiveDoc = rhino;
+        try
+        {
+            using var doc = new GH_Document { Enabled = true, FilePath = Path.Combine(folder, "definition.gh") };
+            var open = Gh.Add<OpenModelComponent>(doc); // Source empty: the open document, live
+            var split = Gh.Add<SplitModelComponent>(doc);
+            Gh.Wire(open.Params.Output[0], split.Params.Input[0]);
+            split.SetRule(SplitRule.TopLevel);
+            Gh.Solve(doc);
+            Assert.Empty(split.RuntimeMessages(GH_RuntimeMessageLevel.Error));
+            Assert.True(Gh.Out(split, 0).Count >= 2);
+            // Held: the whole and the parts as they are now, so nothing upstream refreshes them.
+            var heldA = new global::Grasshopper.Kernel.Parameters.Param_GenericObject();
+            heldA.CreateAttributes();
+            doc.AddObject(heldA, false);
+            heldA.PersistentData.Append(Gh.Out(open, 0).Single());
+            var heldB = new global::Grasshopper.Kernel.Parameters.Param_GenericObject();
+            heldB.CreateAttributes();
+            doc.AddObject(heldB, false);
+            foreach (var part in Gh.Out(split, 0)) heldB.PersistentData.Append(part);
+            var tally = Gh.Add<ModelDiffComponent>(doc);
+            Gh.Wire(heldA, tally.Params.Input[0]);
+            Gh.Wire(heldB, tally.Params.Input[1]);
+            Gh.Solve(doc);
+            Assert.Equal("TALLY PASS", tally.Verdict.Badge);
+            Assert.True(((GH_Boolean)Gh.Out(tally, 3).Single()).Value);
+            Assert.True(tally.Watching);
+
+            // The document changes; a solution that expires nothing upstream follows.
+            foreach (var o in rhino.Objects)
+                if (o.Attributes.GetUserString(Model.TruthKey) == "column-0")
+                {
+                    rhino.Objects.Transform(o, Transform.Translation(100, 0, 0), true);
+                    DocumentChanges.Note(rhino);
+                    break;
+                }
+            Assert.True(tally.Stale);
+            doc.NewSolution(false, GH_SolutionMode.Silent);
+            Assert.False(((GH_Boolean)Gh.Out(tally, 3).Single()).Value);
+            Assert.Equal(VerdictTone.Stale, tally.Verdict.Tone);
+        }
+        finally
+        {
+            global::Rhino.RhinoDoc.ActiveDoc = previous;
+            rhino.Dispose();
+        }
+    });
+
     /// <summary>Merge Models: the Report as remarks and warnings, the Model out, a cached rerun, and a bad Prefix count as an error.</summary>
     [RhinoFact]
     public void MergeModelsReportsAndCaches() => host.Run(() =>

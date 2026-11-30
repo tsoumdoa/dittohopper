@@ -42,7 +42,12 @@ public static class ModelReader
         foreach (var l in file.AllLinetypes) b.Linetypes.Add(Private(l));
         foreach (var d in file.AllDimStyles) b.DimStyles.Add(Private(d));
         foreach (var g in file.AllGroups) b.Groups.Add(Private(g));
-        foreach (var p in file.AllHatchPatterns) b.HatchPatterns.Add(Private(p));
+        // A pattern read from a file reports Index -1: its index is its place in the table, which a hatch refers to.
+        foreach (var p in file.AllHatchPatterns)
+        {
+            b.HatchIndices.Add(b.HatchPatterns.Count);
+            b.HatchPatterns.Add(Private(p));
+        }
         for (int i = 0; i < file.Strings.Count; i++)
             if (file.Strings.GetKey(i) is { } key) b.DocumentText.Add(new(key, file.Strings.GetValue(i) ?? ""));
 
@@ -107,7 +112,12 @@ public static class ModelReader
         foreach (var l in doc.Linetypes) if (!l.IsDeleted) b.Linetypes.Add(Private(l));
         foreach (var d in doc.DimStyles) if (!d.IsDeleted) b.DimStyles.Add(Private(d));
         foreach (var g in doc.Groups) if (!g.IsDeleted) b.Groups.Add(Private(g));
-        foreach (var p in doc.HatchPatterns) if (!p.IsDeleted) b.HatchPatterns.Add(Private(p));
+        foreach (var p in doc.HatchPatterns)
+            if (!p.IsDeleted)
+            {
+                b.HatchIndices.Add(p.Index);
+                b.HatchPatterns.Add(Private(p));
+            }
         for (int i = 0; i < doc.Strings.Count; i++)
             if (doc.Strings.GetKey(i) is { } key) b.DocumentText.Add(new(key, doc.Strings.GetValue(i) ?? ""));
         foreach (var d in doc.InstanceDefinitions)

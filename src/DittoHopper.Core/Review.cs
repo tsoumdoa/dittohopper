@@ -4,9 +4,9 @@ namespace DittoHopper.Core;
 public enum ReviewStatus { Modified, Added, Removed, Event, Pairing }
 
 /// <summary>The Changes tab's groups, in display order; a tally's are Missing, Doubled, Extra, Changed, then table events.</summary>
-public enum ReviewGroupKind { NeedsLook, TableEvents, InScope, Changes, Missing, Doubled, Extra, Changed }
+public enum ReviewGroupKind { NeedsLook, TableEvents, InScope, Changes, Missing, Doubled, Extra, Changed, Ambiguous }
 
-public enum ChipKind { NeedsLook, Modified, Added, Removed, Events, Unchanged, Missing, Doubled, Extra, Changed, Accounted }
+public enum ChipKind { NeedsLook, Modified, Added, Removed, Events, Unchanged, Missing, Doubled, Extra, Changed, Accounted, Ambiguous }
 
 /// <summary>One count on the panel's filter chips and in its one-line summary: "2 need a look", "4 modified".</summary>
 public sealed record ReviewChip(ChipKind Kind, int Count, string Text);
@@ -109,7 +109,7 @@ public sealed class Review
     public IReadOnlyList<RowFilter> Filters { get; private init; } = DiffFilters;
 
     public static readonly IReadOnlyList<RowFilter> DiffFilters = [RowFilter.NeedsLook, RowFilter.Modified, RowFilter.Added, RowFilter.Removed, RowFilter.Events];
-    public static readonly IReadOnlyList<RowFilter> TallyFilters = [RowFilter.Missing, RowFilter.Doubled, RowFilter.Extra, RowFilter.Changed, RowFilter.Events];
+    public static readonly IReadOnlyList<RowFilter> TallyFilters = [RowFilter.Missing, RowFilter.Doubled, RowFilter.Extra, RowFilter.Changed, RowFilter.Ambiguous, RowFilter.Events];
 
     /// <summary>The second tab and the dashed chip: a diff's unchanged objects, or a tally's accounted ones.</summary>
     public int UnchangedCount => TallyResult is { } t ? t.Accounted : Run.Result.UnchangedObjects;
@@ -166,6 +166,7 @@ public sealed class Review
         ReviewGroupKind.Doubled => "In two parts",
         ReviewGroupKind.Extra => "Extra: not in the whole",
         ReviewGroupKind.Changed => "Changed",
+        ReviewGroupKind.Ambiguous => "Ambiguous: the GUID and the geometry disagree",
         _ => "Changes",
     };
 
@@ -454,11 +455,13 @@ public sealed class Review
             string name = NamesOf(items.Select(i => (d.ObjectA(i.Whole!.Value), i.Whole!.Value)), items.Count);
             var single = pairs.Count == 1 ? pairs[0] : (ObjectPair?)null;
             var geometry = single is { } p ? d.GeometryOf(p) : null;
-            string change = set.Change is { } c ? Describe.Change(c, geometry) : "changed";
+            string change = set.Change is { Property: PropertyKind.BlockContent } bc ? $"block definition {bc.Key} changed"
+                : set.Change is { } c ? Describe.Change(c, geometry) : "changed";
             string layers = Describe.Layers(items.Select(i => i.Layer).Distinct());
             var line = set.Change is not { } cc ? CardChange.Described("object", "changed")
                 : cc.Property is PropertyKind.Transform or PropertyKind.Geometry ? CardChange.Described(Describe.Name(cc.Property), Describe.Change(cc, geometry, full: true))
                 : cc.Property == PropertyKind.UserText ? new CardChange($"user text {cc.Key}", cc.From, cc.To)
+                : cc.Property == PropertyKind.BlockContent ? CardChange.Described("block", $"definition {cc.Key} changed (the instance's own or one nested in it)")
                 : new CardChange(Describe.Name(cc.Property), Describe.Value(cc.From, cc.FromSource), Describe.Value(cc.To, cc.ToSource));
             var weakest = items.Select(i => d.MatchOfA(i.Whole!.Value)).OfType<Match>().OrderByDescending(m => m.By).FirstOrDefault();
             rows.Add(TallyRow($"changed:{g.Key.Part}:{g.Key.Set}", ReviewGroupKind.Changed, ReviewStatus.Modified, RowFilter.Changed, name,
@@ -466,6 +469,18 @@ public sealed class Review
                 new ReviewCard("Changed", name, weakest is null ? "—" : Describe.Evidence(weakest),
                     $"{GroupLabel(whole.Result, ReviewGroupKind.Changed)} · {Describe.Plural(items.Count, "object")} · {Part(g.Key.Part)}",
                     [line], ["Splitting and merging never change an object: the whole and its part should hold it alike."], [])));
+        }
+        foreach (var g in t.Ambiguous.GroupBy(i => (Part: i.Parts[0], i.Layer)).OrderBy(g => g.Key.Part).ThenBy(g => g.Key.Layer, StringComparer.OrdinalIgnoreCase))
+        {
+            var items = g.ToList();
+            var d = t.Diffs[g.Key.Part];
+            string name = NamesOf(items.Select(i => (d.ObjectA(i.Whole!.Value), i.Whole!.Value)), items.Count);
+            rows.Add(TallyRow($"ambiguous:{g.Key.Part}:{g.Key.Layer}", ReviewGroupKind.Ambiguous, ReviewStatus.Modified, RowFilter.Ambiguous, name,
+                $"In {Part(g.Key.Part)}: {items[0].Detail}", g.Key.Layer,
+                [.. items.Select(i => new ObjectPair(i.Whole, i.PartObject))], g.Key.Part,
+                new ReviewCard("Ambiguous", name, "—", $"{GroupLabel(whole.Result, ReviewGroupKind.Ambiguous)} · {Describe.Plural(items.Count, "object")} · {Part(g.Key.Part)}",
+                    [CardChange.Described("evidence", items[0].Detail ?? "the GUID and the geometry disagree")],
+                    ["A tally never guesses: when the evidence disagrees, it fails. Tally the parts Split Model or Merge Models made in this definition, whose provenance decides."], [])));
         }
         foreach (var e in t.Events)
         {
@@ -487,7 +502,7 @@ public sealed class Review
                     ["A table event never fails a tally: a rename from a prefix or a clash, say."], []),
             });
         }
-        var order = new[] { ReviewGroupKind.Missing, ReviewGroupKind.Doubled, ReviewGroupKind.Extra, ReviewGroupKind.Changed, ReviewGroupKind.TableEvents };
+        var order = new[] { ReviewGroupKind.Missing, ReviewGroupKind.Doubled, ReviewGroupKind.Extra, ReviewGroupKind.Changed, ReviewGroupKind.Ambiguous, ReviewGroupKind.TableEvents };
         var groups = order.Select(k => new ReviewGroup(k, k == ReviewGroupKind.TableEvents ? "Table events · never fail a tally" : GroupLabel(whole.Result, k),
             [.. rows.Where(r => r.Group == k)])).Where(g => g.Rows.Count > 0).ToList();
         string parts = Describe.Plural(t.Parts.Count, "part");
@@ -510,6 +525,7 @@ public sealed class Review
                 new(ChipKind.Doubled, t.Doubled.Count, $"{Describe.Count(t.Doubled.Count)} in two parts"),
                 new(ChipKind.Extra, t.Extra.Count, $"{Describe.Count(t.Extra.Count)} extra"),
                 new(ChipKind.Changed, t.Changed.Count, $"{Describe.Count(t.Changed.Count)} changed"),
+                new(ChipKind.Ambiguous, t.Ambiguous.Count, $"{Describe.Count(t.Ambiguous.Count)} ambiguous"),
                 new(ChipKind.Events, t.Events.Count, Describe.Plural(t.Events.Count, "table event")),
                 new(ChipKind.Accounted, t.Accounted, $"{Describe.Count(t.Accounted)} accounted"),
             ],

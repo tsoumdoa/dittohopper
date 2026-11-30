@@ -98,10 +98,11 @@ public sealed class TallyTests
 
     /// <summary>
     /// Two parts from one template share an object id for two different objects; the merge kept the first and gave the
-    /// second a new id. The tally finds each by its geometry first, so neither the shared id nor the new one is a failure.
+    /// second a new id. With the merge's provenance (the second part's object is the whole's renewed one) the tally passes;
+    /// without it, the GUID points one way and the geometry another, so the pairing is ambiguous and the tally fails.
     /// </summary>
     [Fact]
-    public void AnIdTwoPartsShareDoesNotPairTheWrongObject()
+    public void AnIdTwoPartsShareIsDecidedByProvenanceAndIsAmbiguousWithout()
     {
         var w = new SnapshotBuilder();
         var layer = w.Layer("Walls");
@@ -116,9 +117,123 @@ public sealed class TallyTests
         var b = new SnapshotBuilder { Info = w.Info with { Source = "b" } };
         b.Layers.Add(w.Layers[0]);
         b.Objects.Add(second);
-        var t = Run(w, null, a, b);
+        var without = Run(w, null, a, b);
+        Assert.False(without.Pass);
+        var ambiguous = Assert.Single(without.Ambiguous);
+        Assert.Equal(renewed.Id, ambiguous.Whole);
+        Assert.Contains("ambiguous", without.Why[0], StringComparison.Ordinal);
+        var t = Tally.Run(w.Build(),
+        [
+            new TallyInput("a", a.Build()) { Provenance = Identity("a", a) },
+            new TallyInput("b", b.Build()) { Provenance = new TallyProvenance("merge input 1") { Objects = new Dictionary<Guid, Guid> { [shared] = renewed.Id }, Layers = new Dictionary<Guid, Guid> { [layer] = layer } } },
+        ]);
         Assert.True(t.Pass, string.Join("; ", t.Why));
-        Assert.Equal(MatchedBy.GeometryHash, t.Diffs[1].Result.Matches.Single().By);
+        Assert.All(t.Diffs.SelectMany(d => d.Result.Matches), m => Assert.Equal(MatchedBy.Provenance, m.By));
+        Assert.All(t.Parts, p => Assert.True(p.ByProvenance));
+    }
+
+    private static TallyProvenance Identity(string how, SnapshotBuilder part) => new(how)
+    {
+        Objects = part.Objects.ToDictionary(o => o.Id, o => o.Id),
+        Layers = part.Layers.ToDictionary(l => l.Id, l => l.Id),
+        Blocks = part.Blocks.ToDictionary(x => x.Id, x => x.Id),
+    };
+
+    /// <summary>
+    /// Sol's review, item 1: an object moved to another layer that already exists is a change. v3b's first head let the
+    /// membership vote re-map the part's layer onto the object's old one, and the tally passed. Without provenance and
+    /// with it, it is changed.
+    /// </summary>
+    [Fact]
+    public void AnObjectMovedToAnExistingLayerIsChanged()
+    {
+        var (w, s, f, structure, facade) = Building();
+        var moved = s.On(structure)[0];
+        s.Layers.Add(w.Layers.Single(l => l.Id == facade));
+        s.Move([moved], facade);
+        foreach (var t in new[] { Run(w, null, s, f), Tally.Run(w.Build(), [new TallyInput("s", s.Build()) { Provenance = Identity("split", s) }, new TallyInput("f", f.Build()) { Provenance = Identity("split", f) }]) })
+        {
+            Assert.False(t.Pass);
+            var item = Assert.Single(t.Changed);
+            Assert.Equal(moved, item.Whole);
+            Assert.Equal(PropertyKind.Layer, item.Change!.Change!.Property);
+        }
+    }
+
+    /// <summary>
+    /// Sol's review, item 2: a duplicate moved into a missing object's place doesn't stand in for it. The whole has a and b
+    /// (same shape, two places); one part has b moved onto a's place, the other has b where it was; a is in no part. The hash
+    /// pairs a with the moved b, whose GUID is b's: ambiguous, so the tally fails. With provenance, a is missing and b doubled.
+    /// </summary>
+    [Fact]
+    public void AMovedDuplicateDoesNotStandInForAMissingObject()
+    {
+        var w = new SnapshotBuilder();
+        var layer = w.Layer("Walls");
+        var a = w.Object(layer, hash: 111, at: new Vec3(0, 0, 0));
+        var b = w.Object(layer, hash: 222, at: new Vec3(5000, 0, 0));
+        var one = new SnapshotBuilder { Info = w.Info with { Source = "one" } };
+        one.Layers.Add(w.Layers[0]);
+        one.Objects.Add(w.Objects.Single(o => o.Id == b) with { Geometry = w.Objects.Single(o => o.Id == a).Geometry });
+        var two = new SnapshotBuilder { Info = w.Info with { Source = "two" } };
+        two.Layers.Add(w.Layers[0]);
+        two.Objects.Add(w.Objects.Single(o => o.Id == b));
+        var t = Run(w, null, one, two);
+        Assert.False(t.Pass);
+        Assert.Contains(t.Ambiguous, i => i.Whole == a && i.PartObject == b);
+        Assert.Equal(1, t.Accounted); // b, exactly in part two; a is not accounted for
+        var proven = Tally.Run(w.Build(), [new TallyInput("one", one.Build()) { Provenance = Identity("split", one) }, new TallyInput("two", two.Build()) { Provenance = Identity("split", two) }]);
+        Assert.False(proven.Pass);
+        Assert.Equal(a, Assert.Single(proven.Missing).Whole);
+        Assert.Equal(b, Assert.Single(proven.Doubled).Whole);
+    }
+
+    /// <summary>
+    /// Sol's review, item 3: an edit inside a placed block's own definition changes the instance. A diff reports it as a
+    /// table event only (never a failure); the tally counts every instance whose definitions (its own or nested) changed.
+    /// </summary>
+    [Fact]
+    public void AnEditInsideAPlacedBlocksOwnDefinitionIsAChange()
+    {
+        var w = new SnapshotBuilder();
+        var layer = w.Layer("Blocks");
+        var inner = w.Block("Inner", content: 7);
+        var door = w.Block("Door", 1, inner);
+        var direct = w.Instance(layer, door);
+        var part = w.Clone();
+        part.EditBlock(door, x => x with { ContentHash = 2 });
+        var t = Run(w, null, part);
+        Assert.False(t.Pass);
+        var item = Assert.Single(t.Changed);
+        Assert.Equal(direct, item.Whole);
+        Assert.Equal(PropertyKind.BlockContent, item.Change!.Change!.Property);
+        Assert.Equal("Door", item.Change.Change.Key);
+        // A nested edit counts too, on the same instance, once per definition.
+        var nested = w.Clone();
+        nested.EditBlock(inner, x => x with { ContentHash = 8 });
+        var n = Run(w, null, nested);
+        Assert.False(n.Pass);
+        Assert.Contains(n.Changed, i => i.Whole == direct && i.Change!.Change!.Key == "Inner");
+        var review = Review.Tally(t, "m");
+        Assert.Contains("Block definition Door changed", review.Rows.Single(r => r.Filter == RowFilter.Changed).Description);
+    }
+
+    /// <summary>A GUID pairing whose geometry is exactly another object's is ambiguous, not a change.</summary>
+    [Fact]
+    public void AGuidPairingWhoseGeometryIsAnotherObjectsIsAmbiguous()
+    {
+        var w = new SnapshotBuilder();
+        var layer = w.Layer("Walls");
+        var a = w.Object(layer, hash: 111);
+        var b = w.Object(layer, hash: 222);
+        var part = w.Clone();
+        part.RemoveObject(b);
+        part.Edit(a, o => o with { Geometry = o.Geometry with { Hash = 222 } }); // a, but with b's exact geometry
+        var t = Run(w, null, part);
+        Assert.False(t.Pass);
+        // The geometry pairs b with the part's a, whose GUID is a's: ambiguous; a is then in no part.
+        Assert.Contains(t.Ambiguous, i => i.Whole == b && i.PartObject == a && i.Detail!.Contains("GUID", StringComparison.Ordinal));
+        Assert.Equal(a, Assert.Single(t.Missing).Whole);
     }
 
     /// <summary>A changed object keeps its id, so it is still found by GUID once no part found it by its geometry.</summary>
