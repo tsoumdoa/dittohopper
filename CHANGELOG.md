@@ -400,3 +400,6 @@
   - Fixed after Sol's confirmation (at 881a9af): only a first press on a row arms a double-click, and only its own second
     press (Clicks 2, the same canvas, within the double-click time) completes it, so a double-click that never came, or
     one begun on a twisty or another component, can't isolate a row later.
+  - Fixed after Sol's next confirmation (at 791029e): no clock; a double-click belongs to the recorded row only by place
+    (Windows' double-click rectangle around its first press, on the same canvas), so slow handling between the presses
+    no longer rejects it, and a double-click elsewhere never completes an earlier row's.
