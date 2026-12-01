@@ -51,7 +51,8 @@ public sealed record DiffHeader
     public IReadOnlyList<string> Notes { get; init; } = [];
 }
 
-public enum TableKind { Layer, Block, Material, Linetype, Group }
+/// <summary>The model tables a table event is about. <see cref="Document"/>: the document's own user text and notes, which sit on no layer.</summary>
+public enum TableKind { Layer, Block, Material, Linetype, Group, Document }
 
 public enum TableMatchedBy { Id, Path, Name, Members, Inferred, Provenance }
 
@@ -119,6 +120,8 @@ public enum PropertyKind
     Block, BlockContent, Transform, Geometry, Visible, Locked, Content,
     /// <summary>A fuzzy pairing with no other change: the set that keeps it in review.</summary>
     Pairing,
+    /// <summary>The document's notes, compared as text (a <see cref="TableKind.Document"/> event).</summary>
+    Notes,
 }
 
 /// <summary>

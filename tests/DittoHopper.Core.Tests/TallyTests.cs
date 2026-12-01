@@ -519,7 +519,8 @@ public sealed class TallyTests
         s.EditLayer(structure, l => l with { Name = "Structure (team)" });
         var review = Review.Tally(Run(w, null, s, f), "model.3dm");
         Assert.Equal(Review.TallyFilters, review.Filters);
-        Assert.Equal([ReviewGroupKind.Missing, ReviewGroupKind.Doubled, ReviewGroupKind.Extra, ReviewGroupKind.Changed, ReviewGroupKind.TableEvents],
+        // The parts' table events under Model (by table), the tally's own rows under Objects.
+        Assert.Equal([ReviewGroupKind.Layers, ReviewGroupKind.Missing, ReviewGroupKind.Doubled, ReviewGroupKind.Extra, ReviewGroupKind.Changed],
             review.Groups.Select(g => g.Kind));
         Assert.Equal("Accounted", review.UnchangedLabel);
         Assert.Equal(review.TallyResult!.Accounted, review.UnchangedCount);

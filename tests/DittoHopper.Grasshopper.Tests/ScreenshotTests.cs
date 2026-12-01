@@ -66,7 +66,7 @@ public sealed class ScreenshotTests(RhinoHost host, ITestOutputHelper output)
         ReviewRow Row(string name) => diff.Review!.Rows.Single(r => r.Name == name);
 
         // As in the mock: the first row that needs a look focused.
-        diff.Focus(diff.Review.Groups[0].Rows.First(r => r.Name == "Grid-C"));
+        diff.Focus(diff.Review.Rows.First(r => r.Name == "Grid-C"));
         Place(path, 40, 70);
         Place(diff, 330, 40);
         Place(preview, 900, 60);
@@ -93,11 +93,51 @@ public sealed class ScreenshotTests(RhinoHost host, ITestOutputHelper output)
         Save(folder, "diff-compact", doc, diff, 1.5f);
         diff.SetCompact(false);
 
-        // The viewport: Diff Preview's colours (its own ghost off), and Model Diff's focused row on top: B bold, A dashed.
+        // The review hierarchy (docs/mocks/v3-review-hierarchy.html): Model above Objects, a user-text key expanded to its
+        // values, the notes' line diff, a row isolated, By object, the Unchanged chip on. Sections above the focused row
+        // are collapsed so it is in view (the panel scrolls to a row only on ▲ ▼).
+        void Collapse(string key) => diff.ToggleSection(key);
+        var key = Row("User text · status");
+        diff.ToggleChildren(key);
+        diff.Focus(key.Children[0]);
+        Collapse("Model");
+        Collapse("Objects:Geometry");
+        Save(folder, "diff-user-text-key", doc, diff, 1.5f);
+        Collapse("Model");
+        Collapse("Objects");
+        diff.Focus(Row("Notes"));
+        Save(folder, "diff-notes", doc, diff, 1.5f);
+        Collapse("Objects");
+        Collapse("Model");
+        Collapse("Objects:Geometry");
+        Collapse("Objects:Attributes");
+        diff.Isolate(Row("FP-S07"));
+        diff.ToggleUnchanged();
+        Gh.Solve(doc);
+        Save(folder, "diff-isolated", doc, diff, 1.5f);
+        diff.Isolate(null);
+        Collapse("Objects:Attributes");
+        diff.SetGrouping(ObjectGrouping.ByObject);
+        diff.Focus(diff.Review!.RowsOf(ObjectGrouping.ByObject).First(r => r.Name == "FP-S05b"));
+        Collapse("Objects:Geometry");
+        Gh.Solve(doc);
+        Save(folder, "diff-by-object", doc, diff, 1.5f);
+        Collapse("Objects:Geometry");
+        Collapse("Model");
+        diff.SetGrouping(ObjectGrouping.ByChange);
+        diff.ToggleUnchanged();
+
+        // The viewport: Model Diff's own preview, every shown row in its colour, FP-S07 isolated (bold, A dashed) and the
+        // rest faded: Rhino's own objects too, under the isolate wash (review round 1, item 8). (Diff Preview isn't drawn.)
         diff.Focus(Row("FP-S07"));
         Gh.Set(preview.Params.Input[1], new GH_Boolean(false));
         Gh.Solve(doc);
-        CaptureViewport(folder, rhino, preview, diff);
+        diff.Isolate(Row("FP-S07"));
+        diff.ToggleUnchanged();
+        Gh.Solve(doc);
+        CaptureViewport(folder, rhino, null, diff);
+        diff.Isolate(null);
+        diff.ToggleUnchanged();
 
         // Selected: the card's border in GH's selection green.
         diff.Attributes.Selected = true;
@@ -429,7 +469,7 @@ public sealed class ScreenshotTests(RhinoHost host, ITestOutputHelper output)
         return canvas.GenerateHiResImageTile(vp, GH_Skin.canvas_back);
     }
 
-    private void CaptureViewport(string folder, RhinoDoc rhino, DiffPreviewComponent preview, ModelDiffComponent review)
+    private void CaptureViewport(string folder, RhinoDoc rhino, DiffPreviewComponent? preview, ModelDiffComponent review)
     {
         var view = rhino.Views.Find("Perspective", false) ?? rhino.Views.ActiveView ?? throw new InvalidOperationException("No view.");
         rhino.Views.ActiveView = view;
@@ -438,9 +478,11 @@ public sealed class ScreenshotTests(RhinoHost host, ITestOutputHelper output)
         var conduit = new PreviewConduit(preview, review) { Enabled = true };
         try
         {
-            // The rest of the model is hidden, so what's drawn is the components' preview.
-            foreach (var o in rhino.Objects) rhino.Objects.Hide(o, true);
-            var box = preview.ClippingBox;
+            // Isolating: Rhino's own objects stay, faded by the isolate wash (Model Diff's conduit) with the row on top.
+            // Otherwise the rest of the model is hidden, so what's drawn is the components' preview.
+            if (review.State.Isolated is null)
+                foreach (var o in rhino.Objects) rhino.Objects.Hide(o, true);
+            var box = preview?.ClippingBox ?? review.ClippingBox;
             view.ActiveViewport.ZoomBoundingBox(box);
             view.Redraw();
             var capture = new ViewCapture { Width = 1400, Height = 860, ScaleScreenItems = false, DrawAxes = false, DrawGrid = true, TransparentBackground = false };
@@ -457,19 +499,19 @@ public sealed class ScreenshotTests(RhinoHost host, ITestOutputHelper output)
     }
 
     /// <summary>Draws the components' preview as Grasshopper's preview would, which a headless Grasshopper doesn't run.</summary>
-    private sealed class PreviewConduit(DiffPreviewComponent preview, ModelDiffComponent review) : DisplayConduit
+    private sealed class PreviewConduit(DiffPreviewComponent? preview, ModelDiffComponent review) : DisplayConduit
     {
         protected override void CalculateBoundingBox(CalculateBoundingBoxEventArgs e)
         {
-            e.IncludeBoundingBox(preview.ClippingBox);
+            if (preview is not null) e.IncludeBoundingBox(preview.ClippingBox);
             e.IncludeBoundingBox(review.ClippingBox);
         }
 
         protected override void PostDrawObjects(DrawEventArgs e)
         {
             var args = new Args(e.Display, e.Viewport);
-            preview.DrawViewportMeshes(args);
-            preview.DrawViewportWires(args);
+            preview?.DrawViewportMeshes(args);
+            preview?.DrawViewportWires(args);
             review.DrawViewportMeshes(args);
             review.DrawViewportWires(args);
         }
@@ -498,6 +540,9 @@ public sealed class ScreenshotTests(RhinoHost host, ITestOutputHelper output)
         int panels = Model.Layer(f, "Panels", parent: Model.Layer(f, "Facade"));
         int grid = Model.Layer(f, "Grid", Color.FromArgb(43, 48, 56));
         Model.Layer(f, "Default");
+        Model.Layer(f, "Furniture");
+        f.Strings.SetString("rev", "3");
+        f.Notes = new File3dmNotes { Notes = "Issued for coordination\nColumns as drawn" };
         Model.Add(f, Box(-400, -400, -250, 24400, 12400, 0), slabs, "slab", "Slab L1");
         int n = 0;
         for (int j = 0; j < 3; j++)
@@ -505,11 +550,15 @@ public sealed class ScreenshotTests(RhinoHost host, ITestOutputHelper output)
             {
                 double x = i * 6000, y = j * 6000;
                 string id = $"C-{++n:00}";
-                Model.Add(f, Box(x - 200, y - 200, 0, x + 200, y + 200, 3500), columns, id, id);
+                var column = Model.Attr(columns, id, id);
+                if (n == 1) column.SetUserString("status", "wip");
+                Model.Add(f, Box(x - 200, y - 200, 0, x + 200, y + 200, 3500), column);
             }
         for (int k = 0; k < 8; k++)
         {
-            Model.Add(f, Box(k * 3000, -300, 0, k * 3000 + 3000, -100, 3500), panels, $"FP-S{k + 1:00}", $"FP-S{k + 1:00}");
+            var south = Model.Attr(panels, $"FP-S{k + 1:00}", $"FP-S{k + 1:00}");
+            if (k < 3) south.SetUserString("status", "wip");
+            Model.Add(f, Box(k * 3000, -300, 0, k * 3000 + 3000, -100, 3500), south);
             Model.Add(f, Box(k * 3000, 12100, 0, k * 3000 + 3000, 12300, 3500), panels, $"FP-N{k + 1:00}", $"FP-N{k + 1:00}");
         }
         for (int i = 0; i < 5; i++)
@@ -542,6 +591,23 @@ public sealed class ScreenshotTests(RhinoHost host, ITestOutputHelper output)
         moved.LayerIndex = doc.Layers.FindByFullPath("Default", -1);
         doc.Objects.ModifyAttributes(gridC, moved, true);
         doc.Objects.Transform(Find("C-08"), Transform.Translation(0.04, 0, 0), true);
+        // The hierarchy's: user text by key (wip → issued ×3, wip → hold ×1), a rename, a hidden layer, the document's
+        // user text and notes.
+        foreach (var (truth, status, name) in new (string Truth, string? Status, string? Name)[] { ("FP-S01", "issued", null), ("FP-S02", "issued", null), ("FP-S03", "issued", null), ("C-01", "hold", null), ("FP-S05", null, "FP-S05b") })
+        {
+            var o = Find(truth);
+            var a = o.Attributes.Duplicate();
+            if (status is not null) a.SetUserString("status", status);
+            if (name is not null) a.Name = name;
+            doc.Objects.ModifyAttributes(o, a, true);
+        }
+        int furniture = doc.Layers.FindByFullPath("Furniture", -1);
+        var hidden = doc.Layers[furniture];
+        hidden.IsVisible = false;
+        doc.Layers.Modify(hidden, furniture, true);
+        doc.Strings.SetString("rev", "4");
+        doc.Strings.SetString("stage", "IFC");
+        doc.Notes = "Issued for construction\nColumns as drawn\nColumns re-checked 30 Nov";
     }
 
     private static Brep Box(double x0, double y0, double z0, double x1, double y1, double z1) =>

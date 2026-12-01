@@ -97,7 +97,7 @@ public sealed class DiffFilterComponent : DittoComponent
             ? Geometry.ToGoo(run.B.GeometryOf(b), units.B)
             : Geometry.ToGoo(run.A.GeometryOf(r.Pair.A!.Value), units.A)));
         da.SetDataList(1, rows.Select(r => r.Info));
-        da.SetDataList(2, run.Result.TableEvents.Where(e => layers.MatchesAll || Gate.Touches(run, e, layers)).Select(Describe.Event));
+        da.SetDataList(2, run.Result.TableEvents.Where(e => layers.MatchesAll || Gate.Touches(run, e, layers)).Select(e => Describe.Event(e)));
         Message = Describe.Plural(rows.Count, "object");
     }
 

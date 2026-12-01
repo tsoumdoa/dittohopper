@@ -172,6 +172,9 @@ public sealed class RhinoSnapshot : IDisposable
             src.DimStyles[d.Id] = d.Name ?? "";
             src.StyleObjects[d.Id] = d;
         }
+        for (int i = 0; i < file.Strings.Count; i++)
+            if (file.Strings.GetKey(i) is { } key) src.DocumentText[key] = file.Strings.GetValue(i) ?? "";
+        src.Notes = file.Notes?.Notes;
 
         var members = new Dictionary<Guid, SourceObject>();
         foreach (var o in file.Objects)
@@ -224,6 +227,9 @@ public sealed class RhinoSnapshot : IDisposable
                 src.DimStyles[d.Id] = d.Name ?? "";
                 src.StyleObjects[d.Id] = d;
             }
+        for (int i = 0; i < doc.Strings.Count; i++)
+            if (doc.Strings.GetKey(i) is { } key) src.DocumentText[key] = doc.Strings.GetValue(i) ?? "";
+        src.Notes = doc.Notes;
         foreach (var d in doc.InstanceDefinitions)
         {
             if (d is null || d.IsDeleted) continue;

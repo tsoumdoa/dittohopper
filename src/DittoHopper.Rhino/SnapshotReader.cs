@@ -33,6 +33,9 @@ internal sealed class ModelSource
     /// <summary>The model's own dimension styles, by id: an annotation's parent, for its effective style (round 6).</summary>
     public Dictionary<Guid, DimensionStyle> StyleObjects { get; } = [];
     public List<string> Skipped { get; } = [];
+    /// <summary>Document user text, by key (a later duplicate key wins).</summary>
+    public Dictionary<string, string> DocumentText { get; } = new(StringComparer.Ordinal);
+    public string? Notes { get; set; }
 }
 
 /// <summary>
@@ -122,6 +125,8 @@ internal static class SnapshotReader
             Groups = [.. src.Groups.Select(g => new GroupRecord { Id = g.Id, Name = string.IsNullOrEmpty(g.Name) ? null : g.Name })],
             Objects = records,
             CurrentLayerId = src.CurrentLayer,
+            DocumentText = src.DocumentText,
+            Notes = src.Notes,
         };
         // Member copies for drawing instances; a snapshot keeps them so its file can close. A Model's are its own, frozen.
         var definitions = src.Blocks.Where(b => !b.Linked).ToDictionary(b => b.Id,

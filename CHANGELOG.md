@@ -326,3 +326,91 @@
     members sit on) becomes one layer per part, so a diff of the merge against the original shows block content
     changes for the definitions on the later copy (a tally passes); a tally can't confirm text and hatches scaled from
     other units (the geometry ladder doesn't measure them): they show as changed.
+- Review hierarchy, version 0.3.0-beta.3: **Model Diff's panel keeps model changes apart from object changes, and
+  isolates a row in the viewport** (the owner's requests after trying 0.3.0-beta.2; docs/mocks/v3-review-hierarchy.html).
+  - The Changes tab has two collapsible sections. **Model**: layer, block, material, linetype and group changes and the
+    document, in sub-groups (only those with rows). **Objects**: *Geometry* (added, removed, placement, shape, block
+    swap, fuzzy pairing) and *Attributes* (layer, name, colour, material, linetype, print width, display order, user
+    text, groups). "Needs a look" is no longer a group: flagged rows sort first in their sub-group with their flag tags;
+    the Needs a look chip still filters them and the verdict still says "N need a look". The Events chip is now
+    **Model** and hides the Model section. A tally keeps its own groups under Objects and its table events under Model.
+  - **By change / By object** in the Objects header (saved): one row per change set, or one row per object with its
+    changes joined (under Geometry if any of them is one, else *Attributes only*). By change, user text is one row per
+    key ("User text · status", changed on 5 objects) that expands to a child row per value change, each focusable and
+    isolatable. An edited block definition is one Model row that expands to its instances; an instance whose only
+    difference comes through that definition is no longer listed under Objects.
+  - **Isolate**: double-click a row (or the card's Isolate) to draw it bold and fade everything else; double-click again
+    or press Esc to exit. Zoom moves to the card's **Zoom (Z)** button and the Z key. Keys act after a click in the
+    panel, until a click elsewhere on the canvas.
+  - **Viewport**: Model Diff's preview now draws every row the chips and the sections let through, in the status
+    colours (removed objects as their red ghost), the focused or isolated row bold with A's dashed ghost. The drawing is
+    built once per change of what is shown, never per frame. The dashed **Unchanged** chip is a toggle (off by default,
+    saved): it draws the unchanged objects in slate as context, faded while isolating.
+  - **Document user text and notes** are read from files, Models and the live document and diffed (a known gap: Model
+    Diff didn't report them): user text key by key, the notes as text with a line diff in the card, under Model ›
+    Document. They never fail a gate.
+  - **Layer visibility and lock** are tagged *ignorable* and never fail a gate; `visibility` and `lock` join Diff
+    Settings' Ignore (compared by default). The golden results gain the two toggles.
+  - Saved state: Model Diff's format 4 adds the grouping and the Unchanged chip, Write Model's format 2 the grouping;
+    older formats read as By change with the chip off. Collapsed sections, expanded rows and isolation aren't saved.
+  - Unchanged: Diff Preview, Compact, matching and comparing. Limits: objects' own visibility and lock aren't compared;
+    named views, styles and material contents are out of scope for the document; Write Model has no preview, so a
+    double-click there focuses and zooms as before.
+  - Fixed after Sol's first review of PR #15 (at 456c7c6):
+    - every member of a block instance is drawn (only the first was): each row's batch of items claims its objects;
+    - the chips filter the change sets under a row, so Needs a look off keeps a user-text key's unflagged value changes
+      in the list, the viewport and Changes (each key's children are split by whether they need a look);
+    - an edited block's row and its instances carry the flags of the instance changes it causes (a locked layer);
+    - the drawing's caches are keyed by the output units as well as the result;
+    - a focused row hidden by a chip or a collapsed section gets no overlay, and a hidden isolated row ends isolation;
+    - By change / By object moves the focus to the row holding the same object, and solves only when Focus changes;
+    - user-text child rows are focused by a length-prefixed id (separators in keys and values no longer collide);
+    - the document's user-text card lists every key;
+    - isolating fades the whole view, Rhino's own objects included, through a display conduit's translucent wash (the
+      document is never touched); the isolated row is drawn on top.
+  - Fixed after Sol's second review (at f014b92), by simplifying:
+    - one source of truth for what a row shows: `PanelState.ShownObjects`, used by the list (a child that shows nothing
+      is neither laid out nor clickable), the viewport, the bold and isolated drawing, Zoom and Focus; a row with
+      nothing shown can't be isolated (a document change included);
+    - one isolation at a time across every Model Diff: one conduit and one owner, started only by an isolate click and
+      ended by Esc, a second double-click, the row hidden, removal, A cleared, the preview off, the definition unloaded,
+      closed or read again, or the Rhino document closed or disposed; eligibility is checked each frame against the
+      cached isolated items; the conduit gets them before painting and keeps the depth state with push and pop;
+    - a grouping switch maps an Objects row only to Objects rows, and a reflagged user-text child keeps its focus.
+  - Reworked after Sol's third review (at e18149d), coordinator decision: isolation is view state (`Isolating`, beside
+    the focus; the isolated row is always the focused row, and ▲ ▼ step through rows while isolated), and the wash is a
+    pure function of it, checked every frame from cached data (the latest isolator, isolating, its preview drawing, a
+    bold item for the focused row, the view's document the scene's and alive). Every transition-driven clear is gone:
+    when a condition stops holding the wash doesn't paint, and it comes back when it holds again. The panel's
+    "isolated" tag shows only when the isolation can draw. Also: a row's items are built from its shown pairs by side
+    and id (crossed GUIDs no longer draw a hidden pair); the scene and its key are published together after a
+    successful build; the grouping switch compares what the focus shows; a rescoped user-text child keeps the object
+    it was on; Select in Rhino uses what the row shows; `ShownObjects` is memoized (17.6 MB → 0.8 MB, then 0.4 MB, per
+    pass over 10,000 rows).
+  - Fixed after Sol's fourth review (at fbcb14a): the wash paints in a viewport only if Grasshopper drew Model Diff's
+    preview there in the same frame (a per-viewport flag cleared at PreDrawObjects and set in DrawViewportWires;
+    Grasshopper draws previews in PreDrawTransparentObjects, before DrawForeground), so whatever stops Grasshopper
+    previewing (a disabled definition, a closed editor, a hidden component) stops the wash; a child row
+    shows only while its parent is expanded, and its twisty redraws the views; the grouping switch prefers rows that
+    show the focused object; a double-click on another row while isolating isolates that row (decided from the focus
+    before the gesture); Write Model's Zoom frames what the row shows.
+  - Fixed after Sol's fifth review (at 923705d): a double-click completes against the row its first press landed on
+    (the second press, Clicks 2, is consumed), so a repaint between the presses can't swallow it; any other press starts
+    a new gesture, so an earlier single click no longer leaks into the next double-click.
+  - Fixed after Sol's confirmation (at 881a9af): only a first press on a row arms a double-click, and only its own second
+    press (Clicks 2, the same canvas, within the double-click time) completes it, so a double-click that never came, or
+    one begun on a twisty or another component, can't isolate a row later.
+  - Fixed after Sol's next confirmation (at 791029e): no clock; a double-click belongs to the recorded row only by place
+    (Windows' double-click rectangle around its first press, on the same canvas), so slow handling between the presses
+    no longer rejects it, and a double-click elsewhere never completes an earlier row's.
+  - Fixed after Sol's next confirmation (at 02b885c): the gesture follows the canvas's mouse releases instead of a place;
+    the release after a press that went to another component, or the pair's own second release, ends it, and the
+    double-click completes wherever it is released over the panel.
+  - Fixed after Sol's next confirmation (at 142b1a1): a capture lost with the left button held ends the gesture, only a
+    left double-click completes it, and a removed panel (Model Diff or Write Model) stops listening to the canvas. A
+    test drives the canvas's own MouseUp and MouseCaptureChanged events.
+  - Fixed after Sol's next confirmation (at 0aac85e): a lost capture ends the gesture unless it is waiting between its
+    presses (no button-state read), and the canvas's DocumentChanged stops the panel listening at once, so switching
+    away and back forgets a pending double-click.
+  - Fixed after Sol's next confirmation (at a76b7e0): the document switch is judged by the event's new document, so a
+    switch made inside another (a solution end switching back) still forgets the gesture.

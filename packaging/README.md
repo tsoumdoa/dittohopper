@@ -8,7 +8,9 @@ Drop the `.yak` file onto a Rhino window, accept the installation, then restart
 Rhino. In Grasshopper, the components are on the **DittoHopper** tab:
 
 - **Model Diff**: the review panel on the canvas. The changes are grouped, with a
-  card per change, filter chips, and a gate (Pass). Give it two or more parts on
+  card per change, filter chips, and a gate (Pass); model changes apart from object
+  changes, by change or by object; double-click a row to isolate it in the viewport.
+  Give it two or more parts on
   B and it tallies a whole against its parts.
 - **Open Model, Filter Model, Merge Models, Split Model**: build models in memory,
   without touching the Rhino document.

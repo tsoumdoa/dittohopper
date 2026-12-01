@@ -45,6 +45,17 @@ public sealed class CarriedTables
         return carrier?.Settings.PageUnitSystem ?? global::Rhino.UnitSystem.None;
     });
 
+    /// <summary>The source's notes, from the carried tables; null when it has none. Read once, when a diff first asks.</summary>
+    public string? Notes => notes.Value;
+
+    private Lazy<string?>? notesLazy;
+    private Lazy<string?> notes => notesLazy ??= new(() =>
+    {
+        if (archive is null) return null;
+        using var carrier = File3dm.FromByteArray(archive);
+        return carrier?.Notes?.Notes is { Length: > 0 } text ? text : null;
+    });
+
     /// <summary>What the source held that can't be carried: warnings on each file it affects.</summary>
     public IReadOnlyList<string> Lost { get; }
 

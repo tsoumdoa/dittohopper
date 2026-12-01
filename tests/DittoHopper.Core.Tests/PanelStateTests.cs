@@ -69,7 +69,7 @@ public class PanelStateTests
 
         c.ToggleFilter(RowFilter.NeedsLook);
         Assert.True(c.IsHidden(RowFilter.NeedsLook));
-        Assert.DoesNotContain(c.Visible, r => r.Group == ReviewGroupKind.NeedsLook);
+        Assert.DoesNotContain(c.Visible, r => r.NeedsLook);
         c.ToggleFilter(RowFilter.Modified);
         Assert.DoesNotContain(c.Visible, r => r.Status == ReviewStatus.Modified);
         Assert.Equal(["Added", "Event", "Removed"], c.Visible.Select(r => r.Status.ToString()).Order());
@@ -113,9 +113,9 @@ public class PanelStateTests
         Assert.Equal("Grid-C", c.Focused.Name);
 
         // Hidden by a chip, the focus stays; ▲ moves to the nearest visible row before it.
-        c.Focus(c.Review!.Rows.First(r => r.Status == ReviewStatus.Event));
+        c.Focus(Row(c, "FP-S04b"));
         int at = c.Review.Rows.ToList().IndexOf(c.Focused!);
-        c.ToggleFilter(RowFilter.Events);
+        c.ToggleFilter(RowFilter.Modified);
         Assert.NotNull(c.Focused);
         var before = c.Move(-1)!;
         Assert.True(c.IsVisible(before));
@@ -158,7 +158,7 @@ public class PanelStateTests
         var review = Build(settings);
         Assert.DoesNotContain("Outside scope", review.Rows.Single(r => r.Name == "Grid-C").Flags);
         Assert.Contains("Outside scope", Build().Rows.Single(r => r.Name == "Grid-C").Flags);
-        Assert.Equal("In scope · Facade::*, Grid, Default", review.Groups.Last().Label);
+        Assert.Equal("Facade::*, Grid, Default", review.Run.Result.Settings.ScopeText);
     }
 
     [Fact]

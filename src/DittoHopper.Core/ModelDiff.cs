@@ -237,10 +237,14 @@ internal sealed class Side
     public readonly Dictionary<Guid, List<Guid>> GroupMembers = [];
     public readonly ILookup<Guid, ObjectRecord> ObjectsOnLayer;
     public readonly Guid? CurrentLayerId;
+    public readonly IReadOnlyDictionary<string, string> DocumentText;
+    public readonly string? Notes;
     private readonly Dictionary<Guid, HashSet<Guid>> closures = [];
 
     public Side(ModelSnapshot s)
     {
+        DocumentText = s.DocumentText;
+        Notes = string.IsNullOrEmpty(s.Notes) ? null : s.Notes;
         Layers = Sorted(s.Layers, x => x.Id, out LayerById, "layer");
         Blocks = Sorted(s.Blocks, x => x.Id, out BlockById, "block");
         Materials = Sorted(s.Materials, x => x.Id, out MaterialById, "material");

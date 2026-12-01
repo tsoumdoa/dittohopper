@@ -46,6 +46,16 @@ public interface IReviewHost
     void ClickWrite();
     /// <summary>A file row's Clean up button (an interrupted write's leftovers).</summary>
     void CleanUp(int index) { }
+    /// <summary>By change or By object, for the Objects section.</summary>
+    void SetGrouping(ObjectGrouping grouping);
+    /// <summary>Collapses or expands a section or a sub-group (its <see cref="PanelState.KeyOf(ReviewGroup)"/> key).</summary>
+    void ToggleSection(string key);
+    /// <summary>Shows or hides a row's children.</summary>
+    void ToggleChildren(ReviewRow row);
+    /// <summary>A double-click or the card's button: isolates the row (and focuses it), or, for the isolated row or null, exits isolation.</summary>
+    void Isolate(ReviewRow? row);
+    /// <summary>The Unchanged chip: draws the unchanged objects too, or not.</summary>
+    void ToggleUnchanged() { }
     /// <summary>A file row's or the verdict's tooltip; null for the review's own.</summary>
     (string Title, string Text)? Tooltip(ReviewPanel.Part part, int index);
 }
@@ -70,6 +80,138 @@ public sealed class ReviewAttributes(GH_Component owner) : GH_ComponentAttribute
     private ReviewRow? hover;
     /// <summary>Set by ▲ ▼: the next paint scrolls the focused row into view.</summary>
     private bool reveal;
+    /// <summary>
+    /// A double-click on a row in progress (review rounds 5 to 8): the row its first press landed on, whether that row was
+    /// the focused and isolated one before the press, the canvas, and how far the pair has got. It follows the canvas's
+    /// own mouse sequence, never a clock or a place: only a first press (Grasshopper's Clicks 1) on a row arms it; the
+    /// canvas's next left release is that press's own, after which the next press, if it is ours and Windows calls it a
+    /// double-click's second (Clicks 2), is consumed (a repaint between the presses can't redirect it), and the double-click
+    /// callback, which WinForms raises before that press's release, completes it on the recorded row. Any other release
+    /// ends it: the second press's (the pair is over, completed or not, say released off the canvas), or a release after a
+    /// press that went to another component. So a double-click begun elsewhere, or one whose presses the panel never saw,
+    /// never completes an earlier row's.
+    /// </summary>
+    private Gesture? gesture;
+
+    private sealed record Gesture(ReviewRow Row, bool WasIsolated, GH_Canvas Canvas, bool Released, bool Second);
+
+    /// <summary>A left release on the canvas (its MouseUp; tests call it directly): see <see cref="gesture"/>.</summary>
+    internal void Release()
+    {
+        if (gesture is { } g) gesture = g.Released || g.Second ? null : g with { Released = true };
+    }
+
+    private void OnCanvasMouseUp(object? sender, MouseEventArgs e)
+    {
+        if (Gone(sender)) return;
+        if (e.Button == MouseButtons.Left) Release();
+    }
+
+    /// <summary>
+    /// The canvas lost the mouse capture (review rounds 9 and 10). WinForms releases it after a press's MouseUp, so a
+    /// gesture whose first press the canvas has seen released, and that waits for its second press, is kept; any other
+    /// gesture has a press whose release the canvas may never see (WM_CANCELMODE, say) and ends here. A pair's own second
+    /// release completes it (MouseDoubleClick, then MouseUp) before the capture goes.
+    /// </summary>
+    internal void CaptureLost()
+    {
+        if (gesture is not { Released: true, Second: false }) gesture = null;
+    }
+
+    /// <summary>
+    /// The canvas shows another definition (review rounds 10 and 11): stop listening, and forget any gesture, at once. By
+    /// the event's own new document, not the canvas's: a switch made inside another switch (a definition's solution end
+    /// switching back, say) delivers both events with the canvas already back on this one.
+    /// </summary>
+    private void OnCanvasDocumentChanged(GH_Canvas sender, GH_CanvasDocumentChangedEventArgs e) => CanvasShows(e.NewDocument);
+
+    /// <summary>The canvas now shows <paramref name="document"/>: unless it is this panel's, it stops listening.</summary>
+    internal void CanvasShows(GH_Document? document)
+    {
+        if (Owner.OnPingDocument() is not { } doc || !ReferenceEquals(document, doc)) Disarm();
+    }
+
+    private void OnCanvasCaptureChanged(object? sender, EventArgs e)
+    {
+        if (!Gone(sender)) CaptureLost();
+    }
+
+    /// <summary>
+    /// The panel is no longer on that canvas's definition (deleted, or another file shown): it stops listening, and a
+    /// click arms it again. True when it was gone.
+    /// </summary>
+    private bool Gone(object? sender)
+    {
+        if (sender is GH_Canvas c && Owner.OnPingDocument() is { } doc && ReferenceEquals(c.Document, doc)) return false;
+        Disarm();
+        return true;
+    }
+
+    // ---- Keys. Grasshopper gives a component's attributes no key events, so the panel listens to its canvas's KeyDown,
+    // and acts only while armed: from a click in the panel until a click anywhere else on the canvas. ----
+
+    private GH_Canvas? keyCanvas;
+    private bool armed;
+
+    /// <summary>The panel's keys are on: the last click on the canvas was in it.</summary>
+    public bool Armed => armed;
+
+    private void Arm(GH_Canvas canvas)
+    {
+        if (!ReferenceEquals(keyCanvas, canvas))
+        {
+            Disarm();
+            keyCanvas = canvas;
+            canvas.KeyDown += OnKeyDown;
+            canvas.MouseDown += OnCanvasMouseDown;
+            canvas.MouseUp += OnCanvasMouseUp;
+            canvas.MouseCaptureChanged += OnCanvasCaptureChanged;
+            canvas.DocumentChanged += OnCanvasDocumentChanged;
+        }
+        armed = true;
+    }
+
+    /// <summary>Stops listening to the canvas and forgets any gesture: on a click elsewhere's document, or removal.</summary>
+    internal void Disarm()
+    {
+        armed = false;
+        if (keyCanvas is null) return;
+        keyCanvas.KeyDown -= OnKeyDown;
+        keyCanvas.MouseDown -= OnCanvasMouseDown;
+        keyCanvas.MouseUp -= OnCanvasMouseUp;
+        keyCanvas.MouseCaptureChanged -= OnCanvasCaptureChanged;
+        keyCanvas.DocumentChanged -= OnCanvasDocumentChanged;
+        keyCanvas = null;
+        gesture = null;
+    }
+
+    private void OnCanvasMouseDown(object? sender, MouseEventArgs e)
+    {
+        if (Gone(sender)) return;
+        if (sender is GH_Canvas c && !Body.Contains(c.Viewport.UnprojectPoint(e.Location))) armed = false;
+    }
+
+    private void OnKeyDown(object? sender, KeyEventArgs e)
+    {
+        if (Gone(sender)) return;
+        if (armed && e.Modifiers == Keys.None && Key(e.KeyCode)) e.Handled = true;
+    }
+
+    /// <summary>A key while the panel is armed: Esc exits isolation, Z zooms to the focused row. True when it acted.</summary>
+    public bool Key(Keys key)
+    {
+        var state = Host.View.State;
+        switch (key)
+        {
+            case Keys.Escape when state.Isolating:
+                Host.Isolate(null);
+                return true;
+            case Keys.Z when state.Focused is not null:
+                Host.ZoomToFocus();
+                return true;
+        }
+        return false;
+    }
 
     /// <summary>The card: the panel, and the whole component.</summary>
     public RectangleF Body => m_innerBounds;
@@ -236,7 +378,19 @@ public sealed class ReviewAttributes(GH_Component owner) : GH_ComponentAttribute
 
     public override GH_ObjectResponse RespondToMouseDown(GH_Canvas sender, GH_CanvasMouseEvent e)
     {
-        if (e.Button != MouseButtons.Left) return base.RespondToMouseDown(sender, e);
+        if (e.Button != MouseButtons.Left)
+        {
+            gesture = null;
+            return base.RespondToMouseDown(sender, e);
+        }
+        // A double-click's second press: consumed, so it can't act on whatever is under the pointer now. The double-click
+        // that follows completes the gesture the first press began.
+        if (gesture is { Released: true, Second: false } g && e.Clicks >= 2 && ReferenceEquals(sender, g.Canvas))
+        {
+            gesture = g with { Second = true };
+            return GH_ObjectResponse.Handled;
+        }
+        gesture = null;
         var hit = HitAt(sender, e.CanvasLocation);
         // A row as painted. If the component solved since that paint (a new result, a new focus), the row under the
         // mouse may be another one now: the click only repaints, and the next click acts on what is shown.
@@ -247,8 +401,28 @@ public sealed class ReviewAttributes(GH_Component owner) : GH_ComponentAttribute
             return GH_ObjectResponse.Handled;
         }
         ReviewRow? Row() => hit.Row;
+        // A click in the panel arms its keys (Esc, Z) until a click lands elsewhere on the canvas.
+        if (Body.Contains(e.CanvasLocation)) Arm(sender);
         switch (hit.Part)
         {
+            case Part.Section when hit.Key is { } key:
+                Host.ToggleSection(key);
+                return GH_ObjectResponse.Handled;
+            case Part.Grouping:
+                Scroll = 0;
+                Host.SetGrouping((ObjectGrouping)hit.Index);
+                return GH_ObjectResponse.Handled;
+            case Part.Twisty when Row() is { } parent:
+                Host.ToggleChildren(parent);
+                return GH_ObjectResponse.Handled;
+            case Part.Isolate when Row() is { } target:
+                // The card's button: Exit isolate on the isolated row, Isolate on any other.
+                var state = Host.View.State;
+                Host.Isolate(state.Isolating && ReferenceEquals(target, state.Focused) ? null : target);
+                return GH_ObjectResponse.Handled;
+            case Part.Unchanged:
+                Host.ToggleUnchanged();
+                return GH_ObjectResponse.Handled;
             case Part.Grip:
                 Owner.RecordUndoEvent("Resize Review");
                 drag = Drag.Resize;
@@ -272,6 +446,10 @@ public sealed class ReviewAttributes(GH_Component owner) : GH_ComponentAttribute
                 Host.SetTab((ReviewTab)hit.Index);
                 return GH_ObjectResponse.Handled;
             case Part.Row when Row() is { } row:
+                // A gesture's first press: the row, and the focus and isolation as they were before this press moved them.
+                // A press that is already some double-click's second (a twisty's, say) arms nothing.
+                if (e.Clicks == 1)
+                    gesture = new Gesture(row, Host.View.State.Isolating && ReferenceEquals(row, Host.View.State.Focused), sender, Released: false, Second: false);
                 Host.Focus(row);
                 return GH_ObjectResponse.Handled;
             case Part.Zoom:
@@ -312,13 +490,18 @@ public sealed class ReviewAttributes(GH_Component owner) : GH_ComponentAttribute
 
     public override GH_ObjectResponse RespondToMouseDoubleClick(GH_Canvas sender, GH_CanvasMouseEvent e)
     {
-        var hit = HitAt(sender, e.CanvasLocation);
-        if (hit is { Part: Part.Row, Row: { } row } && Panel.PaintedRevision == Host.PanelRevision)
+        // The gesture's row, if it is still a row of the review shown (a solve between the presses may have replaced it).
+        // From the focus as it was when the gesture began (review round 4, item 4), since its first press already moved
+        // it: a double-click on the row that was focused and isolated exits; on any other row it isolates that row.
+        // Only the left button's double-click: WinForms also raises one for a right press and release in time (round 9).
+        if (e.Button == MouseButtons.Left && gesture is { Second: true } g && ReferenceEquals(sender, g.Canvas) && Host.View.State.KeyOf(g.Row) is not null)
         {
-            Host.Focus(row);
-            Host.ZoomToFocus();
+            gesture = null;
+            Host.Isolate(g.WasIsolated ? null : g.Row);
             return GH_ObjectResponse.Handled;
         }
+        gesture = null;
+        var hit = HitAt(sender, e.CanvasLocation);
         // Anywhere else in the panel a double-click does nothing, rather than open an editor.
         return hit.Part != Part.None ? GH_ObjectResponse.Handled : base.RespondToMouseDoubleClick(sender, e);
     }
@@ -358,7 +541,7 @@ public sealed class ReviewAttributes(GH_Component owner) : GH_ComponentAttribute
     }
 
     public override bool IsTooltipRegion(PointF canvasPoint) =>
-        Body.Contains(canvasPoint) ? Panel.HitAt(canvasPoint).Part is Part.Row or Part.Verdict or Part.Select or Part.Message or Part.File or Part.Write or Part.CleanUp
+        Body.Contains(canvasPoint) ? Panel.HitAt(canvasPoint).Part is Part.Row or Part.Verdict or Part.Select or Part.Message or Part.File or Part.Write or Part.CleanUp or Part.Unchanged or Part.Grouping
         : NameAt(canvasPoint) is not null || base.IsTooltipRegion(canvasPoint);
 
     /// <summary>The parameter whose name, outside the card, is under a canvas point.</summary>
@@ -385,7 +568,7 @@ public sealed class ReviewAttributes(GH_Component owner) : GH_ComponentAttribute
             case Part.Row when hit.Row is { } row:
                 e.Title = row.Name;
                 e.Text = row.Description + (row.Flags.Count > 0 ? Environment.NewLine + "Flagged: " + string.Join(", ", row.Flags) : "") +
-                    Environment.NewLine + "Matched by " + row.Badge + ". Click to focus, double-click to zoom to it.";
+                    Environment.NewLine + "Matched by " + row.Badge + ". Click to focus, double-click to isolate it (again, or Esc, to exit); Z zooms to it.";
                 return;
             case Part.Verdict:
                 e.Title = Host.Verdict.Badge + (Host.Verdict.Pass is bool pass ? " · Pass = " + (pass ? "true" : "false") : "");
@@ -395,6 +578,16 @@ public sealed class ReviewAttributes(GH_Component owner) : GH_ComponentAttribute
             case Part.Message:
                 e.Title = Owner.RuntimeMessageLevel.ToString();
                 e.Text = string.Join(Environment.NewLine, Owner.RuntimeMessages(Owner.RuntimeMessageLevel));
+                return;
+            case Part.Unchanged:
+                e.Title = "Unchanged objects in the viewport";
+                e.Text = "Click to draw the unchanged objects too, in slate, as context (faded while a row is isolated); click again to hide them.";
+                return;
+            case Part.Grouping:
+                e.Title = hit.Index == (int)ObjectGrouping.ByObject ? "By object" : "By change";
+                e.Text = hit.Index == (int)ObjectGrouping.ByObject
+                    ? "One row per object, its changes joined. Under Geometry if any of them is a geometry change, else under Attributes only."
+                    : "One row per change: objects that share a change are one row; an object that moved and was renamed is in both sub-groups.";
                 return;
             case Part.Select:
                 e.Title = "Select in Rhino";
