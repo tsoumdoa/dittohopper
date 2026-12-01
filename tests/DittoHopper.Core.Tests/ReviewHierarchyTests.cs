@@ -265,7 +265,7 @@ public class ReviewHierarchyTests
     }
 
     [Fact]
-    public void TheGroupingSwitchesTheObjectRowsKeepsAModelFocusAndDropsAnObjectOne()
+    public void TheGroupingSwitchesTheObjectRowsKeepsAModelFocusAndMapsAnObjectOne()
     {
         var state = Attached(out var review);
         Assert.Equal(ObjectGrouping.ByChange, state.Grouping);
@@ -280,10 +280,22 @@ public class ReviewHierarchyTests
         Assert.Equal(review.RowsOf(ObjectGrouping.ByObject).Count, state.Total);
         Assert.NotEqual(byChange, state.Total);
 
+        // An Objects row maps to the first row in the other grouping holding its first object, in its sub-group if it can
+        // (review round 1, item 6): D-03 by object (Attributes only) is the name change by change (Attributes).
         var d3 = review.RowsOf(ObjectGrouping.ByObject).Single(r => r.Name == "D-03");
         state.Focus(d3);
         state.Grouping = ObjectGrouping.ByChange;
-        Assert.Null(state.Focused);
+        Assert.Equal(ReviewGroupKind.Attributes, state.Focused!.Group);
+        Assert.Contains(d3.Objects[0], state.Focused.Objects);
+        // Panel-07 moved and got new user text: its move (Geometry) maps to its object row under Geometry, and back.
+        var moved = review.Rows.Single(r => r.Group == ReviewGroupKind.Geometry && r.Status == ReviewStatus.Modified);
+        state.Focus(moved);
+        state.Grouping = ObjectGrouping.ByObject;
+        Assert.Equal(("Panel-07", ReviewGroupKind.Geometry), (state.Focused!.Name, state.Focused.Group));
+        state.Isolate(state.Focused);
+        state.Grouping = ObjectGrouping.ByChange;
+        Assert.Same(moved, state.Focused);
+        Assert.Same(moved, state.Isolated);
         // Changes is by change, whatever the panel shows.
         Assert.Equal(review.Rows, state.Visible);
     }
@@ -392,5 +404,134 @@ public class ReviewHierarchyTests
         Assert.True(restored.ShowUnchanged);
         Assert.Equal(ObjectGrouping.ByObject, restored.Grouping);
         Assert.Equal(ReviewTab.Unchanged, restored.Tab);
+    }
+
+    // ---- Review round 1. ----
+
+    /// <summary>Three doors and a wall go from status wip to issued; the scope is Doors, so the wall's needs a look.</summary>
+    private static Review StatusOutsideScope(out ChangeSet inScope)
+    {
+        var a = new SnapshotBuilder();
+        var doors = a.Layer("Doors");
+        var walls = a.Layer("Walls");
+        var wip = new Dictionary<string, string> { ["status"] = "wip" };
+        var ids = Enumerable.Range(0, 3).Select(i => a.Object(doors, o => o with { Name = $"D-{i}", UserText = wip })).ToList();
+        ids.Add(a.Object(walls, o => o with { Name = "W-1", UserText = wip }));
+        var b = a.Clone();
+        foreach (var id in ids) b.Edit(id, o => o with { UserText = new Dictionary<string, string> { ["status"] = "issued" } });
+        var review = Review(a, b, new DiffSettings { ScopeGlob = "Doors" });
+        inScope = review.Run.Result.ChangeSets.Single(s => !s.NeedsLook);
+        return review;
+    }
+
+    [Fact]
+    public void NeedsALookOffKeepsAKeysUnflaggedValueChangesInTheListTheViewportAndChanges()
+    {
+        var review = StatusOutsideScope(out var inScope);
+        var key = Assert.Single(review.Rows);
+        Assert.True(key.NeedsLook);
+        // A child per value change, apart for the objects that need a look.
+        Assert.Equal([(true, 1), (false, 3)], key.Children.Select(c => (c.NeedsLook, c.Objects.Count)));
+
+        var state = new PanelState();
+        state.Attach(review);
+        state.ToggleExpanded(key);
+        state.ToggleFilter(RowFilter.NeedsLook);
+        // The three in-scope edits stay: in Changes, in the list (the key, then its unflagged child) and in the viewport.
+        Assert.Equal([inScope], state.Changes.Sets);
+        Assert.Equal([key, key.Children[1]], state.Shown);
+        Assert.Equal([key.Children[1]], state.Drawn);
+        // Changes doesn't depend on the grouping.
+        state.Grouping = ObjectGrouping.ByObject;
+        Assert.Equal([inScope], state.Changes.Sets);
+        Assert.Equal(3, state.Shown.Count); // the three doors; the wall needs a look
+    }
+
+    [Fact]
+    public void ANestedEditOnALockedLayerNeedsALookOnTheDefinitionAndTheInstance()
+    {
+        var (a, b, inner, outer) = Fixtures.NestedBlock();
+        var locked = a.Layer("Locked", locked: true);
+        a.Edit(outer[0], o => o with { LayerId = locked });
+        b.Layers.Add(a.Layers.Single(l => l.Id == locked));
+        b.Edit(outer[0], o => o with { LayerId = locked });
+        var review = Review(a, b);
+
+        var flagged = review.Run.Result.ChangeSets.Single(s => s.Flags.Contains(Detectors.LockedOrHiddenLayer));
+        var block = review.Rows.Single(r => r.Group == ReviewGroupKind.Blocks);
+        Assert.True(block.NeedsLook);
+        Assert.Contains("Locked or hidden layer", block.Flags);
+        var child = block.Children.Single(c => c.Objects[0] == new ObjectPair(outer[0], outer[0]));
+        Assert.True(child.NeedsLook);
+        Assert.Equal([flagged], child.Sets);
+        Assert.All(block.Children.Where(c => c != child), c => Assert.False(c.NeedsLook));
+        // Needs a look off: the definition's event and the unflagged instances stay, the flagged one goes.
+        var state = new PanelState();
+        state.Attach(review);
+        state.ToggleExpanded(block);
+        state.ToggleFilter(RowFilter.NeedsLook);
+        Assert.Contains(block, state.Shown);
+        Assert.DoesNotContain(child, state.Shown);
+        Assert.DoesNotContain(flagged, state.Changes.Sets);
+    }
+
+    [Fact]
+    public void AHiddenRowIsNotDrawnAndAnIsolatedRowThatIsHiddenEndsItsIsolation()
+    {
+        var state = Attached(out var review);
+        var removed = review.Rows.Single(r => r.Status == ReviewStatus.Removed);
+        state.Isolate(removed);
+        Assert.True(state.IsDrawn(removed));
+
+        // A chip: the focus stays, the isolation ends.
+        state.ToggleFilter(RowFilter.Removed);
+        Assert.False(state.IsDrawn(removed));
+        Assert.Same(removed, state.Focused);
+        Assert.Null(state.Isolated);
+        state.ToggleFilter(RowFilter.Removed);
+
+        // A collapsed sub-group or section: the same.
+        state.Isolate(removed);
+        state.ToggleCollapsed("Objects:Geometry");
+        Assert.False(state.IsDrawn(removed));
+        Assert.Null(state.Isolated);
+        state.ToggleCollapsed("Objects:Geometry");
+        state.Isolate(removed);
+        state.ToggleCollapsed("Objects");
+        Assert.Null(state.Isolated);
+        Assert.Same(removed, state.Focused);
+    }
+
+    [Fact]
+    public void UserTextChildKeysDontCollideWhenKeysOrValuesHoldSeparators()
+    {
+        var a = new SnapshotBuilder();
+        var layer = a.Layer("L");
+        var x = a.Object(layer, o => o with { UserText = new Dictionary<string, string> { ["Spec"] = "Review:Draft" } });
+        var y = a.Object(layer, o => o with { UserText = new Dictionary<string, string> { ["Spec:Review"] = "Draft" } });
+        var b = a.Clone();
+        b.Edit(x, o => o with { UserText = new Dictionary<string, string> { ["Spec"] = "Final" } });
+        b.Edit(y, o => o with { UserText = new Dictionary<string, string> { ["Spec:Review"] = "Final" } });
+        var review = Review(a, b);
+
+        var children = review.Rows.SelectMany(r => r.Children).ToList();
+        Assert.Equal(2, children.Count);
+        Assert.NotEqual(PanelState.Identity(children[0]), PanelState.Identity(children[1]));
+        var state = new PanelState();
+        state.Attach(review);
+        state.Focus(children[1]);
+        Assert.Same(children[1], state.Focused);
+    }
+
+    [Fact]
+    public void TheDocumentUserTextCardListsEveryKey()
+    {
+        var a = new SnapshotBuilder();
+        a.Object(a.Layer("L"));
+        var b = a.Clone();
+        var keys = Enumerable.Range(0, 15).ToDictionary(i => $"k{i:00}", i => $"v{i}");
+        var review = Review(a, b, editB: m => m with { DocumentText = keys });
+        var row = review.Rows.Single(r => r.Name == "User text");
+        Assert.Equal(15, review.Card(row).Changed.Count);
     }
 }

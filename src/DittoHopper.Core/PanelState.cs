@@ -62,10 +62,30 @@ public sealed class PanelState
         set
         {
             if (grouping == value) return;
+            var (focused, isolatedRow) = (Focused, Isolated);
             grouping = value;
             Revision++;
             Index();
+            // An Objects row the other grouping hasn't maps to the first row there that holds its first object (review
+            // round 1, item 6); a Model row is in both, so it keeps its key.
+            if (focused is not null && focus is null) focus = MapTo(focused);
+            if (isolatedRow is not null && isolated is null) isolated = MapTo(isolatedRow);
+            EndHiddenIsolation();
         }
+    }
+
+    /// <summary>
+    /// The key of the first row of the current grouping (children included) that holds <paramref name="row"/>'s first object
+    /// pair, preferring its sub-group (Attributes and Attributes only count as one); null when none does.
+    /// </summary>
+    private string? MapTo(ReviewRow row)
+    {
+        if (row.Objects.Count == 0) return null;
+        var pair = row.Objects[0];
+        static ReviewGroupKind Same(ReviewGroupKind g) => g == ReviewGroupKind.AttributesOnly ? ReviewGroupKind.Attributes : g;
+        var holders = Enumerable.Range(0, rows.Length).Where(i => rows[i].Objects.Contains(pair)).ToList();
+        int at = holders.Where(i => Same(rows[i].Group) == Same(row.Group)).DefaultIfEmpty(holders.Count > 0 ? holders[0] : -1).First();
+        return at >= 0 ? keys[at] : null;
     }
 
     private ObjectGrouping grouping;
@@ -96,6 +116,7 @@ public sealed class PanelState
         Review = review;
         Revision++;
         Index();
+        EndHiddenIsolation();
     }
 
     private void Index()
@@ -220,23 +241,48 @@ public sealed class PanelState
     {
         if (!hidden.Remove(filter)) hidden.Add(filter);
         Revision++;
+        EndHiddenIsolation();
     }
 
     /// <summary>
-    /// Whether the chips let a row through: its kind is on, and, if it needs a look, Needs a look is on. A child row goes
-    /// with the row it is under.
+    /// Whether the chips let a change set through: the Model chip for a Model row's (an edited block's instance changes),
+    /// else its kind's chip; and, if it needs a look, Needs a look.
+    /// </summary>
+    private bool Passes(ReviewRow row, ChangeSet s) =>
+        !(s.NeedsLook && hidden.Contains(RowFilter.NeedsLook))
+        && !hidden.Contains(row.Section == ReviewSection.Model ? RowFilter.Events : s.Kind switch
+        {
+            ChangeKind.Added => RowFilter.Added,
+            ChangeKind.Removed => RowFilter.Removed,
+            _ => RowFilter.Modified,
+        });
+
+    private bool Passes(TableEvent e) => !hidden.Contains(RowFilter.Events) && !(e.NeedsLook && hidden.Contains(RowFilter.NeedsLook));
+
+    /// <summary>
+    /// Whether the chips let a row through. The chips filter the change sets and table events under a row (review round
+    /// 1, item 2): a row shows while any of them passes, so a user-text key that needs a look for one object still shows
+    /// its unflagged value changes with Needs a look off. A child row goes with the row it is under, and its own change
+    /// sets when it has any. A tally's rows go by their kind.
     /// </summary>
     public bool IsVisible(ReviewRow row)
     {
-        if (ParentOf(row) is { } parent) row = parent;
-        return !hidden.Contains(KindOf(row)) && !(row.NeedsLook && hidden.Contains(RowFilter.NeedsLook));
+        if (row.Filter is { } kind) return !hidden.Contains(kind) && !(row.NeedsLook && hidden.Contains(RowFilter.NeedsLook));
+        if (ParentOf(row) is { } parent) return IsVisible(parent) && (row.Sets.Count == 0 || row.Sets.Any(s => Passes(row, s)));
+        return row.Sets.Any(s => Passes(row, s)) || row.Events.Any(Passes);
     }
 
     /// <summary>
-    /// The rows the chips let through, by change, in the review's order: what the Changes output passes on, whatever the
-    /// grouping and the collapsed sections.
+    /// The rows the chips let through, by change, in the review's order (a tally's Changes passes these on).
     /// </summary>
     public IReadOnlyList<ReviewRow> Visible => Review is { } r ? [.. r.Rows.Where(IsVisible)] : [];
+
+    /// <summary>
+    /// What a diff's Changes output passes on: the change sets and table events the chips let through, from the rows by
+    /// change, whatever the grouping and the collapsed sections.
+    /// </summary>
+    public (IReadOnlyList<ChangeSet> Sets, IReadOnlyList<TableEvent> Events) Changes => Review is not { } r ? ([], [])
+        : ([.. r.Rows.SelectMany(x => x.Sets.Where(s => Passes(x, s)))], [.. r.Rows.SelectMany(x => x.Events.Where(Passes))]);
 
     // ---- Collapsed sections and sub-groups, expanded rows. ----
 
@@ -253,6 +299,7 @@ public sealed class PanelState
     {
         if (!collapsed.Remove(key)) collapsed.Add(key);
         Revision++;
+        EndHiddenIsolation();
     }
 
     /// <summary>A row with children shows them.</summary>
@@ -267,7 +314,7 @@ public sealed class PanelState
 
     /// <summary>
     /// The rows the list shows, in order: in each section and sub-group not collapsed, the rows the chips let through,
-    /// each followed by its children when it is expanded. ▲ ▼ walk them.
+    /// each followed by those of its children they let through when it is expanded. ▲ ▼ walk them.
     /// </summary>
     public IReadOnlyList<ReviewRow> Shown
     {
@@ -281,7 +328,7 @@ public sealed class PanelState
                 foreach (var row in g.Rows.Where(IsVisible))
                 {
                     shown.Add(row);
-                    if (IsExpanded(row)) shown.AddRange(row.Children);
+                    if (IsExpanded(row)) shown.AddRange(row.Children.Where(IsVisible));
                 }
             }
             return shown;
@@ -290,11 +337,25 @@ public sealed class PanelState
 
     /// <summary>
     /// The rows the viewport draws: the top-level rows in sections and sub-groups not collapsed that the chips let
-    /// through (a row's children are among its own objects).
+    /// through. A user-text key is drawn as its children the chips let through, so only the objects that survive the
+    /// chips are drawn; an edited block's instances are its own objects.
     /// </summary>
     public IReadOnlyList<ReviewRow> Drawn => Review is not { } review ? [] : [.. review.GroupsOf(grouping)
         .Where(g => !collapsed.Contains(KeyOf(g.Section)) && !collapsed.Contains(KeyOf(g)))
-        .SelectMany(g => g.Rows.Where(IsVisible))];
+        .SelectMany(g => g.Rows.Where(IsVisible))
+        .SelectMany(r => r.Section == ReviewSection.Objects && r.Children.Count > 0 ? r.Children.Where(IsVisible) : [r])];
+
+    /// <summary>
+    /// A row the viewport may draw: the chips let it through and neither its section nor its sub-group is collapsed. A
+    /// focused row that isn't gets no overlay (review round 1, item 5); an isolated one ends its isolation.
+    /// </summary>
+    public bool IsDrawn(ReviewRow row) =>
+        IsVisible(row) && !collapsed.Contains(KeyOf(row.Section)) && !collapsed.Contains($"{row.Section}:{row.Group}");
+
+    private void EndHiddenIsolation()
+    {
+        if (Isolated is { } row && !IsDrawn(row)) isolated = null;
+    }
 
     // ---- Focus and isolation. ----
 

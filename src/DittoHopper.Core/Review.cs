@@ -285,7 +285,7 @@ public sealed class Review
         int count = e.AffectedObjects > 0 ? e.AffectedObjects : objects.Count;
         // An edited definition lists its instances as children: the objects it changes, B's when they are there.
         IReadOnlyList<ReviewRow> children = e is { Table: TableKind.Block, Property: PropertyKind.Content }
-            ? [.. objects.Select(p => InstanceRow(run, e, p)).OrderBy(x => x.Name, StringComparer.OrdinalIgnoreCase)]
+            ? [.. objects.Select(p => InstanceRow(run, e, p, [.. caused.Where(s => s.Objects.Contains(p))])).OrderBy(x => x.Name, StringComparer.OrdinalIgnoreCase)]
             : [];
         return new ReviewRow
         {
@@ -295,8 +295,10 @@ public sealed class Review
             Name = e is { Table: TableKind.Document, Property: PropertyKind.Notes } ? "Notes" : e.Label,
             Description = Describe.Event(e, count: false),
             Layer = count > 0 ? Describe.Plural(count, Describe.Affected(e)) : "",
-            Flags = [.. e.Flags.Select(Detectors.Label)],
-            NeedsLook = e.NeedsLook,
+            // The instance changes the definition causes carry their own flags (on a locked layer, say): the row needs a look
+            // when the definition or any instance does (review round 1, item 3).
+            Flags = [.. e.Flags.Concat(caused.SelectMany(s => s.Flags)).Distinct().Select(Detectors.Label)],
+            NeedsLook = e.NeedsLook || caused.Any(s => s.NeedsLook),
             Ignorable = Core.Gate.Ignorable(e),
             Badge = EventBadge(run.Result, e),
             Objects = objects,
@@ -307,7 +309,7 @@ public sealed class Review
         };
     }
 
-    private static ReviewRow InstanceRow(DiffIndex run, TableEvent e, ObjectPair p) => new()
+    private static ReviewRow InstanceRow(DiffIndex run, TableEvent e, ObjectPair p, IReadOnlyList<ChangeSet> sets) => new()
     {
         Id = StableId.From("instance", e.Id, p.A?.ToString("N"), p.B?.ToString("N")),
         Key = $"instance:{e.Id}:{p.A:N}:{p.B:N}",
@@ -318,6 +320,9 @@ public sealed class Review
         Badge = Badge(run, [p]),
         Objects = [p],
         Events = [e],
+        Sets = sets,
+        Flags = FlagsOf(sets),
+        NeedsLook = sets.Any(s => s.NeedsLook),
     };
 
     /// <summary>The document's user text: one row, a card line per key.</summary>
@@ -386,26 +391,29 @@ public sealed class Review
     /// </summary>
     private static ReviewRow UserTextRow(DiffIndex run, string key, IReadOnlyList<ChangeSet> sets)
     {
-        var children = sets.GroupBy(s => (s.Change!.From, s.Change.To)).Select(g =>
+        // A child per value change, and apart for the sets that need a look: the Needs a look chip then hides exactly those.
+        var children = sets.GroupBy(s => (s.Change!.From, s.Change.To, s.NeedsLook)).Select(g =>
         {
             var objects = g.SelectMany(s => s.Objects).Distinct().ToList();
-            var (from, to) = g.Key;
+            var (from, to, look) = g.Key;
+            string id = StableId.From("usertext", key, from, to, look ? "look" : null);
             return new ReviewRow
             {
-                Id = StableId.From("usertext", key, from, to),
-                Key = $"usertext:{key}:{from}\u001f{to}",
+                // The id is length-prefixed, so keys and values with separators in them can't collide (review round 1, item 7).
+                Id = id,
+                Key = id,
                 Group = ReviewGroupKind.Attributes,
                 Status = ReviewStatus.Modified,
                 Name = $"{from ?? "—"} → {to ?? "—"}",
                 Description = NamesOf(run, objects, list: true),
                 Layer = "×" + Describe.Count(objects.Count),
                 Flags = FlagsOf(g),
-                NeedsLook = g.Any(s => s.NeedsLook),
+                NeedsLook = look,
                 Badge = Badge(run, objects),
                 Objects = objects,
                 Sets = [.. g],
             };
-        }).OrderByDescending(c => c.Objects.Count).ThenBy(c => c.Name, StringComparer.Ordinal).ToList();
+        }).OrderByDescending(c => c.NeedsLook).ThenByDescending(c => c.Objects.Count).ThenBy(c => c.Name, StringComparer.Ordinal).ToList();
         var all = sets.SelectMany(s => s.Objects).Distinct().ToList();
         string verb = sets.All(s => s.Change!.From is null) ? "added on" : sets.All(s => s.Change!.To is null) ? "removed from" : "changed on";
         return new ReviewRow
@@ -416,7 +424,7 @@ public sealed class Review
             Status = ReviewStatus.Modified,
             Name = "User text · " + key,
             Description = $"{Capital(verb)} {Describe.Plural(all.Count, "object")}",
-            Layer = Describe.Plural(children.Count, "value"),
+            Layer = Describe.Plural(sets.Select(s => (s.Change!.From, s.Change.To)).Distinct().Count(), "value"),
             Flags = FlagsOf(sets),
             NeedsLook = sets.Any(s => s.NeedsLook),
             Badge = Badge(run, all),
@@ -545,7 +553,8 @@ public sealed class Review
             why.Add("The document's user text and notes are on no layer, so they never fail a gate.");
 
         List<CardChange> changed;
-        if (row.Events.Count > 0) changed = [.. row.Events.SelectMany(EventChanges).Take(CardChanges)];
+        // Every event line: the document's user text lists every key, however many (review round 1, item 9).
+        if (row.Events.Count > 0) changed = [.. row.Events.SelectMany(EventChanges)];
         else
         {
             // The row's own changes first, then anything else that changed on the same objects.

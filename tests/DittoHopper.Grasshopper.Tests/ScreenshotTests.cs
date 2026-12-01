@@ -128,7 +128,7 @@ public sealed class ScreenshotTests(RhinoHost host, ITestOutputHelper output)
         diff.ToggleUnchanged();
 
         // The viewport: Model Diff's own preview, every shown row in its colour, FP-S07 isolated (bold, A dashed) and the
-        // rest faded, with the unchanged objects as slate context. (Diff Preview is wired but not drawn here.)
+        // rest faded: Rhino's own objects too, under the isolate wash (review round 1, item 8). (Diff Preview isn't drawn.)
         diff.Focus(Row("FP-S07"));
         Gh.Set(preview.Params.Input[1], new GH_Boolean(false));
         Gh.Solve(doc);
@@ -478,8 +478,10 @@ public sealed class ScreenshotTests(RhinoHost host, ITestOutputHelper output)
         var conduit = new PreviewConduit(preview, review) { Enabled = true };
         try
         {
-            // The rest of the model is hidden, so what's drawn is the components' preview.
-            foreach (var o in rhino.Objects) rhino.Objects.Hide(o, true);
+            // Isolating: Rhino's own objects stay, faded by the isolate wash (Model Diff's conduit) with the row on top.
+            // Otherwise the rest of the model is hidden, so what's drawn is the components' preview.
+            if (review.State.Isolated is null)
+                foreach (var o in rhino.Objects) rhino.Objects.Hide(o, true);
             var box = preview?.ClippingBox ?? review.ClippingBox;
             view.ActiveViewport.ZoomBoundingBox(box);
             view.Redraw();

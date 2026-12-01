@@ -50,7 +50,9 @@ public sealed class ModelDiffComponent : DittoComponent, IReviewHost
         : base("Model Diff", "Diff",
             "Compares model A (before) with model B (after) and shows the result as a review panel on the canvas. A and B are " +
             "Models or .3dm paths; leave B empty for the open document, live. Each change is reported once, at its root " +
-            "cause, grouped with what needs a look first. Click a row to focus it, double-click to zoom to it; drag the " +
+            "cause: model (table and document) changes apart from object changes, by change or by object, with what needs a " +
+            "look first. Click a row to focus it; double-click it to isolate it in the viewport (the rest fades; double-click " +
+            "again or Esc to exit), and Z zooms to it. Drag the " +
             "bottom-right corner to resize, or right-click for Compact. Changes passes on the rows the filter chips show. " +
             "Pass is True when nothing on the Gate's layers changed and the model hasn't changed since the diff.",
             DiffPanel)
@@ -296,6 +298,7 @@ public sealed class ModelDiffComponent : DittoComponent, IReviewHost
             State.Detach();
             Watch(null);
         }
+        SyncFade();
         base.AfterSolveInstance();
     }
 
@@ -381,7 +384,7 @@ public sealed class ModelDiffComponent : DittoComponent, IReviewHost
             AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, "B's document was closed, so this diff is out of date. Diff the model again.");
 
         da.SetData(0, new ResultGoo(run));
-        da.SetData(1, new ResultGoo(Subset(run, State.Visible)));
+        da.SetData(1, new ResultGoo(Subset(run, State.Changes)));
         if (State.Focused is { } focus)
         {
             da.SetDataList(2, focus.Objects.Select(p => p.B is Guid id
@@ -556,15 +559,14 @@ public sealed class ModelDiffComponent : DittoComponent, IReviewHost
     }
 
     /// <summary>
-    /// A result with only the given rows' change sets and table events (and the layer rows' references to them), over
-    /// the same snapshots. The whole result when every row is given.
+    /// A result with only the given change sets and table events (and the layer rows' references to them), over the same
+    /// snapshots: the ones the chips let through (<see cref="PanelState.Changes"/>). The whole result when all are given.
     /// </summary>
-    public static DiffRun Subset(DiffRun run, IReadOnlyList<ReviewRow> rows)
+    public static DiffRun Subset(DiffRun run, (IReadOnlyList<ChangeSet> Sets, IReadOnlyList<TableEvent> Events) given)
     {
         var r = run.Result;
-        // A row may stand for several: a user-text key's sets, the document's user-text keys, an edited block's instances.
-        var sets = rows.SelectMany(x => x.Sets).Select(s => s.Id).ToHashSet(StringComparer.Ordinal);
-        var events = rows.SelectMany(x => x.Events).Select(e => e.Id).ToHashSet(StringComparer.Ordinal);
+        var sets = given.Sets.Select(s => s.Id).ToHashSet(StringComparer.Ordinal);
+        var events = given.Events.Select(e => e.Id).ToHashSet(StringComparer.Ordinal);
         if (sets.Count == r.ChangeSets.Count && events.Count == r.TableEvents.Count) return run;
         var result = r with
         {
@@ -596,21 +598,28 @@ public sealed class ModelDiffComponent : DittoComponent, IReviewHost
     public sealed record Scene(IReadOnlyList<Drawn> Items, IReadOnlyList<Polyline> GhostLines, IReadOnlyList<DiffScene.Item> GhostThin, BoundingBox Box);
 
     private Scene? scene;
-    private (int Revision, object? Shown) sceneKey;
-    private Review? itemsReview;
+    private (int Revision, object? Shown, global::Rhino.UnitSystem? Units) sceneKey;
+    private (Review? Review, global::Rhino.UnitSystem? Units) itemsKey;
     private readonly Dictionary<ReviewRow, List<DiffScene.Item>> rowItems = new(ReferenceEqualityComparer.Instance);
-    private (DiffRun Run, RhinoDoc? Doc, List<DiffScene.Item> Items)? unchangedItems;
+    private (DiffRun Run, global::Rhino.UnitSystem? Units, List<DiffScene.Item> Items)? unchangedItems;
 
     /// <summary>How many times the preview's drawing was built: for tests that it isn't per frame.</summary>
     public int SceneBuilds { get; private set; }
 
-    /// <summary>A row's objects in the status colours, B's (A's for removed ones) and A's ghost of a modified one; kept per review.</summary>
+    /// <summary>The units the drawing is converted to: the document's (A's without one). Every cache of items is keyed by them.</summary>
+    private global::Rhino.UnitSystem? SceneUnits => sceneDoc?.ModelUnitSystem;
+
+    /// <summary>
+    /// A row's objects in the status colours, B's (A's for removed ones) and A's ghost of a modified one; kept per review
+    /// and per output units, so the same result solved in a document in other units draws at its scale (review round 1, item 4).
+    /// </summary>
     private List<DiffScene.Item> ItemsOf(ReviewRow row)
     {
-        if (!ReferenceEquals(itemsReview, State.Review))
+        var key = (State.Review, SceneUnits);
+        if (itemsKey != key)
         {
             rowItems.Clear();
-            itemsReview = State.Review;
+            itemsKey = key;
         }
         if (rowItems.TryGetValue(row, out var known)) return known;
         List<DiffScene.Item> items = Tally is { } t ? t.Of(row, sceneDoc)
@@ -626,16 +635,18 @@ public sealed class ModelDiffComponent : DittoComponent, IReviewHost
     }
 
     /// <summary>
-    /// The preview's drawing, built again only when what the panel shows changed (<see cref="PanelState.Revision"/>) or the
-    /// result did: the bold row first (the isolated one, else the focused one), then every row the chips and the collapsed
-    /// sections let through, Objects before Model so an object is drawn in its own change's colour, then the unchanged
-    /// objects when the Unchanged chip is on. Each object once. Isolating fades all but the bold row.
+    /// The preview's drawing, built again only when what the panel shows changed (<see cref="PanelState.Revision"/>), the
+    /// result did, or the output units did: the bold row first (the isolated one, else the focused one, unless the chips or
+    /// a collapsed section hide it), then every row drawn (<see cref="PanelState.Drawn"/>), Objects before Model so an
+    /// object is drawn in its own change's colour, then the unchanged objects when the Unchanged chip is on. Each object is
+    /// drawn by one row only: a row's batch claims its objects (by source, side and id) and draws all their items, so a
+    /// block instance keeps every member (review round 1, item 1). Isolating fades all but the bold row.
     /// </summary>
     public Scene CurrentScene
     {
         get
         {
-            var key = (State.Revision, (object?)Run ?? Tally);
+            var key = (State.Revision, (object?)Run ?? Tally, SceneUnits);
             if (scene is not null && sceneKey == key) return scene;
             SceneBuilds++;
             sceneKey = key;
@@ -644,37 +655,45 @@ public sealed class ModelDiffComponent : DittoComponent, IReviewHost
             var thin = new List<DiffScene.Item>();
             var box = BoundingBox.Empty;
             if (Run is null && Tally is null) return scene = new Scene(items, lines, thin, box);
+            // A hidden focused row keeps its focus but gets no overlay (review round 1, item 5).
             var bold = State.Isolated ?? State.Focused;
+            if (bold is not null && !State.IsDrawn(bold)) bold = null;
             bool isolating = State.Isolated is not null;
-            var seen = new HashSet<(Guid, bool)>();
-            void Add(DiffScene.Item item, bool isBold)
+            var claimed = new HashSet<(int Source, bool A, Guid Id)>();
+            void Batch(IEnumerable<DiffScene.Item> batch, int source, bool isBold)
             {
-                if (!seen.Add((item.Id, item.Status is SceneStatus.Removed or SceneStatus.Previous))) return;
-                items.Add(new Drawn(item, isBold, isolating && !isBold));
-                box.Union(item.Box);
-            }
-            if (bold is not null)
-                foreach (var item in ItemsOf(bold))
+                var mine = new HashSet<(int, bool, Guid)>();
+                foreach (var item in batch)
                 {
-                    if (item.Status != SceneStatus.Previous) { Add(item, true); continue; }
-                    // A's version of the bold row's modified objects: dashed where it has an outline, thin where not.
-                    var outline = DiffScene.Outline(item);
-                    if (outline.Count == 0) thin.Add(item);
-                    lines.AddRange(outline);
+                    var k = (source, item.Status is SceneStatus.Removed or SceneStatus.Previous, item.Id);
+                    if (claimed.Contains(k)) continue;
+                    mine.Add(k);
+                    if (item.Status == SceneStatus.Previous)
+                    {
+                        // A's version of the bold row's modified objects: dashed where it has an outline, thin where not.
+                        if (!isBold) continue;
+                        var outline = DiffScene.Outline(item);
+                        if (outline.Count == 0) thin.Add(item);
+                        lines.AddRange(outline);
+                    }
+                    else items.Add(new Drawn(item, isBold, isolating && !isBold));
                     box.Union(item.Box);
                 }
+                claimed.UnionWith(mine);
+            }
+            if (bold is not null) Batch(ItemsOf(bold), bold.Part ?? -1, true);
             foreach (var row in State.Drawn.OrderBy(r => r.Section == ReviewSection.Model))
-                foreach (var item in ItemsOf(row))
-                    if (item.Status != SceneStatus.Previous) Add(item, false);
+                Batch(ItemsOf(row), row.Part ?? -1, false);
             if (State.ShowUnchanged && Run is { } run)
             {
-                if (unchangedItems is not { } u || !ReferenceEquals(u.Run, run) || !ReferenceEquals(u.Doc, sceneDoc))
-                    unchangedItems = u = (run, sceneDoc, [.. DiffScene.Build(run, false, sceneDoc).Where(i => i.Status == SceneStatus.Unchanged)]);
-                foreach (var item in u.Items) Add(item, false);
+                if (unchangedItems is not { } u || !ReferenceEquals(u.Run, run) || u.Units != SceneUnits)
+                    unchangedItems = u = (run, SceneUnits, [.. DiffScene.Build(run, false, sceneDoc).Where(i => i.Status == SceneStatus.Unchanged)]);
+                Batch(u.Items, -1, false);
             }
             return scene = new Scene(items, lines, thin, box);
         }
     }
+
 
     // ---- Actions from the panel. Each expires only this component, or only redraws the canvas. ----
     // Resizing and Compact are recorded for undo and mark the file modified. Tab, chips, focus and scrolling are view
@@ -711,12 +730,17 @@ public sealed class ModelDiffComponent : DittoComponent, IReviewHost
         Changed(expire: false);
     }
 
-    /// <summary>By change or By object: view state, saved; a focus on a row the other grouping hasn't goes, and Focus with it.</summary>
+    /// <summary>
+    /// By change or By object: view state, saved. The focus moves to the row in the new grouping that holds its first object
+    /// (<see cref="PanelState.Grouping"/>); only when that changes what Focus outputs does the switch expire this component,
+    /// as a focus click does (review round 1, item 6).
+    /// </summary>
     public void SetGrouping(ObjectGrouping grouping)
     {
-        string? before = State.FocusKey;
+        var before = State.Focused?.Objects;
         State.Grouping = grouping;
-        Changed(expire: State.FocusKey != before);
+        var after = State.Focused?.Objects;
+        Changed(expire: !(before is null ? after is null : after is not null && before.SequenceEqual(after)));
         RedrawViews();
     }
 
@@ -763,6 +787,7 @@ public sealed class ModelDiffComponent : DittoComponent, IReviewHost
     {
         if (expire && OnPingDocument() is not null) ExpireSolution(true);
         else global::Grasshopper.Instances.InvalidateCanvas();
+        SyncFade();
     }
 
     /// <summary>Zooms the active Rhino view to the focused row, with some room around it. False when it has nothing to draw.</summary>
@@ -986,13 +1011,18 @@ public sealed class ModelDiffComponent : DittoComponent, IReviewHost
         flagged = null;
         built = null;
         tallied = null;
+        SyncFade(off: true);
         base.RemovedFromDocument(document);
     }
 
     public override void DocumentContextChanged(GH_Document document, GH_DocumentContext context)
     {
         sources.ContextChanged(context);
-        if (context is GH_DocumentContext.Close or GH_DocumentContext.Unloaded) Watch(null);
+        if (context is GH_DocumentContext.Close or GH_DocumentContext.Unloaded)
+        {
+            Watch(null);
+            SyncFade(off: true);
+        }
         else if (context == GH_DocumentContext.Loaded && (Run is not null || Tally is not null))
         {
             // Edits (or a close) while this definition was in the background weren't heard: check now.
@@ -1019,6 +1049,50 @@ public sealed class ModelDiffComponent : DittoComponent, IReviewHost
             if (d.Item.Status is SceneStatus.Added or SceneStatus.Modified or SceneStatus.Removed)
                 DiffScene.DrawShaded(args.Display, d.Item, DiffScene.ColorOf(d.Item.Status),
                     d.Faded ? 0.94 : d.Item.Status == SceneStatus.Removed ? 0.75 : d.Bold ? 0.45 : 0.6);
+    }
+
+    // ---- Isolation's fade over the whole view (review round 1, item 8). ----
+
+    private IsolateConduit? fade;
+
+    /// <summary>The isolate wash is on: a row is isolated and this component is in a definition.</summary>
+    internal bool Fading => fade?.Enabled == true;
+
+    /// <summary>
+    /// Turns the isolate wash on while a row is isolated in a solved result of a component that is in a definition; off
+    /// otherwise, and always with <paramref name="off"/> (removed, definition closed or unloaded).
+    /// </summary>
+    private void SyncFade(bool off = false)
+    {
+        bool on = !off && State.Isolated is not null && (Run is not null || Tally is not null) && OnPingDocument() is not null;
+        if (!on && fade is null) return;
+        fade ??= new IsolateConduit(this);
+        if (fade.Enabled == on) return;
+        fade.Enabled = on;
+        RedrawViews();
+    }
+
+    /// <summary>
+    /// The wash draws in <paramref name="doc"/>'s views this frame: a row is isolated, the preview is on (the component's
+    /// and its definition's), the definition is neither closing nor unloaded, and <paramref name="doc"/> is the document the result is drawn for.
+    /// </summary>
+    internal bool FadesIn(RhinoDoc? doc) =>
+        State.Isolated is not null && !Hidden && !Locked && doc is not null && ReferenceEquals(doc, sceneDoc)
+        && OnPingDocument() is { } gh && gh.Context is not (GH_DocumentContext.Close or GH_DocumentContext.Unloaded) && gh.PreviewMode != GH_PreviewMode.Disabled;
+
+    /// <summary>The isolated row in full colour, for the wash to draw on top: shaded, bold, and A's dashed ghost.</summary>
+    internal void DrawIsolated(global::Rhino.Display.DisplayPipeline display)
+    {
+        var s = CurrentScene;
+        foreach (var d in s.Items.Where(d => d.Bold))
+        {
+            var color = DiffScene.ColorOf(d.Item.Status);
+            if (d.Item.Status is SceneStatus.Added or SceneStatus.Modified or SceneStatus.Removed)
+                DiffScene.DrawShaded(display, d.Item, color, d.Item.Status == SceneStatus.Removed ? 0.75 : 0.45);
+            DiffScene.DrawBold(display, d.Item, color, 3);
+        }
+        var ghost = Color.FromArgb(210, DiffScene.Removed);
+        foreach (var line in s.GhostLines) display.DrawPatternedPolyline(line, ghost, 0x00FF00FF, 1, line.IsClosed);
     }
 
     public override void DrawViewportWires(IGH_PreviewArgs args)

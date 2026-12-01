@@ -9,6 +9,7 @@ using Grasshopper.GUI;
 using Grasshopper.GUI.Canvas;
 using Grasshopper.Kernel;
 using Grasshopper.Kernel.Types;
+using Rhino.DocObjects;
 using Rhino.FileIO;
 using Rhino.Geometry;
 using Xunit;
@@ -293,4 +294,159 @@ public sealed class ReviewHierarchyGhTests(RhinoHost host, ITestOutputHelper out
         Assert.True(again.Read(w));
         Assert.Equal(ObjectGrouping.ByObject, again.State.Grouping);
     });
+
+    // ---- Review round 1. ----
+
+    /// <summary>A door block of two members (frame and leaf) placed once; B moves the door.</summary>
+    private static FixturePair Door(string name) => FixturePair.Create(name, a =>
+    {
+        Model.Setup(a);
+        int doors = Model.Layer(a, "Doors");
+        var frame = new PolylineCurve([new Point3d(0, 0, 0), new Point3d(0, 0, 2100), new Point3d(900, 0, 2100), new Point3d(900, 0, 0)]);
+        var leaf = new LineCurve(new Point3d(50, 0, 0), new Point3d(850, 0, 2050));
+        int block = Model.Block(a, "Door", [frame, leaf], [new ObjectAttributes { LayerIndex = doors }, new ObjectAttributes { LayerIndex = doors }]);
+        a.Objects.AddInstanceObject(block, Transform.Identity, Model.Attr(doors, "door", "D-01"));
+    }, b => Model.Transform(b, "door", Transform.Translation(0, 300, 0)));
+
+    [RhinoFact]
+    public void EveryMemberOfABlockInstanceIsDrawnNotOnlyTheFirst() => host.Run(() =>
+    {
+        Gh.Load();
+        var pair = Door("hierarchy-door");
+        var d = ModelDiffPanelTests.Solve(pair.A, pair.B);
+        using var doc = d.Doc;
+        var door = d.Row("D-01");
+        var id = door.Objects[0].B!.Value;
+
+        // Drawn as a row: the frame and the leaf.
+        Assert.Equal(2, d.Diff.CurrentScene.Items.Count(i => i.Item.Id == id));
+        // Focused (bold, from the bold row's batch): still both, never once as bold and once again as a plain row.
+        d.Diff.Focus(door);
+        Gh.Solve(d.Doc);
+        var items = d.Diff.CurrentScene.Items.Where(i => i.Item.Id == id).ToList();
+        Assert.Equal(2, items.Count);
+        Assert.All(items, i => Assert.True(i.Bold));
+    });
+
+    [RhinoFact]
+    public void TheDrawingFollowsTheOutputUnitsOfTheDocumentItIsSolvedIn() => host.Run(() =>
+    {
+        Gh.Load();
+        var pair = Pair("hierarchy-units");
+        using var millimetres = global::Rhino.RhinoDoc.CreateHeadless(null);
+        millimetres.ModelUnitSystem = global::Rhino.UnitSystem.Millimeters;
+        using var metres = global::Rhino.RhinoDoc.CreateHeadless(null);
+        metres.ModelUnitSystem = global::Rhino.UnitSystem.Meters;
+        var active = global::Rhino.RhinoDoc.ActiveDoc;
+        try
+        {
+            global::Rhino.RhinoDoc.ActiveDoc = millimetres;
+            var d = ModelDiffPanelTests.Solve(pair.A, pair.B);
+            using var doc = d.Doc;
+            d.Diff.Focus(d.Row("W-01"));
+            Gh.Solve(d.Doc);
+            var run = d.Diff.Run;
+            double inMillimetres = d.Diff.CurrentScene.Box.Max.X;
+
+            // The same files solved again in a document in metres: the same result, drawn at the new scale.
+            global::Rhino.RhinoDoc.ActiveDoc = metres;
+            d.Diff.ExpireSolution(false);
+            Gh.Solve(d.Doc);
+            Assert.Same(run, d.Diff.Run);
+            Assert.Equal(inMillimetres / 1000, d.Diff.CurrentScene.Box.Max.X, 6);
+            Assert.Equal(inMillimetres / 1000, d.Diff.FocusItems.Select(i => i.Box.Max.X).Max(), 6);
+        }
+        finally { global::Rhino.RhinoDoc.ActiveDoc = active; }
+    });
+
+    [RhinoFact]
+    public void AFocusedRowHiddenByAChipOrACollapseGetsNoOverlay() => host.Run(() =>
+    {
+        Gh.Load();
+        var pair = Pair("hierarchy-hidden-focus");
+        var d = ModelDiffPanelTests.Solve(pair.A, pair.B);
+        using var doc = d.Doc;
+        d.Diff.Focus(d.Row("W-01"));
+        Gh.Solve(d.Doc);
+        Assert.Contains(d.Diff.CurrentScene.Items, i => i.Bold);
+
+        d.Diff.ToggleFilter(RowFilter.Modified);
+        Gh.Solve(d.Doc);
+        Assert.Same(d.Row("W-01"), d.Diff.State.Focused);
+        Assert.DoesNotContain(d.Diff.CurrentScene.Items, i => i.Bold);
+        Assert.Empty(d.Diff.CurrentScene.GhostLines);
+        d.Diff.ToggleFilter(RowFilter.Modified);
+        Gh.Solve(d.Doc);
+        d.Diff.ToggleSection(PanelState.KeyOf(ReviewSection.Objects));
+        Assert.DoesNotContain(d.Diff.CurrentScene.Items, i => i.Bold);
+    });
+
+    [RhinoFact]
+    public void TheGroupingSwitchKeepsTheFocusOnTheSameObjectAndDoesntSolveWhenFocusIsTheSame() => host.Run(() =>
+    {
+        Gh.Load();
+        var pair = Pair("hierarchy-grouping-focus");
+        var d = ModelDiffPanelTests.Solve(pair.A, pair.B);
+        using var doc = d.Doc;
+        d.Diff.Focus(d.Row("W-01"));
+        Gh.Solve(d.Doc);
+        var focus = Assert.Single(d.Focus);
+
+        d.Diff.SetGrouping(ObjectGrouping.ByObject);
+        Assert.Equal("W-01", d.Diff.State.Focused!.Name);
+        Assert.Equal(ObjectGrouping.ByObject, d.Diff.State.Grouping);
+        // The same object, so the same Focus: the component didn't solve again (its output is the very same goo).
+        Assert.Same(focus, Assert.Single(d.Focus));
+    });
+
+    [RhinoFact]
+    public void IsolatingFadesTheWholeViewThroughAConduitWhileTheRowIsIsolatedAndThePreviewIsOn() => host.Run(() =>
+    {
+        Gh.Load();
+        var pair = Pair("hierarchy-fade");
+        // The document the result is drawn for: the open one.
+        using var rhino = global::Rhino.RhinoDoc.CreateHeadless(null);
+        var active = global::Rhino.RhinoDoc.ActiveDoc;
+        global::Rhino.RhinoDoc.ActiveDoc = rhino;
+        try { Fade(pair, rhino); }
+        finally { global::Rhino.RhinoDoc.ActiveDoc = active; }
+    });
+
+    private static void Fade(FixturePair pair, global::Rhino.RhinoDoc rhino)
+    {
+        var d = ModelDiffPanelTests.Solve(pair.A, pair.B);
+        using var doc = d.Doc;
+        var diff = d.Diff;
+        Assert.False(diff.Fading);
+
+        diff.Isolate(d.Row("W-01"));
+        Gh.Solve(d.Doc);
+        Assert.True(diff.Fading);
+        Assert.True(diff.FadesIn(rhino));
+        // Not in another document's views, and not while the preview is off.
+        using (var other = global::Rhino.RhinoDoc.CreateHeadless(null)) Assert.False(diff.FadesIn(other));
+        diff.Hidden = true;
+        Assert.False(diff.FadesIn(rhino));
+        diff.Hidden = false;
+
+        // A chip that hides the isolated row ends the isolation, and the wash with it.
+        diff.ToggleFilter(RowFilter.Modified);
+        Gh.Solve(d.Doc);
+        Assert.Null(diff.State.Isolated);
+        Assert.False(diff.Fading);
+        diff.ToggleFilter(RowFilter.Modified);
+        Gh.Solve(d.Doc);
+
+        diff.Isolate(d.Row("W-01"));
+        Gh.Solve(d.Doc);
+        diff.Isolate(null);
+        Assert.False(diff.Fading);
+
+        // Removed from its definition: off.
+        diff.Isolate(d.Row("W-01"));
+        Gh.Solve(d.Doc);
+        Assert.True(diff.Fading);
+        d.Doc.RemoveObject(diff, false);
+        Assert.False(diff.Fading);
+    }
 }

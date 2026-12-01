@@ -356,3 +356,15 @@
   - Unchanged: Diff Preview, Compact, matching and comparing. Limits: objects' own visibility and lock aren't compared;
     named views, styles and material contents are out of scope for the document; Write Model has no preview, so a
     double-click there focuses and zooms as before.
+  - Fixed after Sol's first review of PR #15 (at 456c7c6):
+    - every member of a block instance is drawn (only the first was): each row's batch of items claims its objects;
+    - the chips filter the change sets under a row, so Needs a look off keeps a user-text key's unflagged value changes
+      in the list, the viewport and Changes (each key's children are split by whether they need a look);
+    - an edited block's row and its instances carry the flags of the instance changes it causes (a locked layer);
+    - the drawing's caches are keyed by the output units as well as the result;
+    - a focused row hidden by a chip or a collapsed section gets no overlay, and a hidden isolated row ends isolation;
+    - By change / By object moves the focus to the row holding the same object, and solves only when Focus changes;
+    - user-text child rows are focused by a length-prefixed id (separators in keys and values no longer collide);
+    - the document's user-text card lists every key;
+    - isolating fades the whole view, Rhino's own objects included, through a display conduit's translucent wash (the
+      document is never touched); the isolated row is drawn on top.
