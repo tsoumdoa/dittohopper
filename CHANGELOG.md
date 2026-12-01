@@ -397,3 +397,6 @@
   - Fixed after Sol's fifth review (at 923705d): a double-click completes against the row its first press landed on
     (the second press, Clicks 2, is consumed), so a repaint between the presses can't swallow it; any other press starts
     a new gesture, so an earlier single click no longer leaks into the next double-click.
+  - Fixed after Sol's confirmation (at 881a9af): only a first press on a row arms a double-click, and only its own second
+    press (Clicks 2, the same canvas, within the double-click time) completes it, so a double-click that never came, or
+    one begun on a twisty or another component, can't isolate a row later.

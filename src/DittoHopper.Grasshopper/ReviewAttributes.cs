@@ -81,12 +81,26 @@ public sealed class ReviewAttributes(GH_Component owner) : GH_ComponentAttribute
     /// <summary>Set by ▲ ▼: the next paint scrolls the focused row into view.</summary>
     private bool reveal;
     /// <summary>
-    /// The click gesture in progress: the row its first press landed on, and the focus and isolation as they were before
-    /// that press. A double-click completes against this row wherever its second press lands: the first press may have
-    /// moved the card, and a repaint between the presses can put another part under the pointer (review round 5). Any
-    /// press that isn't a double-click's second (Grasshopper's Clicks below 2) starts afresh.
+    /// A double-click on a row in progress (review rounds 5 and 6): the row its first press landed on, the focus and
+    /// isolation as they were before that press, when and on which canvas it was, and whether its second press has come.
+    /// Only a first press (Grasshopper's Clicks 1) on a row arms it. The next left press completes it only if it is the
+    /// second press of a double-click (Clicks 2) on the same canvas within the double-click time; that press is consumed,
+    /// so a repaint between the presses can't redirect it, and the double-click callback then acts on the recorded row.
+    /// Anything else disarms it: any other press, a second press too late or elsewhere, and a double-click that never
+    /// came (its second press released off the canvas), which the time limit retires.
     /// </summary>
-    private (ReviewRow Row, ReviewRow? Focused, bool Isolating)? gesture;
+    private Gesture? gesture;
+
+    private sealed record Gesture(ReviewRow Row, ReviewRow? Focused, bool Isolating, int Tick, GH_Canvas Canvas, bool Second);
+
+    /// <summary>The clock a gesture is timed by, in milliseconds; tests replace it.</summary>
+    internal static Func<int> Clock = () => Environment.TickCount;
+
+    private static bool InTime(Gesture g)
+    {
+        int ms = unchecked(Clock() - g.Tick);
+        return ms >= 0 && ms <= SystemInformation.DoubleClickTime;
+    }
 
     // ---- Keys. Grasshopper gives a component's attributes no key events, so the panel listens to its canvas's KeyDown,
     // and acts only while armed: from a click in the panel until a click anywhere else on the canvas. ----
@@ -323,7 +337,11 @@ public sealed class ReviewAttributes(GH_Component owner) : GH_ComponentAttribute
         }
         // A double-click's second press: consumed, so it can't act on whatever is under the pointer now. The double-click
         // that follows completes the gesture the first press began.
-        if (e.Clicks >= 2 && gesture is not null) return GH_ObjectResponse.Handled;
+        if (gesture is { Second: false } g && e.Clicks >= 2 && ReferenceEquals(sender, g.Canvas) && InTime(g))
+        {
+            gesture = g with { Second = true };
+            return GH_ObjectResponse.Handled;
+        }
         gesture = null;
         var hit = HitAt(sender, e.CanvasLocation);
         // A row as painted. If the component solved since that paint (a new result, a new focus), the row under the
@@ -381,7 +399,9 @@ public sealed class ReviewAttributes(GH_Component owner) : GH_ComponentAttribute
                 return GH_ObjectResponse.Handled;
             case Part.Row when Row() is { } row:
                 // A gesture's first press: the row, and the focus and isolation as they were before this press moved them.
-                gesture = (row, Host.View.State.Focused, Host.View.State.Isolating);
+                // A press that is already some double-click's second (a twisty's, say) arms nothing.
+                if (e.Clicks == 1)
+                    gesture = new Gesture(row, Host.View.State.Focused, Host.View.State.Isolating, Clock(), sender, Second: false);
                 Host.Focus(row);
                 return GH_ObjectResponse.Handled;
             case Part.Zoom:
@@ -425,7 +445,7 @@ public sealed class ReviewAttributes(GH_Component owner) : GH_ComponentAttribute
         // The gesture's row, if it is still a row of the review shown (a solve between the presses may have replaced it).
         // From the focus as it was when the gesture began (review round 4, item 4), since its first press already moved
         // it: a double-click on the row that was focused and isolated exits; on any other row it isolates that row.
-        if (gesture is { } g && Host.View.State.KeyOf(g.Row) is not null)
+        if (gesture is { Second: true } g && ReferenceEquals(sender, g.Canvas) && InTime(g) && Host.View.State.KeyOf(g.Row) is not null)
         {
             gesture = null;
             Host.Isolate(g.Isolating && ReferenceEquals(g.Row, g.Focused) ? null : g.Row);
