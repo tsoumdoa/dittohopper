@@ -107,18 +107,19 @@ public sealed class ReviewAttributes(GH_Component owner) : GH_ComponentAttribute
         if (e.Button == MouseButtons.Left) Release();
     }
 
-    /// <summary>The mouse buttons held down now; tests replace it.</summary>
-    internal static Func<MouseButtons> Buttons = () => Control.MouseButtons;
-
     /// <summary>
-    /// The canvas lost the mouse capture (review round 9). With the left button still held, a press is outstanding whose
-    /// release the canvas may never see (WM_CANCELMODE, say), so the gesture ends; an ordinary release, the button up by
-    /// then, keeps a gesture waiting for its second press.
+    /// The canvas lost the mouse capture (review rounds 9 and 10). WinForms releases it after a press's MouseUp, so a
+    /// gesture whose first press the canvas has seen released, and that waits for its second press, is kept; any other
+    /// gesture has a press whose release the canvas may never see (WM_CANCELMODE, say) and ends here. A pair's own second
+    /// release completes it (MouseDoubleClick, then MouseUp) before the capture goes.
     /// </summary>
     internal void CaptureLost()
     {
-        if (gesture is not null && (Buttons() & MouseButtons.Left) != 0) gesture = null;
+        if (gesture is not { Released: true, Second: false }) gesture = null;
     }
+
+    /// <summary>The canvas shows another definition (review round 10): stop listening, and forget any gesture, at once.</summary>
+    private void OnCanvasDocumentChanged(GH_Canvas sender, GH_CanvasDocumentChangedEventArgs e) => Gone(sender);
 
     private void OnCanvasCaptureChanged(object? sender, EventArgs e)
     {
@@ -155,6 +156,7 @@ public sealed class ReviewAttributes(GH_Component owner) : GH_ComponentAttribute
             canvas.MouseDown += OnCanvasMouseDown;
             canvas.MouseUp += OnCanvasMouseUp;
             canvas.MouseCaptureChanged += OnCanvasCaptureChanged;
+            canvas.DocumentChanged += OnCanvasDocumentChanged;
         }
         armed = true;
     }
@@ -168,6 +170,7 @@ public sealed class ReviewAttributes(GH_Component owner) : GH_ComponentAttribute
         keyCanvas.MouseDown -= OnCanvasMouseDown;
         keyCanvas.MouseUp -= OnCanvasMouseUp;
         keyCanvas.MouseCaptureChanged -= OnCanvasCaptureChanged;
+        keyCanvas.DocumentChanged -= OnCanvasDocumentChanged;
         keyCanvas = null;
         gesture = null;
     }

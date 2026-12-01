@@ -409,3 +409,6 @@
   - Fixed after Sol's next confirmation (at 142b1a1): a capture lost with the left button held ends the gesture, only a
     left double-click completes it, and a removed panel (Model Diff or Write Model) stops listening to the canvas. A
     test drives the canvas's own MouseUp and MouseCaptureChanged events.
+  - Fixed after Sol's next confirmation (at 0aac85e): a lost capture ends the gesture unless it is waiting between its
+    presses (no button-state read), and the canvas's DocumentChanged stops the panel listening at once, so switching
+    away and back forgets a pending double-click.
