@@ -1021,6 +1021,18 @@ public sealed class ReviewHierarchyGhTests(RhinoHost host, ITestOutputHelper out
         attributes.RespondToMouseDown(canvas, At(RowHit("L-01").Rect));
         Assert.True(attributes.Armed);
 
+        // A switch made inside another (a definition's solution end switching back): both events arrive with the canvas
+        // already back on this definition. The event's new document decides, so the gesture still goes.
+        attributes.Release();
+        Assert.True(attributes.Armed);
+        attributes.CanvasShows(other);
+        Assert.False(attributes.Armed);
+        attributes.CanvasShows(diff.OnPingDocument());
+        attributes.RespondToMouseDown(canvas, Second(RowHit("L-01").Rect));
+        attributes.RespondToMouseDoubleClick(canvas, Second(RowHit("L-01").Rect));
+        Assert.False(diff.State.Isolating);
+        attributes.RespondToMouseDown(canvas, At(RowHit("L-01").Rect));
+
         // Removed from its definition, the panel stops listening to the canvas.
         Assert.True(attributes.Armed);
         diff.OnPingDocument()!.RemoveObject(diff, false);

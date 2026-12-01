@@ -412,3 +412,5 @@
   - Fixed after Sol's next confirmation (at 0aac85e): a lost capture ends the gesture unless it is waiting between its
     presses (no button-state read), and the canvas's DocumentChanged stops the panel listening at once, so switching
     away and back forgets a pending double-click.
+  - Fixed after Sol's next confirmation (at a76b7e0): the document switch is judged by the event's new document, so a
+    switch made inside another (a solution end switching back) still forgets the gesture.

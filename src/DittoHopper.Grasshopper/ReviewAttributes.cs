@@ -118,8 +118,18 @@ public sealed class ReviewAttributes(GH_Component owner) : GH_ComponentAttribute
         if (gesture is not { Released: true, Second: false }) gesture = null;
     }
 
-    /// <summary>The canvas shows another definition (review round 10): stop listening, and forget any gesture, at once.</summary>
-    private void OnCanvasDocumentChanged(GH_Canvas sender, GH_CanvasDocumentChangedEventArgs e) => Gone(sender);
+    /// <summary>
+    /// The canvas shows another definition (review rounds 10 and 11): stop listening, and forget any gesture, at once. By
+    /// the event's own new document, not the canvas's: a switch made inside another switch (a definition's solution end
+    /// switching back, say) delivers both events with the canvas already back on this one.
+    /// </summary>
+    private void OnCanvasDocumentChanged(GH_Canvas sender, GH_CanvasDocumentChangedEventArgs e) => CanvasShows(e.NewDocument);
+
+    /// <summary>The canvas now shows <paramref name="document"/>: unless it is this panel's, it stops listening.</summary>
+    internal void CanvasShows(GH_Document? document)
+    {
+        if (Owner.OnPingDocument() is not { } doc || !ReferenceEquals(document, doc)) Disarm();
+    }
 
     private void OnCanvasCaptureChanged(object? sender, EventArgs e)
     {
