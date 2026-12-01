@@ -403,3 +403,6 @@
   - Fixed after Sol's next confirmation (at 791029e): no clock; a double-click belongs to the recorded row only by place
     (Windows' double-click rectangle around its first press, on the same canvas), so slow handling between the presses
     no longer rejects it, and a double-click elsewhere never completes an earlier row's.
+  - Fixed after Sol's next confirmation (at 02b885c): the gesture follows the canvas's mouse releases instead of a place;
+    the release after a press that went to another component, or the pair's own second release, ends it, and the
+    double-click completes wherever it is released over the panel.

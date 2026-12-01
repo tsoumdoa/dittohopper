@@ -172,10 +172,12 @@ public sealed class ReviewHierarchyGhTests(RhinoHost host, ITestOutputHelper out
 
         // The double-click's first click focuses; the second isolates the row it clicked, even before a repaint.
         Assert.Equal(GH_ObjectResponse.Handled, attributes.RespondToMouseDown(canvas, At(hit.Rect)));
+        attributes.Release();
         Assert.Same(hit.Row, d.Diff.State.Focused);
         Assert.True(attributes.Armed);
         Assert.Equal(GH_ObjectResponse.Handled, attributes.RespondToMouseDown(canvas, Second(hit.Rect)));
         Assert.Equal(GH_ObjectResponse.Handled, attributes.RespondToMouseDoubleClick(canvas, At(hit.Rect)));
+        attributes.Release();
         Assert.Same(hit.Row, d.Diff.State.Isolated);
 
         // Double-click again: out of isolation.
@@ -183,8 +185,10 @@ public sealed class ReviewHierarchyGhTests(RhinoHost host, ITestOutputHelper out
         Paint(attributes, d.Diff);
         // Its first press, then the double-click: on the row that was focused and isolated, it exits.
         attributes.RespondToMouseDown(canvas, At(hit.Rect));
+        attributes.Release();
         attributes.RespondToMouseDown(canvas, Second(hit.Rect));
         Assert.Equal(GH_ObjectResponse.Handled, attributes.RespondToMouseDoubleClick(canvas, At(hit.Rect)));
+        attributes.Release();
         Assert.Null(d.Diff.State.Isolated);
 
         // Esc exits; with nothing isolated, it does nothing (Grasshopper keeps the key).
@@ -202,6 +206,7 @@ public sealed class ReviewHierarchyGhTests(RhinoHost host, ITestOutputHelper out
         Paint(attributes, d.Diff);
         var button = attributes.Panel.Hits.Single(h => h.Part == ReviewPanel.Part.Isolate);
         attributes.RespondToMouseDown(canvas, At(button.Rect));
+        attributes.Release();
         Assert.Same(hit.Row, d.Diff.State.Isolated);
     });
 
@@ -227,6 +232,7 @@ public sealed class ReviewHierarchyGhTests(RhinoHost host, ITestOutputHelper out
         // By object, from the switch in the Objects header: view state, no new diff, Changes the same.
         var byObject = attributes.Panel.Hits.Single(h => h.Part == ReviewPanel.Part.Grouping && h.Index == (int)ObjectGrouping.ByObject);
         attributes.RespondToMouseDown(canvas, At(byObject.Rect));
+        attributes.Release();
         Assert.Equal(ObjectGrouping.ByObject, diff.State.Grouping);
         Gh.Solve(d.Doc);
         Assert.Equal(matches, diff.MatchRuns);
@@ -235,6 +241,7 @@ public sealed class ReviewHierarchyGhTests(RhinoHost host, ITestOutputHelper out
         // Collapse the Model section from its header.
         Paint(attributes, diff);
         attributes.RespondToMouseDown(canvas, At(attributes.Panel.Hits.First(h => h.Part == ReviewPanel.Part.Section && h.Key == "Model").Rect));
+        attributes.Release();
         Assert.True(diff.State.IsCollapsed("Model"));
         Paint(attributes, diff);
         Assert.DoesNotContain(attributes.Panel.Hits, h => h.Key == "Model:Layers");
@@ -242,6 +249,7 @@ public sealed class ReviewHierarchyGhTests(RhinoHost host, ITestOutputHelper out
         // The dashed Unchanged chip toggles.
         var chip = attributes.Panel.Hits.Single(h => h.Part == ReviewPanel.Part.Unchanged);
         attributes.RespondToMouseDown(canvas, At(chip.Rect));
+        attributes.Release();
         Assert.True(diff.State.ShowUnchanged);
     });
 
@@ -710,6 +718,7 @@ public sealed class ReviewHierarchyGhTests(RhinoHost host, ITestOutputHelper out
                 Paint(attributes, diff);
                 var twisty = attributes.Panel.Hits.Single(h => h.Part == ReviewPanel.Part.Twisty && ReferenceEquals(h.Row, key));
                 Assert.Equal(GH_ObjectResponse.Handled, attributes.RespondToMouseDown(canvas, At(twisty.Rect)));
+                attributes.Release();
             }
 
             ClickTwisty();
@@ -755,9 +764,11 @@ public sealed class ReviewHierarchyGhTests(RhinoHost host, ITestOutputHelper out
 
         // The gesture's first press moves the focus to L-01; the double-click then isolates L-01, not exit.
         attributes.RespondToMouseDown(canvas, At(line.Rect));
+        attributes.Release();
         Assert.Same(line.Row, diff.State.Focused);
         attributes.RespondToMouseDown(canvas, Second(line.Rect));
         attributes.RespondToMouseDoubleClick(canvas, At(line.Rect));
+        attributes.Release();
         Assert.True(diff.State.Isolating);
         Assert.Same(line.Row, diff.State.Isolated);
     });
@@ -783,6 +794,7 @@ public sealed class ReviewHierarchyGhTests(RhinoHost host, ITestOutputHelper out
         var at = new PointF(line.Rect.X + line.Rect.Width / 2, line.Rect.Y + line.Rect.Height / 2);
 
         attributes.RespondToMouseDown(canvas, Press(at, 1));
+        attributes.Release();
         Assert.Same(line.Row, diff.State.Focused);
         // The first press moved W-01's card away, and a repaint before the second press moves the rows under the pointer.
         Gh.Solve(d.Doc);
@@ -794,6 +806,7 @@ public sealed class ReviewHierarchyGhTests(RhinoHost host, ITestOutputHelper out
         Assert.Equal(GH_ObjectResponse.Handled, attributes.RespondToMouseDown(canvas, Press(at, 2)));
         Assert.Same(line.Row, diff.State.Focused);
         Assert.Equal(GH_ObjectResponse.Handled, attributes.RespondToMouseDoubleClick(canvas, Press(at, 2)));
+        attributes.Release();
         Assert.Same(line.Row, diff.State.Isolated);
     });
 
@@ -816,6 +829,7 @@ public sealed class ReviewHierarchyGhTests(RhinoHost host, ITestOutputHelper out
 
         // A single click on L-01: the focus, and the isolation with it, move there.
         attributes.RespondToMouseDown(canvas, At(line.Rect));
+        attributes.Release();
         Assert.Same(line.Row, diff.State.Isolated);
         Gh.Solve(d.Doc);
         Paint(attributes, diff);
@@ -825,8 +839,10 @@ public sealed class ReviewHierarchyGhTests(RhinoHost host, ITestOutputHelper out
         // so it exits (the earlier click's W-01 record must not carry over).
         var spot = new PointF(line.Rect.X + 8, line.Rect.Y + 6);
         attributes.RespondToMouseDown(canvas, Press(spot, 1));
+        attributes.Release();
         attributes.RespondToMouseDown(canvas, Press(spot, 2));
         attributes.RespondToMouseDoubleClick(canvas, Press(spot, 2));
+        attributes.Release();
         Assert.False(diff.State.Isolating);
         Assert.Same(line.Row, diff.State.Focused);
     });
@@ -845,8 +861,6 @@ public sealed class ReviewHierarchyGhTests(RhinoHost host, ITestOutputHelper out
         attributes.PerformLayout();
         using var canvas = new GH_Canvas();
         diff.ToggleSection(PanelState.KeyOf(ReviewSection.Model));
-        Gh.Solve(d.Doc);
-        Paint(attributes, diff);
         ReviewPanel.Hit RowHit(string name)
         {
             Gh.Solve(d.Doc);
@@ -854,27 +868,39 @@ public sealed class ReviewHierarchyGhTests(RhinoHost host, ITestOutputHelper out
             return attributes.Panel.Hits.First(h => h.Part == ReviewPanel.Part.Row && h.Row!.Name == name);
         }
 
-        // Both presses of a double-click on L-01, the second released off the canvas: no double-click callback comes.
+        // Both presses of a double-click on L-01, the second released off the canvas: no double-click callback comes,
+        // only its release.
         var line = RowHit("L-01");
         attributes.RespondToMouseDown(canvas, At(line.Rect));
+        attributes.Release();
         attributes.RespondToMouseDown(canvas, Second(line.Rect));
-        // Later, a double-click whose presses both went to a neighbouring component; only its callback, over W-01, reaches
-        // the panel.
-        attributes.RespondToMouseDoubleClick(canvas, Second(RowHit("W-01").Rect));
+        attributes.Release();
+        // Later, a double-click whose presses both went to a neighbouring component (the canvas sees their releases); only
+        // its callback reaches the panel.
+        attributes.Release();
+        attributes.Release();
+        attributes.RespondToMouseDoubleClick(canvas, Second(RowHit("L-01").Rect));
         Assert.False(diff.State.Isolating);
 
-        // A single click on L-01; later, a double-click begun on a neighbouring component whose second press lands on W-01.
-        attributes.RespondToMouseDown(canvas, At(RowHit("L-01").Rect));
-        var wall = RowHit("W-01");
-        attributes.RespondToMouseDown(canvas, Second(wall.Rect));
-        attributes.RespondToMouseDoubleClick(canvas, Second(wall.Rect));
-        Assert.False(diff.State.Isolating);
-
-        // A real double-click on L-01 still isolates it.
+        // A single click on L-01; later, a double-click begun on a neighbouring component that overlaps L-01, whose second
+        // press lands on L-01 where the click was.
         line = RowHit("L-01");
         attributes.RespondToMouseDown(canvas, At(line.Rect));
+        attributes.Release();
+        attributes.Release(); // the neighbour's first press, released
         attributes.RespondToMouseDown(canvas, Second(line.Rect));
         attributes.RespondToMouseDoubleClick(canvas, Second(line.Rect));
+        attributes.Release();
+        Assert.False(diff.State.Isolating);
+
+        // A real double-click on L-01 still isolates it, even released a few pixels from where it was pressed.
+        line = RowHit("L-01");
+        attributes.RespondToMouseDown(canvas, At(line.Rect));
+        attributes.Release();
+        attributes.RespondToMouseDown(canvas, Second(line.Rect));
+        var moved = new PointF(line.Rect.X + line.Rect.Width / 2 + 3, line.Rect.Y + line.Rect.Height / 2);
+        Assert.Equal(GH_ObjectResponse.Handled, attributes.RespondToMouseDoubleClick(canvas, Press(moved, 2)));
+        attributes.Release();
         Assert.Same(line.Row, diff.State.Isolated);
     });
 
@@ -895,11 +921,13 @@ public sealed class ReviewHierarchyGhTests(RhinoHost host, ITestOutputHelper out
 
         // The first press expands the key; after a repaint the second press lands on the key's row beside the twisty.
         attributes.RespondToMouseDown(canvas, At(twisty.Rect));
+        attributes.Release();
         Assert.True(diff.State.IsExpanded(key));
         Paint(attributes, diff);
         var row = attributes.Panel.Hits.First(h => h.Part == ReviewPanel.Part.Row && ReferenceEquals(h.Row, key));
         attributes.RespondToMouseDown(canvas, Second(row.Rect));
         attributes.RespondToMouseDoubleClick(canvas, Second(row.Rect));
+        attributes.Release();
         Assert.False(diff.State.Isolating);
     });
 
