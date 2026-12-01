@@ -390,7 +390,10 @@
   - Fixed after Sol's fourth review (at fbcb14a): the wash paints in a viewport only if Grasshopper drew Model Diff's
     preview there in the same frame (a per-viewport flag cleared at PreDrawObjects and set in DrawViewportWires;
     Grasshopper draws previews in PreDrawTransparentObjects, before DrawForeground), so whatever stops Grasshopper
-    previewing (a disabled definition, a closed editor, a remote panel, a hidden component) stops the wash; a child row
+    previewing (a disabled definition, a closed editor, a hidden component) stops the wash; a child row
     shows only while its parent is expanded, and its twisty redraws the views; the grouping switch prefers rows that
     show the focused object; a double-click on another row while isolating isolates that row (decided from the focus
     before the gesture); Write Model's Zoom frames what the row shows.
+  - Fixed after Sol's fifth review (at 923705d): a double-click completes against the row its first press landed on
+    (the second press, Clicks 2, is consumed), so a repaint between the presses can't swallow it; any other press starts
+    a new gesture, so an earlier single click no longer leaks into the next double-click.

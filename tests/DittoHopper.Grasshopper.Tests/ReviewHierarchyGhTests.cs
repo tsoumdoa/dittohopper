@@ -63,6 +63,10 @@ public sealed class ReviewHierarchyGhTests(RhinoHost host, ITestOutputHelper out
         return new GH_CanvasMouseEvent(System.Drawing.Point.Round(at), at, MouseButtons.Left, 1, 0);
     }
 
+    /// <summary>A left press at a point, as Grasshopper reports it: a double-click's second press has Clicks 2.</summary>
+    private static GH_CanvasMouseEvent Press(PointF at, int clicks) =>
+        new(System.Drawing.Point.Round(at), at, MouseButtons.Left, clicks, 0);
+
     [RhinoFact]
     public void DocumentUserTextAndNotesFromFilesAreModelRowsThatNeverFailTheGate() => host.Run(() =>
     {
@@ -750,6 +754,73 @@ public sealed class ReviewHierarchyGhTests(RhinoHost host, ITestOutputHelper out
         attributes.RespondToMouseDoubleClick(canvas, At(line.Rect));
         Assert.True(diff.State.Isolating);
         Assert.Same(line.Row, diff.State.Isolated);
+    });
+
+    // ---- Review round 5: a double-click completes against its first press's row. ----
+
+    [RhinoFact]
+    public void ADoubleClickCompletesOnItsFirstPressRowAfterARepaint() => host.Run(() =>
+    {
+        Gh.Load();
+        var pair = Pair("hierarchy-double-repaint");
+        var d = ModelDiffPanelTests.Solve(pair.A, pair.B);
+        using var doc = d.Doc;
+        var diff = d.Diff;
+        var attributes = (ReviewAttributes)diff.Attributes;
+        attributes.PerformLayout();
+        using var canvas = new GH_Canvas();
+        diff.ToggleSection(PanelState.KeyOf(ReviewSection.Model)); // the rows in view
+        diff.Focus(d.Row("W-01"));
+        Gh.Solve(d.Doc);
+        Paint(attributes, diff);
+        var line = attributes.Panel.Hits.First(h => h.Part == ReviewPanel.Part.Row && h.Row!.Name == "L-01");
+        var at = new PointF(line.Rect.X + line.Rect.Width / 2, line.Rect.Y + line.Rect.Height / 2);
+
+        attributes.RespondToMouseDown(canvas, Press(at, 1));
+        Assert.Same(line.Row, diff.State.Focused);
+        // The first press moved W-01's card away, and a repaint before the second press moves the rows under the pointer.
+        Gh.Solve(d.Doc);
+        Paint(attributes, diff);
+        Assert.NotEqual(line.Rect, attributes.Panel.Hits.First(h => h.Part == ReviewPanel.Part.Row && h.Row!.Name == "L-01").Rect);
+        // The second press is consumed, and the double-click isolates the row the first press landed on.
+        Assert.Equal(GH_ObjectResponse.Handled, attributes.RespondToMouseDown(canvas, Press(at, 2)));
+        Assert.Same(line.Row, diff.State.Focused);
+        Assert.Equal(GH_ObjectResponse.Handled, attributes.RespondToMouseDoubleClick(canvas, Press(at, 2)));
+        Assert.Same(line.Row, diff.State.Isolated);
+    });
+
+    [RhinoFact]
+    public void AnEarlierSingleClickDoesNotLeakIntoTheNextDoubleClick() => host.Run(() =>
+    {
+        Gh.Load();
+        var pair = Pair("hierarchy-double-stale");
+        var d = ModelDiffPanelTests.Solve(pair.A, pair.B);
+        using var doc = d.Doc;
+        var diff = d.Diff;
+        var attributes = (ReviewAttributes)diff.Attributes;
+        attributes.PerformLayout();
+        using var canvas = new GH_Canvas();
+        diff.Isolate(d.Row("W-01"));
+        diff.ToggleSection(PanelState.KeyOf(ReviewSection.Model));
+        Gh.Solve(d.Doc);
+        Paint(attributes, diff);
+        var line = attributes.Panel.Hits.First(h => h.Part == ReviewPanel.Part.Row && h.Row!.Name == "L-01");
+
+        // A single click on L-01: the focus, and the isolation with it, move there.
+        attributes.RespondToMouseDown(canvas, At(line.Rect));
+        Assert.Same(line.Row, diff.State.Isolated);
+        Gh.Solve(d.Doc);
+        Paint(attributes, diff);
+        line = attributes.Panel.Hits.First(h => h.Part == ReviewPanel.Part.Row && h.Row!.Name == "L-01");
+
+        // Straight after, a double-click on L-01 at another spot: L-01 was focused and isolated when this gesture began,
+        // so it exits (the earlier click's W-01 record must not carry over).
+        var spot = new PointF(line.Rect.X + 8, line.Rect.Y + 6);
+        attributes.RespondToMouseDown(canvas, Press(spot, 1));
+        attributes.RespondToMouseDown(canvas, Press(spot, 2));
+        attributes.RespondToMouseDoubleClick(canvas, Press(spot, 2));
+        Assert.False(diff.State.Isolating);
+        Assert.Same(line.Row, diff.State.Focused);
     });
 
     // ---- Review round 2: one source of truth for what a row shows. ----
