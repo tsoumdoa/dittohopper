@@ -37,7 +37,7 @@ public sealed class PanelState
     private Dictionary<string, int> index = new(StringComparer.Ordinal);
     private Dictionary<ReviewRow, int> rowIndex = new(ReferenceEqualityComparer.Instance);
     private Dictionary<ReviewRow, ReviewRow> parents = new(ReferenceEqualityComparer.Instance);
-    private string? focus, isolated;
+    private string? focus;
 
     /// <summary>The review the rows come from; null before the first <see cref="Attach"/> and after <see cref="Detach"/>.</summary>
     public Review? Review { get; private set; }
@@ -65,15 +65,13 @@ public sealed class PanelState
         set
         {
             if (grouping == value) return;
-            var (focused, isolatedRow) = (Focused, Isolated);
+            var focused = Focused;
             grouping = value;
             Revision++;
             Index();
             // An Objects row the other grouping hasn't maps to the first row there that holds its first object (review
             // round 1, item 6); a Model row is in both, so it keeps its key.
             if (focused is not null && focus is null) focus = MapTo(focused);
-            if (isolatedRow is not null && isolated is null) isolated = MapTo(isolatedRow);
-            EndHiddenIsolation();
         }
     }
 
@@ -84,7 +82,9 @@ public sealed class PanelState
     private string? MapTo(ReviewRow row)
     {
         if (row.Objects.Count == 0) return null;
-        var pair = row.Objects[0];
+        // Its first object that shows, if any does: the focus stays on what is drawn and output.
+        var shownPairs = ShownObjects(row);
+        var pair = shownPairs.Count > 0 ? shownPairs[0] : row.Objects[0];
         static ReviewGroupKind Same(ReviewGroupKind g) => g == ReviewGroupKind.AttributesOnly ? ReviewGroupKind.Attributes : g;
         // Objects rows only (review round 2, item 5): an object's change never maps to a table event that reaches it.
         var holders = Enumerable.Range(0, rows.Length).Where(i => rows[i].Section == row.Section && rows[i].Objects.Contains(pair)).ToList();
@@ -118,17 +118,21 @@ public sealed class PanelState
     public void Attach(Review review)
     {
         var before = Focused;
+        bool child = before is not null && ParentOf(before) is not null;
         Review = review;
+        shownMemo.Clear();
+        shownMemo.EnsureCapacity(review.Rows.Count);
         Revision++;
         Index();
-        // A user-text child is split by whether it needs a look, so a new Scope can change its key: keep the focus on the
-        // child with the same change (key, from, to), whatever its flags (review round 2, item 6).
-        if (focus is null && before is { Sets.Count: > 0, Children.Count: 0 } && before.Sets[0].Change is { Property: PropertyKind.UserText } change)
+        // A user-text child is split by whether it needs a look, so a new Scope can move its objects between children of
+        // the same change (key, from, to): the focus stays on the child holding the object it was on, even when the old
+        // child's key still exists (review rounds 2 and 3).
+        if (child && before!.Sets.Count > 0 && before.Sets[0].Change is { Property: PropertyKind.UserText } change)
         {
-            int at = Array.FindIndex(rows, r => parents.ContainsKey(r) && r.Sets.Any(s => s.Change == change));
+            var same = Enumerable.Range(0, rows.Length).Where(i => parents.ContainsKey(rows[i]) && rows[i].Sets.Any(s => s.Change == change)).ToList();
+            int at = same.Where(i => before.Objects.Count > 0 && rows[i].Objects.Contains(before.Objects[0])).DefaultIfEmpty(same.Count > 0 ? same[0] : -1).First();
             if (at >= 0) focus = keys[at];
         }
-        EndHiddenIsolation();
     }
 
     private void Index()
@@ -159,7 +163,6 @@ public sealed class PanelState
         }
         if (Review is null) return;
         if (focus is not null && !index.ContainsKey(focus)) focus = null;
-        if (isolated is not null && !index.ContainsKey(isolated)) isolated = null;
     }
 
     /// <summary>Forgets the review (A went empty), keeping the chips, the tab and the focus for when it comes back.</summary>
@@ -167,6 +170,7 @@ public sealed class PanelState
     {
         if (Review is null) return;
         Review = null;
+        shownMemo.Clear();
         Revision++;
         Index();
     }
@@ -219,11 +223,12 @@ public sealed class PanelState
     {
         hidden.Clear();
         hidden.UnionWith(savedHidden);
+        shownMemo.Clear();
         Tab = savedTab;
         grouping = savedGrouping;
         showUnchanged = savedUnchanged;
         focus = string.IsNullOrEmpty(focusKey) ? null : focusKey;
-        isolated = null;
+        Isolating = false;
         collapsed.Clear();
         expanded.Clear();
         Revision++;
@@ -252,8 +257,8 @@ public sealed class PanelState
     public void ToggleFilter(RowFilter filter)
     {
         if (!hidden.Remove(filter)) hidden.Add(filter);
+        shownMemo.Clear();
         Revision++;
-        EndHiddenIsolation();
     }
 
     /// <summary>
@@ -280,13 +285,25 @@ public sealed class PanelState
     /// </summary>
     public IReadOnlyList<ObjectPair> ShownObjects(ReviewRow row)
     {
-        if (row.Filter is not null) return IsVisible(row) ? row.Objects : [];
-        bool eventPasses = row.Events.Any(Passes);
-        if (row.Sets.Count == 0) return eventPasses ? row.Objects : [];
-        var passed = row.Sets.Where(s => Passes(row, s)).SelectMany(s => s.Objects).ToHashSet();
-        var bySets = row.Sets.SelectMany(s => s.Objects).ToHashSet();
-        return [.. row.Objects.Where(p => passed.Contains(p) || (eventPasses && !bySets.Contains(p)))];
+        // Memoized per review and chips (review round 3, item 6): the list, the viewport and Focus ask for the same rows.
+        if (shownMemo.TryGetValue(row, out var known)) return known;
+        return shownMemo[row] = Compute();
+
+        IReadOnlyList<ObjectPair> Compute()
+        {
+            if (row.Filter is not null) return IsVisible(row) ? row.Objects : [];
+            bool eventPasses = AnyEventPasses(row);
+            if (row.Sets.Count == 0) return eventPasses ? row.Objects : [];
+            // One change set and no event: every object of the row is the set's; nothing to allocate.
+            if (row.Sets.Count == 1 && row.Events.Count == 0) return Passes(row, row.Sets[0]) ? row.Objects : [];
+            var passed = row.Sets.Where(s => Passes(row, s)).SelectMany(s => s.Objects).ToHashSet();
+            var bySets = row.Sets.SelectMany(s => s.Objects).ToHashSet();
+            return [.. row.Objects.Where(p => passed.Contains(p) || (eventPasses && !bySets.Contains(p)))];
+        }
     }
+
+    /// <summary><see cref="ShownObjects"/> by row, for the attached review and chips: cleared when either changes.</summary>
+    private readonly Dictionary<ReviewRow, IReadOnlyList<ObjectPair>> shownMemo = new(ReferenceEqualityComparer.Instance);
 
     /// <summary>
     /// Whether the chips let a row through: a top-level row while any change set or table event under it passes (so a
@@ -298,7 +315,20 @@ public sealed class PanelState
     {
         if (row.Filter is { } kind) return !hidden.Contains(kind) && !(row.NeedsLook && hidden.Contains(RowFilter.NeedsLook));
         if (ParentOf(row) is not null) return ShownObjects(row).Count > 0;
-        return row.Sets.Any(s => Passes(row, s)) || row.Events.Any(Passes);
+        return AnySetPasses(row) || AnyEventPasses(row);
+    }
+
+    // Loops, not LINQ with closures: these run for every row on every pass (review round 3, item 6).
+    private bool AnySetPasses(ReviewRow row)
+    {
+        for (int i = 0; i < row.Sets.Count; i++) if (Passes(row, row.Sets[i])) return true;
+        return false;
+    }
+
+    private bool AnyEventPasses(ReviewRow row)
+    {
+        for (int i = 0; i < row.Events.Count; i++) if (Passes(row.Events[i])) return true;
+        return false;
     }
 
     /// <summary>
@@ -328,7 +358,6 @@ public sealed class PanelState
     {
         if (!collapsed.Remove(key)) collapsed.Add(key);
         Revision++;
-        EndHiddenIsolation();
     }
 
     /// <summary>A row with children shows them.</summary>
@@ -368,21 +397,27 @@ public sealed class PanelState
     /// The rows the viewport draws, each as its <see cref="ShownObjects"/>: the top-level rows in sections and sub-groups
     /// not collapsed that the chips let through.
     /// </summary>
-    public IReadOnlyList<ReviewRow> Drawn => Review is not { } review ? [] : [.. review.GroupsOf(grouping)
-        .Where(g => !collapsed.Contains(KeyOf(g.Section)) && !collapsed.Contains(KeyOf(g)))
-        .SelectMany(g => g.Rows.Where(IsVisible))];
+    public IReadOnlyList<ReviewRow> Drawn
+    {
+        get
+        {
+            var drawn = new List<ReviewRow>(Total);
+            if (Review is not { } review) return drawn;
+            foreach (var g in review.GroupsOf(grouping))
+            {
+                if (collapsed.Contains(KeyOf(g.Section)) || collapsed.Contains(KeyOf(g))) continue;
+                for (int i = 0; i < g.Rows.Count; i++) if (IsVisible(g.Rows[i])) drawn.Add(g.Rows[i]);
+            }
+            return drawn;
+        }
+    }
 
     /// <summary>
     /// A row the viewport may draw bold: it shows an object and neither its section nor its sub-group is collapsed. A
-    /// focused row that isn't gets no overlay (review round 1, item 5); an isolated one ends its isolation.
+    /// focused row that isn't gets no overlay (review round 1, item 5); isolating, nothing is washed out.
     /// </summary>
     public bool IsDrawn(ReviewRow row) =>
         ShownObjects(row).Count > 0 && !collapsed.Contains(KeyOf(row.Section)) && !collapsed.Contains($"{row.Section}:{row.Group}");
-
-    private void EndHiddenIsolation()
-    {
-        if (Isolated is { } row && !IsDrawn(row)) isolated = null;
-    }
 
     // ---- Focus and isolation. ----
 
@@ -395,25 +430,30 @@ public sealed class PanelState
         Revision++;
     }
 
-    /// <summary>An isolation is held, even while the review is detached (A empty) and <see cref="Isolated"/> is null.</summary>
-    public bool Isolating => isolated is not null;
+    /// <summary>
+    /// Isolating: view state beside the focus (review round 3, coordinator decision). The isolated row is always the
+    /// focused row: ▲ ▼ and clicks move the focus and the isolation follows it. Never saved. Whether anything is washed out
+    /// in the viewport is decided each frame by the host from this, the focus and what it shows; nothing clears it but Esc,
+    /// a second double-click, or another component isolating.
+    /// </summary>
+    public bool Isolating { get; private set; }
 
-    /// <summary>The isolated row: drawn bold, everything else faded. Transient, never saved.</summary>
-    public ReviewRow? Isolated => isolated is not null && index.TryGetValue(isolated, out int i) && Review is not null ? rows[i] : null;
+    /// <summary>The isolated row: the focused row while <see cref="Isolating"/>.</summary>
+    public ReviewRow? Isolated => Isolating ? Focused : null;
 
     /// <summary>
-    /// Isolates a row (a double-click), and focuses it; the isolated row again, or null, exits isolation (a second
-    /// double-click, Esc). A row the viewport can't draw (nothing shown, or collapsed away) isn't isolated: false, and
-    /// nothing changes.
+    /// A double-click: on the focused row while isolating, or with null (Esc), it stops isolating; on any other row it
+    /// focuses the row and isolates. A row with nothing shown (a document change, or hidden by the chips or a collapse)
+    /// can't start an isolation: false, and nothing changes.
     /// </summary>
     public bool Isolate(ReviewRow? row)
     {
-        if (row is null || ReferenceEquals(row, Isolated)) isolated = null;
+        if (row is null || (Isolating && ReferenceEquals(row, Focused))) Isolating = false;
         else if (!IsDrawn(row)) return false;
         else
         {
-            isolated = KeyOf(row);
-            focus = isolated;
+            focus = KeyOf(row);
+            Isolating = true;
         }
         Revision++;
         return true;
@@ -444,7 +484,7 @@ public sealed class PanelState
             }
         }
         Focus(next);
-        if (isolated is not null) isolated = focus;
+
         return next;
     }
 

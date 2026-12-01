@@ -477,30 +477,30 @@ public class ReviewHierarchyTests
     }
 
     [Fact]
-    public void AHiddenRowIsNotDrawnAndAnIsolatedRowThatIsHiddenEndsItsIsolation()
+    public void AHiddenRowIsNotDrawnAndIsolatingKeepsHoldingUntilEscOrASecondDoubleClick()
     {
         var state = Attached(out var review);
         var removed = review.Rows.Single(r => r.Status == ReviewStatus.Removed);
-        state.Isolate(removed);
+        Assert.True(state.Isolate(removed));
         Assert.True(state.IsDrawn(removed));
 
-        // A chip: the focus stays, the isolation ends.
+        // A chip or a collapse hides it: not drawn, but nothing is cleared (review round 3): it draws again when shown.
         state.ToggleFilter(RowFilter.Removed);
         Assert.False(state.IsDrawn(removed));
-        Assert.Same(removed, state.Focused);
-        Assert.Null(state.Isolated);
+        Assert.Same(removed, state.Isolated);
         state.ToggleFilter(RowFilter.Removed);
+        Assert.True(state.IsDrawn(removed));
+        state.ToggleCollapsed("Objects:Geometry");
+        Assert.False(state.IsDrawn(removed));
+        Assert.True(state.Isolating);
+        state.ToggleCollapsed("Objects:Geometry");
+        Assert.True(state.IsDrawn(removed));
 
-        // A collapsed sub-group or section: the same.
-        state.Isolate(removed);
-        state.ToggleCollapsed("Objects:Geometry");
-        Assert.False(state.IsDrawn(removed));
-        Assert.Null(state.Isolated);
-        state.ToggleCollapsed("Objects:Geometry");
-        state.Isolate(removed);
-        state.ToggleCollapsed("Objects");
-        Assert.Null(state.Isolated);
-        Assert.Same(removed, state.Focused);
+        // A hidden row can't start an isolation.
+        state.Isolate(null);
+        state.ToggleFilter(RowFilter.Removed);
+        Assert.False(state.Isolate(removed));
+        Assert.False(state.Isolating);
     }
 
     [Fact]
@@ -608,5 +608,33 @@ public class ReviewHierarchyTests
         state.Attach(cleared);
         var only = Assert.Single(cleared.Rows[0].Children);
         Assert.Same(only, state.Focused);
+    }
+
+    // ---- Review round 3. ----
+
+    [Fact]
+    public void ARescopedUserTextChildKeepsTheFocusOnTheObjectItWasOn()
+    {
+        // A door and a wall share wip → issued. Scope Doors flags the wall; Scope Walls flags the door: the two children
+        // swap their objects, and the unflagged child's key still exists.
+        var a = new SnapshotBuilder();
+        var doors = a.Layer("Doors");
+        var walls = a.Layer("Walls");
+        var wip = new Dictionary<string, string> { ["status"] = "wip" };
+        var door = a.Object(doors, o => o with { Name = "D-1", UserText = wip });
+        var wall = a.Object(walls, o => o with { Name = "W-1", UserText = wip });
+        var b = a.Clone();
+        foreach (var id in new[] { door, wall }) b.Edit(id, o => o with { UserText = new Dictionary<string, string> { ["status"] = "issued" } });
+        var byDoors = Review(a, b, new DiffSettings { ScopeGlob = "Doors" });
+        var state = new PanelState();
+        state.Attach(byDoors);
+        var doorChild = byDoors.Rows[0].Children.Single(c => !c.NeedsLook);
+        Assert.Equal(door, doorChild.Objects[0].A);
+        state.Focus(doorChild);
+
+        var byWalls = Review(a, b, new DiffSettings { ScopeGlob = "Walls" });
+        state.Attach(byWalls);
+        Assert.Equal(door, state.Focused!.Objects[0].A);
+        Assert.True(state.Focused.NeedsLook);
     }
 }

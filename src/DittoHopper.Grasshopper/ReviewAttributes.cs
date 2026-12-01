@@ -136,7 +136,7 @@ public sealed class ReviewAttributes(GH_Component owner) : GH_ComponentAttribute
         var state = Host.View.State;
         switch (key)
         {
-            case Keys.Escape when state.Isolated is not null:
+            case Keys.Escape when state.Isolating:
                 Host.Isolate(null);
                 return true;
             case Keys.Z when state.Focused is not null:

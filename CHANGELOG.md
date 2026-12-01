@@ -377,3 +377,13 @@
       closed or read again, or the Rhino document closed or disposed; eligibility is checked each frame against the
       cached isolated items; the conduit gets them before painting and keeps the depth state with push and pop;
     - a grouping switch maps an Objects row only to Objects rows, and a reflagged user-text child keeps its focus.
+  - Reworked after Sol's third review (at e18149d), coordinator decision: isolation is view state (`Isolating`, beside
+    the focus; the isolated row is always the focused row, and ▲ ▼ step through rows while isolated), and the wash is a
+    pure function of it, checked every frame from cached data (the latest isolator, isolating, its preview drawing, a
+    bold item for the focused row, the view's document the scene's and alive). Every transition-driven clear is gone:
+    when a condition stops holding the wash doesn't paint, and it comes back when it holds again. The panel's
+    "isolated" tag shows only when the isolation can draw. Also: a row's items are built from its shown pairs by side
+    and id (crossed GUIDs no longer draw a hidden pair); the scene and its key are published together after a
+    successful build; the grouping switch compares what the focus shows; a rescoped user-text child keeps the object
+    it was on; Select in Rhino uses what the row shows; `ShownObjects` is memoized (17.6 MB → 0.8 MB, then 0.4 MB, per
+    pass over 10,000 rows).

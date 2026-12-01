@@ -399,7 +399,7 @@ public sealed class ReviewHierarchyGhTests(RhinoHost host, ITestOutputHelper out
         Assert.Same(focus, Assert.Single(d.Focus));
     });
 
-    // ---- Review round 2: isolation's lifetime, one at a time across every Model Diff. ----
+    // ---- Review round 3: isolation is view state, the wash a pure function of it every frame. ----
 
     /// <summary>Runs <paramref name="test"/> with a headless Rhino document as the open one, the document results draw for.</summary>
     private static void WithOpenDocument(Action<global::Rhino.RhinoDoc> test)
@@ -416,26 +416,29 @@ public sealed class ReviewHierarchyGhTests(RhinoHost host, ITestOutputHelper out
     }
 
     [RhinoFact]
-    public void IsolationWashesTheViewWhileItsOwnerIsEligibleAndEndsOnEveryWayOut() => host.Run(() =>
+    public void TheWashPaintsWhileItsConditionsHoldAndComesBackWhenTheyHoldAgain() => host.Run(() =>
     {
         Gh.Load();
-        var pair = Pair("hierarchy-fade");
+        var pair = Pair("hierarchy-wash");
         WithOpenDocument(rhino =>
         {
             var d = ModelDiffPanelTests.Solve(pair.A, pair.B);
             using var doc = d.Doc;
             var diff = d.Diff;
-            void Isolate()
-            {
-                diff.Isolate(d.Row("W-01"));
-                Gh.Solve(d.Doc);
-                Assert.True(diff.Fading);
-                Assert.NotNull(diff.WashFor(rhino));
-            }
-            Assert.False(diff.Fading);
-            Isolate();
-            // Not in another document's views; not under selected-only preview unless selected.
-            using (var other = global::Rhino.RhinoDoc.CreateHeadless(null)) Assert.Null(diff.WashFor(other));
+            var wall = d.Row("W-01");
+            diff.Isolate(wall);
+            Gh.Solve(d.Doc);
+            Assert.True(diff.State.Isolating);
+            Assert.NotNull(diff.WashFor(rhino));
+            Assert.Same(wall, diff.View.Isolated);
+
+            // Preview off: no wash, nothing cleared; on again: the wash is back.
+            diff.Hidden = true;
+            Assert.Null(diff.WashFor(rhino));
+            diff.Hidden = false;
+            Assert.NotNull(diff.WashFor(rhino));
+
+            // Selected-only preview: only while selected.
             d.Doc.PreviewFilter = GH_PreviewFilter.Selected;
             Assert.Null(diff.WashFor(rhino));
             diff.Attributes.Selected = true;
@@ -443,92 +446,176 @@ public sealed class ReviewHierarchyGhTests(RhinoHost host, ITestOutputHelper out
             diff.Attributes.Selected = false;
             d.Doc.PreviewFilter = GH_PreviewFilter.None;
 
-            // Esc.
-            diff.EndIsolation();
-            Assert.False(diff.Fading);
-            Assert.Null(diff.State.Isolated);
-            // A solve (forced, as when unloaded) never brings it back: only an isolate click does.
+            // ▲ onto Notes, a document change: still isolating, but nothing to wash, and no tag.
+            while (diff.State.Focused!.Name != "Notes") diff.Move(-1);
+            Gh.Solve(d.Doc);
+            Assert.True(diff.State.Isolating);
+            Assert.Null(diff.WashFor(rhino));
+            Assert.Null(diff.View.Isolated);
+            // ▼ back onto a geometry row: the isolation follows the focus, and the wash is back.
+            while (diff.State.Focused!.Section != ReviewSection.Objects) diff.Move(+1);
+            Gh.Solve(d.Doc);
+            Assert.NotNull(diff.WashFor(rhino));
+
+            // Only in the views of the scene's document, and only while it is alive: solved against another document,
+            // the wash moves there; that one disposed, nowhere.
+            var other = global::Rhino.RhinoDoc.CreateHeadless(null);
+            global::Rhino.RhinoDoc.ActiveDoc = other;
             diff.ExpireSolution(false);
             Gh.Solve(d.Doc);
-            Assert.False(diff.Fading);
-
-            // The preview switched off.
-            Isolate();
-            diff.Hidden = true;
-            Assert.Null(diff.WashFor(rhino)); // the next frame notices
-            diff.Hidden = false;
-            Assert.Null(diff.WashFor(rhino)); // and on again, it stays ended
-            Assert.False(diff.Fading);
-            Assert.Null(diff.State.Isolated);
-            diff.Hidden = false;
-
-            // A chip that hides the row.
-            Isolate();
-            diff.ToggleFilter(RowFilter.Modified);
-            Gh.Solve(d.Doc);
-            Assert.False(diff.Fading);
-            diff.ToggleFilter(RowFilter.Modified);
-            Gh.Solve(d.Doc);
-
-            // A disconnected: the result goes.
-            Isolate();
-            var sources = diff.Params.Input[0].Sources.ToList();
-            diff.Params.Input[0].RemoveAllSources();
+            Assert.Null(diff.WashFor(rhino));
+            Assert.NotNull(diff.WashFor(other));
+            other.Dispose();
+            Assert.Null(diff.WashFor(other));
+            global::Rhino.RhinoDoc.ActiveDoc = rhino;
             diff.ExpireSolution(false);
             Gh.Solve(d.Doc);
-            Assert.False(diff.Fading);
+            Assert.NotNull(diff.WashFor(rhino));
+
+            // Esc stops isolating.
+            ((ReviewAttributes)diff.Attributes).Key(System.Windows.Forms.Keys.Escape);
             Assert.False(diff.State.Isolating);
-            foreach (var s in sources) diff.Params.Input[0].AddSource(s);
-            diff.ExpireSolution(false);
-            Gh.Solve(d.Doc);
-            Assert.Null(diff.State.Isolated);
-
-            // The definition closing.
-            Isolate();
-            diff.DocumentContextChanged(d.Doc, GH_DocumentContext.Close);
-            Assert.False(diff.Fading);
-
-            // Removed from its definition.
-            Isolate();
-            d.Doc.RemoveObject(diff, false);
-            Assert.False(diff.Fading);
+            Assert.Null(diff.WashFor(rhino));
         });
     });
 
     [RhinoFact]
-    public void OneIsolationAtATimeAndClosingItsRhinoDocumentEndsIt() => host.Run(() =>
+    public void ANewIsolatorEndsTheOldOne() => host.Run(() =>
     {
         Gh.Load();
         var pair = Pair("hierarchy-one-isolation");
-        var rhino = global::Rhino.RhinoDoc.CreateHeadless(null);
-        var active = global::Rhino.RhinoDoc.ActiveDoc;
-        global::Rhino.RhinoDoc.ActiveDoc = rhino;
-        var first = ModelDiffPanelTests.Solve(pair.A, pair.B);
-        var second = ModelDiffPanelTests.Solve(pair.A, pair.B);
-        using var a = first.Doc;
-        using var b = second.Doc;
-        try
+        WithOpenDocument(rhino =>
         {
+            var first = ModelDiffPanelTests.Solve(pair.A, pair.B);
+            var second = ModelDiffPanelTests.Solve(pair.A, pair.B);
+            using var a = first.Doc;
+            using var b = second.Doc;
             first.Diff.Isolate(first.Row("W-01"));
             Gh.Solve(first.Doc);
-            Assert.True(first.Diff.Fading);
+            Assert.NotNull(first.Diff.WashFor(rhino));
 
-            // Another Model Diff isolates: the first one's isolation (and its tag) ends.
             second.Diff.Isolate(second.Row("L-01"));
             Gh.Solve(second.Doc);
-            Assert.True(second.Diff.Fading);
-            Assert.False(first.Diff.Fading);
-            Assert.Null(first.Diff.State.Isolated);
-        }
-        finally { global::Rhino.RhinoDoc.ActiveDoc = active; }
+            Assert.Same(second.Diff, Isolation.Latest);
+            Assert.NotNull(second.Diff.WashFor(rhino));
+            Assert.False(first.Diff.State.Isolating);
+            Assert.Null(first.Diff.WashFor(rhino));
+            Assert.Null(first.Diff.View.Isolated);
+        });
+    });
 
-        // The Rhino document the result is drawn for closes, its definitions still open: the isolation ends.
-        rhino.Dispose();
-        Assert.Null(second.Diff.WashFor(global::Rhino.RhinoDoc.ActiveDoc)); // the next frame notices (a disposal raises no event)
-        Assert.False(second.Diff.Fading);
-        Assert.Null(second.Diff.State.Isolated);
-        Assert.Null(Isolation.Owner);
-        Assert.False(Isolation.Enabled);
+    [RhinoFact]
+    public void ASceneIsPublishedWithItsKeyOnlyOnceItIsBuilt() => host.Run(() =>
+    {
+        Gh.Load();
+        var pair = Pair("hierarchy-scene-fault");
+        var d = ModelDiffPanelTests.Solve(pair.A, pair.B);
+        using var doc = d.Doc;
+        var diff = d.Diff;
+        Assert.Empty(diff.CurrentScene.Bold);
+        diff.Focus(d.Row("W-01"));
+        Gh.Solve(d.Doc);
+        try
+        {
+            ModelDiffComponent.ScenePreparation = () => throw new InvalidOperationException("prepare");
+            Assert.Throws<InvalidOperationException>(() => diff.CurrentScene);
+            Assert.Throws<InvalidOperationException>(() => diff.CurrentScene); // never the old scene under the new key
+        }
+        finally { ModelDiffComponent.ScenePreparation = null; }
+        Assert.NotEmpty(diff.CurrentScene.Bold);
+
+        // The conduit asks for its drawing through a guard: a failure paints nothing.
+        Assert.Null(Isolation.Prepare(() => throw new InvalidOperationException("wash")));
+    });
+
+    [RhinoFact]
+    public void CollapsingTheIsolatedChildStopsTheWashAndExpandingBringsItBack() => host.Run(() =>
+    {
+        Gh.Load();
+        var pair = StatusPair("hierarchy-collapse");
+        WithOpenDocument(rhino =>
+        {
+            var d = ModelDiffPanelTests.Solve(pair.A, pair.B, scope: "Doors");
+            using var doc = d.Doc;
+            var diff = d.Diff;
+            var key = d.Row("User text · status");
+            var door = key.Children.Single(c => !c.NeedsLook);
+            diff.ToggleChildren(key);
+            diff.Isolate(door);
+            Gh.Solve(d.Doc);
+            Assert.NotNull(diff.WashFor(rhino));
+
+            diff.ToggleSection("Objects:Attributes");
+            Assert.True(diff.State.Isolating);
+            Assert.Null(diff.WashFor(rhino));
+            diff.ToggleSection("Objects:Attributes");
+            Assert.NotNull(diff.WashFor(rhino));
+        });
+    });
+
+    /// <summary>A door and a wall whose GUIDs swap between A and B (each matched by its stable key); status wip → issued.</summary>
+    private static FixturePair Crossed(string name)
+    {
+        Guid g1 = Guid.Parse("11111111-1111-1111-1111-111111111111"), g2 = Guid.Parse("22222222-2222-2222-2222-222222222222");
+        void Build(File3dm f, Guid door, Guid wall, string status)
+        {
+            Model.Setup(f);
+            int doors = Model.Layer(f, "Doors");
+            int walls = Model.Layer(f, "Walls");
+            foreach (var (layer, truth, id, x) in new[] { (doors, "D-01", door, 0.0), (walls, "W-01", wall, 5000.0) })
+            {
+                var at = Model.Attr(layer, truth, truth);
+                at.ObjectId = id;
+                at.SetUserString(DiffSettings.DefaultStableKey, truth);
+                at.SetUserString("status", status);
+                f.Objects.AddBrep(Brep.CreateFromBox(new BoundingBox(new Point3d(x, 0, 0), new Point3d(x + 900, 100, 2100))), at);
+            }
+        }
+        return FixturePair.CreateFromScratch(name, f => Build(f, g1, g2, "wip"), f => Build(f, g2, g1, "issued"));
+    }
+
+    [RhinoFact]
+    public void WithGuidsCrossedBetweenAAndBAHiddenPairIsNeverDrawnNorZoomedTo() => host.Run(() =>
+    {
+        Gh.Load();
+        var pair = Crossed("hierarchy-crossed");
+        var d = ModelDiffPanelTests.Solve(pair.A, pair.B, scope: "Doors");
+        using var doc = d.Doc;
+        var diff = d.Diff;
+        var key = d.Row("User text · status");
+        Assert.Equal(2, key.Objects.Count);
+        Assert.All(key.Objects, p => Assert.NotEqual(p.A, p.B)); // crossed
+        diff.ToggleFilter(RowFilter.NeedsLook);
+        diff.Focus(key);
+        Gh.Solve(d.Doc);
+
+        // Only the door is shown: one bold item, and Zoom's box is the door's (the wall sits 5 m away).
+        var bold = Assert.Single(diff.CurrentScene.Bold);
+        Assert.True(bold.Item.Box.Max.X < 1000 * MillimetresToDoc());
+        Assert.True(diff.FocusItems.Select(i => i.Box.Max.X).Max() < 1000 * MillimetresToDoc());
+        Assert.Single(d.Focus);
+    });
+
+    private static double MillimetresToDoc() => global::Rhino.RhinoDoc.ActiveDoc is { } doc
+        ? global::Rhino.RhinoMath.UnitScale(global::Rhino.UnitSystem.Millimeters, doc.ModelUnitSystem) : 1;
+
+    [RhinoFact]
+    public void TheGroupingSwitchComparesWhatTheFocusShows() => host.Run(() =>
+    {
+        Gh.Load();
+        var pair = StatusPair("hierarchy-grouping-shown");
+        var d = ModelDiffPanelTests.Solve(pair.A, pair.B, scope: "Doors");
+        using var doc = d.Doc;
+        var diff = d.Diff;
+        diff.ToggleFilter(RowFilter.NeedsLook);
+        diff.Focus(d.Row("User text · status"));
+        Gh.Solve(d.Doc);
+        var focus = Assert.Single(d.Focus); // the door: the wall needs a look and is hidden
+
+        // By object: the door's row. It shows the same object, so Focus is the same: no solve.
+        diff.SetGrouping(ObjectGrouping.ByObject);
+        Assert.Equal("D-01", diff.State.Focused!.Name);
+        Assert.Same(focus, Assert.Single(d.Focus));
     });
 
     // ---- Review round 2: one source of truth for what a row shows. ----
@@ -575,7 +662,7 @@ public sealed class ReviewHierarchyGhTests(RhinoHost host, ITestOutputHelper out
         Assert.DoesNotContain(wall, rows);
         diff.Isolate(wall);
         Assert.Null(diff.State.Isolated);
-        Assert.False(diff.Fading);
+        Assert.False(diff.State.Isolating);
 
         // (b) The key focused: bold is the door only; the wall is neither bold nor drawn, and Focus is the door.
         diff.Focus(key);

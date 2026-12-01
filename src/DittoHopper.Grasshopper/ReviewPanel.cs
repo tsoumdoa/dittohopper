@@ -45,6 +45,9 @@ public sealed class ReviewPanel
         /// <summary>Write Model's files and its Write bar; null for Model Diff.</summary>
         public FileList? Files { get; init; }
 
+        /// <summary>The row the host's isolation can draw, for the "isolated" tag: never one that can't (review round 3).</summary>
+        public ReviewRow? Isolated { get; init; }
+
         /// <summary>The host draws the shown rows in the viewport (Model Diff): the card offers Isolate, and the Unchanged chip toggles.</summary>
         public bool Preview { get; init; }
 
@@ -175,7 +178,7 @@ public sealed class ReviewPanel
     // so a repaint with nothing changed (hover, scrolling, panning the canvas) draws and hit-tests only the visible rows.
     private readonly Dictionary<ReviewRow, (float Width, float Height)> rowHeights = new(ReferenceEqualityComparer.Instance);
     private Review? measured;
-    private (int Revision, float Width, Review? Review) layoutKey = (-1, 0, null);
+    private (int Revision, float Width, Review? Review, ReviewRow? Isolated) layoutKey = (-1, 0, null, null);
     private List<Item> layout = [];
 
     /// <summary>
@@ -340,7 +343,7 @@ public sealed class ReviewPanel
         var area = new RectangleF(x, y + 1, w, footer - y - 1);
         ListArea = area;
         if (!ReferenceEquals(measured, review)) { rowHeights.Clear(); measured = review; }
-        var key = (c.Revision, area.Width, review);
+        var key = (c.Revision, area.Width, review, c.Isolated);
         if (layoutKey != key)
         {
             layout = list.Tab == ReviewTab.Changes ? ChangesItems(g, c, area.Width - 10) : UnchangedItems(g, review, area.Width - 10);
@@ -643,7 +646,7 @@ public sealed class ReviewPanel
             return items;
         }
         var focused = list.Focused;
-        var isolated = list.Isolated;
+        var isolated = c.Isolated;
         FocusExtent = RectangleF.Empty;
         int shown = 0;
         var groups = review.GroupsOf(list.Grouping);
@@ -865,7 +868,8 @@ public sealed class ReviewPanel
         var hits = new List<Hit>();
         bool canSelect = c.CanSelect;
         string? status = c.Status;
-        bool isolated = ReferenceEquals(row, c.State.Isolated);
+        // The button acts on the isolation (on the focused row), whether or not it can draw now.
+        bool isolated = c.State.Isolating && ReferenceEquals(row, c.State.Focused);
         var buttons = new List<(string Text, Part Part, bool Enabled)> { ("Zoom (Z)", Part.Zoom, true) };
         // A row with nothing to draw can't be isolated (a document change, or everything hidden by the chips).
         if (c.Preview && (isolated || c.State.IsDrawn(row))) buttons.Add((isolated ? "Exit isolate (Esc)" : "Isolate", Part.Isolate, true));
