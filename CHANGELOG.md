@@ -368,3 +368,12 @@
     - the document's user-text card lists every key;
     - isolating fades the whole view, Rhino's own objects included, through a display conduit's translucent wash (the
       document is never touched); the isolated row is drawn on top.
+  - Fixed after Sol's second review (at f014b92), by simplifying:
+    - one source of truth for what a row shows: `PanelState.ShownObjects`, used by the list (a child that shows nothing
+      is neither laid out nor clickable), the viewport, the bold and isolated drawing, Zoom and Focus; a row with
+      nothing shown can't be isolated (a document change included);
+    - one isolation at a time across every Model Diff: one conduit and one owner, started only by an isolate click and
+      ended by Esc, a second double-click, the row hidden, removal, A cleared, the preview off, the definition unloaded,
+      closed or read again, or the Rhino document closed or disposed; eligibility is checked each frame against the
+      cached isolated items; the conduit gets them before painting and keeps the depth state with push and pop;
+    - a grouping switch maps an Objects row only to Objects rows, and a reflagged user-text child keeps its focus.

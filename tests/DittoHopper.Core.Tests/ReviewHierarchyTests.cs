@@ -440,7 +440,8 @@ public class ReviewHierarchyTests
         // The three in-scope edits stay: in Changes, in the list (the key, then its unflagged child) and in the viewport.
         Assert.Equal([inScope], state.Changes.Sets);
         Assert.Equal([key, key.Children[1]], state.Shown);
-        Assert.Equal([key.Children[1]], state.Drawn);
+        Assert.Equal([key], state.Drawn);
+        Assert.Equal(inScope.Objects.ToHashSet(), state.ShownObjects(key).ToHashSet()); // drawn as the doors only
         // Changes doesn't depend on the grouping.
         state.Grouping = ObjectGrouping.ByObject;
         Assert.Equal([inScope], state.Changes.Sets);
@@ -533,5 +534,79 @@ public class ReviewHierarchyTests
         var review = Review(a, b, editB: m => m with { DocumentText = keys });
         var row = review.Rows.Single(r => r.Name == "User text");
         Assert.Equal(15, review.Card(row).Changed.Count);
+    }
+
+    // ---- Review round 2. ----
+
+    [Fact]
+    public void WhatARowShowsIsDecidedOnceAndAHiddenChildIsNeitherShownNorIsolated()
+    {
+        var review = StatusOutsideScope(out var inScope);
+        var key = Assert.Single(review.Rows);
+        var wall = key.Children.Single(c => c.NeedsLook);
+        var state = new PanelState();
+        state.Attach(review);
+        state.ToggleExpanded(key);
+        Assert.Equal(4, state.ShownObjects(key).Count);
+        state.ToggleFilter(RowFilter.NeedsLook);
+
+        // (a) The wall's child shows nothing, isn't listed and can't be isolated.
+        Assert.Empty(state.ShownObjects(wall));
+        Assert.False(state.IsVisible(wall));
+        Assert.False(state.Isolate(wall));
+        Assert.False(state.Isolating);
+        // (b) The key shows the three doors only: what its focus draws and outputs.
+        Assert.Equal(inScope.Objects.ToHashSet(), state.ShownObjects(key).ToHashSet());
+    }
+
+    [Fact]
+    public void AnEditedBlockShowsNoFlaggedInstanceWithNeedsALookOff()
+    {
+        var (a, b, inner, outer) = Fixtures.NestedBlock();
+        var locked = a.Layer("Locked", locked: true);
+        a.Edit(outer[0], o => o with { LayerId = locked });
+        b.Layers.Add(a.Layers.Single(l => l.Id == locked));
+        b.Edit(outer[0], o => o with { LayerId = locked });
+        var review = Review(a, b);
+        var block = review.Rows.Single(r => r.Group == ReviewGroupKind.Blocks);
+        var state = new PanelState();
+        state.Attach(review);
+        var flagged = new ObjectPair(outer[0], outer[0]);
+        Assert.Contains(flagged, state.ShownObjects(block));
+
+        // (c) Needs a look off: the definition still shows its other instances, not the flagged one.
+        state.ToggleFilter(RowFilter.NeedsLook);
+        Assert.DoesNotContain(flagged, state.ShownObjects(block));
+        Assert.Equal(4, state.ShownObjects(block).Count);
+    }
+
+    [Fact]
+    public void AnObjectsRowNeverMapsToAModelRowOnAGroupingSwitch()
+    {
+        var state = Attached(out var review);
+        // Panel-07 moved, its user text changed and its layer was renamed (a Model event that reaches it).
+        var key = review.Rows.Single(r => r.Name == "User text · status");
+        var child = key.Children.Single(c => c.Objects[0] == review.Rows.Single(r => r.Group == ReviewGroupKind.Geometry && r.Status == ReviewStatus.Modified).Objects[0]);
+        state.Focus(child);
+        state.Grouping = ObjectGrouping.ByObject;
+        Assert.Equal(ReviewSection.Objects, state.Focused!.Section);
+        Assert.Equal("Panel-07", state.Focused.Name);
+    }
+
+    [Fact]
+    public void AReflaggedUserTextChildKeepsItsFocus()
+    {
+        var flagged = StatusOutsideScope(out _);
+        var state = new PanelState();
+        state.Attach(flagged);
+        var wall = flagged.Rows[0].Children.Single(c => c.NeedsLook);
+        state.Focus(wall);
+
+        // The scope cleared: the wall's change is no longer apart, it's in the one child of wip → issued.
+        var (ma, mb) = (flagged.Run.ModelA, flagged.Run.ModelB);
+        var cleared = Core.Review.Build(new DiffIndex(ModelDiff.Diff(ma, mb), ma, mb));
+        state.Attach(cleared);
+        var only = Assert.Single(cleared.Rows[0].Children);
+        Assert.Same(only, state.Focused);
     }
 }

@@ -667,7 +667,8 @@ public sealed class ReviewPanel
                     AddRow(row, child: false);
                     shown++;
                     if (list.IsExpanded(row))
-                        foreach (var kid in row.Children) AddRow(kid, child: true);
+                        // Only the children that show an object (PanelState.ShownObjects): no layout, no hit region otherwise.
+                        foreach (var kid in row.Children.Where(list.IsVisible)) AddRow(kid, child: true);
                 }
             }
         }
@@ -866,7 +867,8 @@ public sealed class ReviewPanel
         string? status = c.Status;
         bool isolated = ReferenceEquals(row, c.State.Isolated);
         var buttons = new List<(string Text, Part Part, bool Enabled)> { ("Zoom (Z)", Part.Zoom, true) };
-        if (c.Preview) buttons.Add((isolated ? "Exit isolate (Esc)" : "Isolate", Part.Isolate, true));
+        // A row with nothing to draw can't be isolated (a document change, or everything hidden by the chips).
+        if (c.Preview && (isolated || c.State.IsDrawn(row))) buttons.Add((isolated ? "Exit isolate (Esc)" : "Isolate", Part.Isolate, true));
         buttons.Add(("Select in Rhino", Part.Select, canSelect));
 
         // Measures and draws with the Graphics of the paint that calls it (m), never the one the layout was first built
