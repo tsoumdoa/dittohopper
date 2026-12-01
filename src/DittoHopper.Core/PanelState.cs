@@ -88,7 +88,10 @@ public sealed class PanelState
         static ReviewGroupKind Same(ReviewGroupKind g) => g == ReviewGroupKind.AttributesOnly ? ReviewGroupKind.Attributes : g;
         // Objects rows only (review round 2, item 5): an object's change never maps to a table event that reaches it.
         var holders = Enumerable.Range(0, rows.Length).Where(i => rows[i].Section == row.Section && rows[i].Objects.Contains(pair)).ToList();
-        int at = holders.Where(i => Same(rows[i].Group) == Same(row.Group)).DefaultIfEmpty(holders.Count > 0 ? holders[0] : -1).First();
+        // A row that shows the object first (review round 4, item 3), then the sub-group: the focus stays on what is drawn.
+        var shownHolders = holders.Where(i => ShownObjects(rows[i]).Contains(pair)).ToList();
+        var pool = shownHolders.Count > 0 ? shownHolders : holders;
+        int at = pool.Where(i => Same(rows[i].Group) == Same(row.Group)).DefaultIfEmpty(pool.Count > 0 ? pool[0] : -1).First();
         return at >= 0 ? keys[at] : null;
     }
 
@@ -417,7 +420,9 @@ public sealed class PanelState
     /// focused row that isn't gets no overlay (review round 1, item 5); isolating, nothing is washed out.
     /// </summary>
     public bool IsDrawn(ReviewRow row) =>
-        ShownObjects(row).Count > 0 && !collapsed.Contains(KeyOf(row.Section)) && !collapsed.Contains($"{row.Section}:{row.Group}");
+        ShownObjects(row).Count > 0 && !collapsed.Contains(KeyOf(row.Section)) && !collapsed.Contains($"{row.Section}:{row.Group}")
+        // A child shows only while its parent is expanded (review round 4, item 2).
+        && (ParentOf(row) is not { } parent || IsExpanded(parent));
 
     // ---- Focus and isolation. ----
 
@@ -442,13 +447,14 @@ public sealed class PanelState
     public ReviewRow? Isolated => Isolating ? Focused : null;
 
     /// <summary>
-    /// A double-click: on the focused row while isolating, or with null (Esc), it stops isolating; on any other row it
-    /// focuses the row and isolates. A row with nothing shown (a document change, or hidden by the chips or a collapse)
-    /// can't start an isolation: false, and nothing changes.
+    /// Isolates <paramref name="row"/>: focuses it and sets <see cref="Isolating"/>; null (Esc, or a double-click on the row
+    /// that was focused and isolated when the gesture began) stops isolating. Never a toggle: the panel decides, from the
+    /// focus as it was when the double-click started (review round 4, item 4). A row with nothing shown (a document change,
+    /// or hidden by the chips or a collapse) can't start an isolation: false, and nothing changes.
     /// </summary>
     public bool Isolate(ReviewRow? row)
     {
-        if (row is null || (Isolating && ReferenceEquals(row, Focused))) Isolating = false;
+        if (row is null) Isolating = false;
         else if (!IsDrawn(row)) return false;
         else
         {

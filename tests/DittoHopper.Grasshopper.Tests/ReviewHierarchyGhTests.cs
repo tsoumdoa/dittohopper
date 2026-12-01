@@ -173,6 +173,8 @@ public sealed class ReviewHierarchyGhTests(RhinoHost host, ITestOutputHelper out
         // Double-click again: out of isolation.
         Gh.Solve(d.Doc);
         Paint(attributes, d.Diff);
+        // Its first press, then the double-click: on the row that was focused and isolated, it exits.
+        attributes.RespondToMouseDown(canvas, At(hit.Rect));
         Assert.Equal(GH_ObjectResponse.Handled, attributes.RespondToMouseDoubleClick(canvas, At(hit.Rect)));
         Assert.Null(d.Diff.State.Isolated);
 
@@ -429,33 +431,25 @@ public sealed class ReviewHierarchyGhTests(RhinoHost host, ITestOutputHelper out
             diff.Isolate(wall);
             Gh.Solve(d.Doc);
             Assert.True(diff.State.Isolating);
-            Assert.NotNull(diff.WashFor(rhino));
+            Assert.NotNull(Frame(diff, rhino));
             Assert.Same(wall, diff.View.Isolated);
 
             // Preview off: no wash, nothing cleared; on again: the wash is back.
             diff.Hidden = true;
-            Assert.Null(diff.WashFor(rhino));
+            Assert.Null(Frame(diff, rhino));
             diff.Hidden = false;
-            Assert.NotNull(diff.WashFor(rhino));
-
-            // Selected-only preview: only while selected.
-            d.Doc.PreviewFilter = GH_PreviewFilter.Selected;
-            Assert.Null(diff.WashFor(rhino));
-            diff.Attributes.Selected = true;
-            Assert.NotNull(diff.WashFor(rhino));
-            diff.Attributes.Selected = false;
-            d.Doc.PreviewFilter = GH_PreviewFilter.None;
+            Assert.NotNull(Frame(diff, rhino));
 
             // ▲ onto Notes, a document change: still isolating, but nothing to wash, and no tag.
             while (diff.State.Focused!.Name != "Notes") diff.Move(-1);
             Gh.Solve(d.Doc);
             Assert.True(diff.State.Isolating);
-            Assert.Null(diff.WashFor(rhino));
+            Assert.Null(Frame(diff, rhino));
             Assert.Null(diff.View.Isolated);
             // ▼ back onto a geometry row: the isolation follows the focus, and the wash is back.
             while (diff.State.Focused!.Section != ReviewSection.Objects) diff.Move(+1);
             Gh.Solve(d.Doc);
-            Assert.NotNull(diff.WashFor(rhino));
+            Assert.NotNull(Frame(diff, rhino));
 
             // Only in the views of the scene's document, and only while it is alive: solved against another document,
             // the wash moves there; that one disposed, nowhere.
@@ -463,19 +457,19 @@ public sealed class ReviewHierarchyGhTests(RhinoHost host, ITestOutputHelper out
             global::Rhino.RhinoDoc.ActiveDoc = other;
             diff.ExpireSolution(false);
             Gh.Solve(d.Doc);
-            Assert.Null(diff.WashFor(rhino));
-            Assert.NotNull(diff.WashFor(other));
+            Assert.Null(Frame(diff, rhino));
+            Assert.NotNull(Frame(diff, other));
             other.Dispose();
-            Assert.Null(diff.WashFor(other));
+            Assert.Null(Frame(diff, other));
             global::Rhino.RhinoDoc.ActiveDoc = rhino;
             diff.ExpireSolution(false);
             Gh.Solve(d.Doc);
-            Assert.NotNull(diff.WashFor(rhino));
+            Assert.NotNull(Frame(diff, rhino));
 
             // Esc stops isolating.
             ((ReviewAttributes)diff.Attributes).Key(System.Windows.Forms.Keys.Escape);
             Assert.False(diff.State.Isolating);
-            Assert.Null(diff.WashFor(rhino));
+            Assert.Null(Frame(diff, rhino));
         });
     });
 
@@ -492,14 +486,14 @@ public sealed class ReviewHierarchyGhTests(RhinoHost host, ITestOutputHelper out
             using var b = second.Doc;
             first.Diff.Isolate(first.Row("W-01"));
             Gh.Solve(first.Doc);
-            Assert.NotNull(first.Diff.WashFor(rhino));
+            Assert.NotNull(Frame(first.Diff, rhino));
 
             second.Diff.Isolate(second.Row("L-01"));
             Gh.Solve(second.Doc);
             Assert.Same(second.Diff, Isolation.Latest);
-            Assert.NotNull(second.Diff.WashFor(rhino));
+            Assert.NotNull(Frame(second.Diff, rhino));
             Assert.False(first.Diff.State.Isolating);
-            Assert.Null(first.Diff.WashFor(rhino));
+            Assert.Null(Frame(first.Diff, rhino));
             Assert.Null(first.Diff.View.Isolated);
         });
     });
@@ -512,16 +506,19 @@ public sealed class ReviewHierarchyGhTests(RhinoHost host, ITestOutputHelper out
         var d = ModelDiffPanelTests.Solve(pair.A, pair.B);
         using var doc = d.Doc;
         var diff = d.Diff;
-        Assert.Empty(diff.CurrentScene.Bold);
-        diff.Focus(d.Row("W-01"));
-        Gh.Solve(d.Doc);
+        // Warm the scene, then change the focus without solving: the next access must build a new scene.
+        var warm = diff.CurrentScene;
+        Assert.Empty(warm.Bold);
+        diff.State.Focus(d.Row("W-01"));
         try
         {
             ModelDiffComponent.ScenePreparation = () => throw new InvalidOperationException("prepare");
             Assert.Throws<InvalidOperationException>(() => diff.CurrentScene);
-            Assert.Throws<InvalidOperationException>(() => diff.CurrentScene); // never the old scene under the new key
+            // The failed build published nothing: the old scene never comes back under the new key.
+            Assert.Throws<InvalidOperationException>(() => diff.CurrentScene);
         }
         finally { ModelDiffComponent.ScenePreparation = null; }
+        Assert.NotSame(warm, diff.CurrentScene);
         Assert.NotEmpty(diff.CurrentScene.Bold);
 
         // The conduit asks for its drawing through a guard: a failure paints nothing.
@@ -543,13 +540,13 @@ public sealed class ReviewHierarchyGhTests(RhinoHost host, ITestOutputHelper out
             diff.ToggleChildren(key);
             diff.Isolate(door);
             Gh.Solve(d.Doc);
-            Assert.NotNull(diff.WashFor(rhino));
+            Assert.NotNull(Frame(diff, rhino));
 
             diff.ToggleSection("Objects:Attributes");
             Assert.True(diff.State.Isolating);
-            Assert.Null(diff.WashFor(rhino));
+            Assert.Null(Frame(diff, rhino));
             diff.ToggleSection("Objects:Attributes");
-            Assert.NotNull(diff.WashFor(rhino));
+            Assert.NotNull(Frame(diff, rhino));
         });
     });
 
@@ -616,6 +613,143 @@ public sealed class ReviewHierarchyGhTests(RhinoHost host, ITestOutputHelper out
         diff.SetGrouping(ObjectGrouping.ByObject);
         Assert.Equal("D-01", diff.State.Focused!.Name);
         Assert.Same(focus, Assert.Single(d.Focus));
+    });
+
+    // ---- Review round 4: the wash paints only where Grasshopper drew the preview this frame. ----
+
+    /// <summary>The preview args Grasshopper passes when it draws a component's preview in <see cref="View"/>.</summary>
+    private sealed class FrameArgs(global::Rhino.Display.RhinoViewport viewport) : IGH_PreviewArgs
+    {
+        public GH_Document? Document => null;
+        public global::Rhino.Display.RhinoViewport Viewport => viewport;
+        public global::Rhino.Display.DisplayPipeline Display => null!;
+        public int DefaultCurveThickness => 2;
+        public System.Drawing.Color WireColour => System.Drawing.Color.Black;
+        public System.Drawing.Color WireColour_Selected => System.Drawing.Color.Green;
+        public global::Rhino.Display.DisplayMaterial ShadeMaterial => new();
+        public global::Rhino.Display.DisplayMaterial ShadeMaterial_Selected => new();
+        public MeshingParameters MeshingParameters => MeshingParameters.Default;
+    }
+
+    /// <summary>A viewport for the emulated frames (no Rhino view runs headless).</summary>
+    private static readonly global::Rhino.Display.RhinoViewport View = new();
+
+    /// <summary>
+    /// One frame of <see cref="View"/>, as Rhino draws it: the conduit's PreDrawObjects, then Grasshopper's preview stage,
+    /// which draws the component's wires unless Grasshopper doesn't preview it (headless Grasshopper runs no preview, so
+    /// this stands in for GH_Document.PreviewDrawObjects: <paramref name="grasshopperDraws"/>, by default while the
+    /// definition is enabled), then the conduit's DrawForeground, which asks for the wash.
+    /// </summary>
+    private static ModelDiffComponent.Scene? Frame(ModelDiffComponent diff, global::Rhino.RhinoDoc? doc, bool? grasshopperDraws = null)
+    {
+        Isolation.FrameStarted(View.Id);
+        if (grasshopperDraws ?? diff.OnPingDocument()?.Enabled == true) diff.DrawViewportWires(new FrameArgs(View));
+        return Isolation.For(doc, View.Id);
+    }
+
+    [RhinoFact]
+    public void TheWashPaintsOnlyInAViewportWhereGrasshopperDrewThePreviewThisFrame() => host.Run(() =>
+    {
+        Gh.Load();
+        var pair = Pair("hierarchy-drawn-flag");
+        WithOpenDocument(rhino =>
+        {
+            var d = ModelDiffPanelTests.Solve(pair.A, pair.B);
+            using var doc = d.Doc;
+            var diff = d.Diff;
+            diff.Isolate(d.Row("W-01"));
+            Gh.Solve(d.Doc);
+            Assert.NotNull(Frame(diff, rhino));
+
+            // A frame where Grasshopper didn't draw it: no wash. The flag is per frame: the next drawn frame has it again.
+            Assert.Null(Frame(diff, rhino, grasshopperDraws: false));
+            Assert.NotNull(Frame(diff, rhino));
+            // Drawn in one viewport only: another viewport gets no wash.
+            Assert.False(Isolation.Previewed(Guid.NewGuid()));
+
+            // The definition disabled: Grasshopper draws no preview, so no wash; enabled again, the wash is back.
+            d.Doc.Enabled = false;
+            Assert.Null(Frame(diff, rhino));
+            d.Doc.Enabled = true;
+            Assert.NotNull(Frame(diff, rhino));
+
+            // The component hidden: its wires aren't drawn, so no wash, even if asked.
+            diff.Hidden = true;
+            Assert.Null(Frame(diff, rhino, grasshopperDraws: true));
+            diff.Hidden = false;
+            Assert.NotNull(Frame(diff, rhino));
+        });
+    });
+
+    [RhinoFact]
+    public void CollapsingTheParentOfTheIsolatedChildByItsTwistyStopsTheWashAndExpandingBringsItBack() => host.Run(() =>
+    {
+        Gh.Load();
+        var pair = StatusPair("hierarchy-twisty");
+        WithOpenDocument(rhino =>
+        {
+            var d = ModelDiffPanelTests.Solve(pair.A, pair.B, scope: "Doors");
+            using var doc = d.Doc;
+            var diff = d.Diff;
+            var key = d.Row("User text · status");
+            var door = key.Children.Single(c => !c.NeedsLook);
+            var attributes = (ReviewAttributes)diff.Attributes;
+            attributes.PerformLayout();
+            using var canvas = new GH_Canvas();
+            void ClickTwisty()
+            {
+                Paint(attributes, diff);
+                var twisty = attributes.Panel.Hits.Single(h => h.Part == ReviewPanel.Part.Twisty && ReferenceEquals(h.Row, key));
+                Assert.Equal(GH_ObjectResponse.Handled, attributes.RespondToMouseDown(canvas, At(twisty.Rect)));
+            }
+
+            ClickTwisty();
+            Assert.True(diff.State.IsExpanded(key));
+            diff.Isolate(door);
+            Gh.Solve(d.Doc);
+            Assert.NotNull(Frame(diff, rhino));
+            Assert.Same(door, diff.View.Isolated);
+
+            // The key's twisty collapses it: the child isn't shown, so it isn't bold, there's no wash and no tag; the focus
+            // and the isolation stay.
+            ClickTwisty();
+            Assert.False(diff.State.IsExpanded(key));
+            Assert.Empty(diff.CurrentScene.Bold);
+            Assert.Null(Frame(diff, rhino));
+            Assert.Null(diff.View.Isolated);
+            Assert.True(diff.State.Isolating);
+            Assert.Same(door, diff.State.Focused);
+
+            // Expanded again: the wash is back.
+            ClickTwisty();
+            Assert.NotNull(Frame(diff, rhino));
+            Assert.Same(door, diff.View.Isolated);
+        });
+    });
+
+    [RhinoFact]
+    public void ADoubleClickOnAnotherRowWhileIsolatingIsolatesThatRow() => host.Run(() =>
+    {
+        Gh.Load();
+        var pair = Pair("hierarchy-double-other");
+        var d = ModelDiffPanelTests.Solve(pair.A, pair.B);
+        using var doc = d.Doc;
+        var diff = d.Diff;
+        var attributes = (ReviewAttributes)diff.Attributes;
+        attributes.PerformLayout();
+        using var canvas = new GH_Canvas();
+        diff.Isolate(d.Row("W-01"));
+        diff.ToggleSection(PanelState.KeyOf(ReviewSection.Model)); // the rows in view
+        Gh.Solve(d.Doc);
+        Paint(attributes, diff);
+        var line = attributes.Panel.Hits.First(h => h.Part == ReviewPanel.Part.Row && h.Row!.Name == "L-01");
+
+        // The gesture's first press moves the focus to L-01; the double-click then isolates L-01, not exit.
+        attributes.RespondToMouseDown(canvas, At(line.Rect));
+        Assert.Same(line.Row, diff.State.Focused);
+        attributes.RespondToMouseDoubleClick(canvas, At(line.Rect));
+        Assert.True(diff.State.Isolating);
+        Assert.Same(line.Row, diff.State.Isolated);
     });
 
     // ---- Review round 2: one source of truth for what a row shows. ----

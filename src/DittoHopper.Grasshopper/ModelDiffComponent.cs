@@ -793,6 +793,8 @@ public sealed class ModelDiffComponent : DittoComponent, IReviewHost
     {
         State.ToggleExpanded(row);
         Changed(expire: false);
+        // A child shows only while its parent is expanded: the bold row and the wash follow (review round 4, item 2).
+        RedrawViews();
     }
 
     /// <summary>
@@ -1113,16 +1115,15 @@ public sealed class ModelDiffComponent : DittoComponent, IReviewHost
         && CurrentScene.Bold.Count > 0;
 
     /// <summary>
-    /// The isolate wash's drawing for <paramref name="doc"/>'s view this frame, or null when it doesn't paint. All must
-    /// hold: <see cref="IsolationDraws"/>; the preview would draw now (not hidden or disabled, the definition's preview not
-    /// off, and with selected-only preview, this component selected); and <paramref name="doc"/> is the scene's document,
-    /// still alive. Nothing is cleared when one stops holding: the wash comes back when it holds again.
+    /// The isolate wash's drawing for <paramref name="doc"/>'s <paramref name="viewport"/> this frame, or null when it
+    /// doesn't paint. All must hold: <see cref="IsolationDraws"/>; Grasshopper drew this component's preview in that
+    /// viewport this frame (it decides: a hidden or disabled component, a disabled definition, a closed editor or the
+    /// preview off draw nothing, and so no wash); and <paramref name="doc"/> is the scene's document, still alive.
+    /// Nothing is cleared when one stops holding: the wash comes back when it holds again.
     /// </summary>
-    internal Scene? WashFor(RhinoDoc? doc)
+    internal Scene? WashFor(RhinoDoc? doc, Guid viewport)
     {
-        if (Hidden || Locked || OnPingDocument() is not { } gh) return null;
-        if (gh.PreviewMode == GH_PreviewMode.Disabled || (gh.PreviewFilter == GH_PreviewFilter.Selected && !Attributes.Selected)) return null;
-        if (!IsolationDraws) return null;
+        if (!Isolation.Previewed(viewport) || !IsolationDraws) return null;
         var scene = CurrentScene;
         if (doc is null || !ReferenceEquals(doc, scene.Doc) || RhinoDoc.FromRuntimeSerialNumber(doc.RuntimeSerialNumber) is null) return null;
         return scene;
@@ -1145,6 +1146,9 @@ public sealed class ModelDiffComponent : DittoComponent, IReviewHost
     public override void DrawViewportWires(IGH_PreviewArgs args)
     {
         if (Hidden) return;
+        // Grasshopper drew this preview in this viewport this frame: the isolate wash may paint there (review round 4).
+        if (args.Viewport is { } viewport) Isolation.PreviewDrawn(this, viewport.Id);
+        if (args.Display is null) return;
         var s = CurrentScene;
         int bold = Attributes.Selected ? 4 : 3;
         foreach (var d in s.Items)

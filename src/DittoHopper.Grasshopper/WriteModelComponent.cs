@@ -873,7 +873,7 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
             return false;
         var status = row.Status switch { ReviewStatus.Added => SceneStatus.Added, ReviewStatus.Removed => SceneStatus.Removed, ReviewStatus.Event => SceneStatus.Event, _ => SceneStatus.Modified };
         var box = BoundingBox.Empty;
-        foreach (var item in DiffScene.Of(run, row.Objects, status, ghost: false, doc)) box.Union(item.Box);
+        foreach (var item in DiffScene.Of(run, State.ShownObjects(row), status, ghost: false, doc)) box.Union(item.Box);
         if (!box.IsValid)
         {
             cardStatus = "Nothing to zoom to: the focused row has no geometry to draw.";

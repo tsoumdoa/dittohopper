@@ -360,7 +360,7 @@ public class ReviewHierarchyTests
     }
 
     [Fact]
-    public void IsolatingARowFocusesItAndTheSameRowOrNullExits()
+    public void IsolatingARowFocusesItAndNullExits()
     {
         var state = Attached(out var review);
         var row = review.Rows.Single(r => r.Status == ReviewStatus.Removed);
@@ -375,7 +375,10 @@ public class ReviewHierarchyTests
         var next = state.Move(+1)!;
         Assert.Same(next, state.Isolated);
 
-        state.Isolate(next);
+        // Never a toggle (review round 4, item 4): isolating the isolated row keeps it; null exits.
+        Assert.True(state.Isolate(next));
+        Assert.Same(next, state.Isolated);
+        state.Isolate(null);
         Assert.Null(state.Isolated);
         Assert.Same(next, state.Focused);
 
@@ -636,5 +639,52 @@ public class ReviewHierarchyTests
         state.Attach(byWalls);
         Assert.Equal(door, state.Focused!.Objects[0].A);
         Assert.True(state.Focused.NeedsLook);
+    }
+
+    // ---- Review round 4. ----
+
+    [Fact]
+    public void AChildShowsOnlyWhileItsParentIsExpanded()
+    {
+        var state = Attached(out var review);
+        var key = review.Rows.Single(r => r.Name == "User text · status");
+        var child = key.Children[0];
+        state.ToggleExpanded(key);
+        Assert.True(state.Isolate(child));
+        Assert.True(state.IsDrawn(child));
+
+        // The parent's twisty collapses it: not drawn, but focus and isolation stay, and expanding draws it again.
+        state.ToggleExpanded(key);
+        Assert.False(state.IsDrawn(child));
+        Assert.Same(child, state.Isolated);
+        state.ToggleExpanded(key);
+        Assert.True(state.IsDrawn(child));
+    }
+
+    [Fact]
+    public void TheGroupingSwitchPrefersARowThatShowsTheFocusedObject()
+    {
+        // A plate nudged 0.05 mm (a flagged tiny nudge) whose user text also changed (unflagged).
+        var a = new SnapshotBuilder();
+        var columns = a.Layer("Columns");
+        var plate = a.Instance(columns, a.Block("Plate"));
+        a.Edit(plate, o => o with { Name = "C-08", UserText = new Dictionary<string, string> { ["status"] = "wip" } });
+        var b = a.Clone();
+        b.Edit(plate, o => o with { InstanceXform = Xform.Translation(0.05, 0, 0), UserText = new Dictionary<string, string> { ["status"] = "issued" } });
+        var review = Review(a, b);
+        var state = new PanelState();
+        state.Attach(review);
+        Assert.Contains(review.Rows, r => r.Group == ReviewGroupKind.Geometry && r.NeedsLook);
+
+        state.ToggleFilter(RowFilter.NeedsLook);
+        state.Grouping = ObjectGrouping.ByObject;
+        var plateRow = review.RowsOf(ObjectGrouping.ByObject).Single(r => r.Name == "C-08");
+        Assert.NotEmpty(state.ShownObjects(plateRow)); // its user-text change passes the chips
+        state.Focus(plateRow);
+
+        // By change: not the hidden nudge (Geometry, like the object row), but a row that shows the plate.
+        state.Grouping = ObjectGrouping.ByChange;
+        Assert.NotNull(state.Focused);
+        Assert.Contains(plateRow.Objects[0], state.ShownObjects(state.Focused!));
     }
 }

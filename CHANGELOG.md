@@ -387,3 +387,10 @@
     successful build; the grouping switch compares what the focus shows; a rescoped user-text child keeps the object
     it was on; Select in Rhino uses what the row shows; `ShownObjects` is memoized (17.6 MB → 0.8 MB, then 0.4 MB, per
     pass over 10,000 rows).
+  - Fixed after Sol's fourth review (at fbcb14a): the wash paints in a viewport only if Grasshopper drew Model Diff's
+    preview there in the same frame (a per-viewport flag cleared at PreDrawObjects and set in DrawViewportWires;
+    Grasshopper draws previews in PreDrawTransparentObjects, before DrawForeground), so whatever stops Grasshopper
+    previewing (a disabled definition, a closed editor, a remote panel, a hidden component) stops the wash; a child row
+    shows only while its parent is expanded, and its twisty redraws the views; the grouping switch prefers rows that
+    show the focused object; a double-click on another row while isolating isolates that row (decided from the focus
+    before the gesture); Write Model's Zoom frames what the row shows.

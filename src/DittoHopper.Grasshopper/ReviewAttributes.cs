@@ -82,6 +82,9 @@ public sealed class ReviewAttributes(GH_Component owner) : GH_ComponentAttribute
     private bool reveal;
     /// <summary>The row the last click focused: a double-click's second click isolates it even before a repaint.</summary>
     private ReviewRow? lastClicked;
+    /// <summary>The focus and isolation as they were when the current click gesture began, and when that was.</summary>
+    private (ReviewRow? Focused, bool Isolating) gesture;
+    private int gestureTick = Environment.TickCount - 60_000;
 
     // ---- Keys. Grasshopper gives a component's attributes no key events, so the panel listens to its canvas's KeyDown,
     // and acts only while armed: from a click in the panel until a click anywhere else on the canvas. ----
@@ -337,7 +340,9 @@ public sealed class ReviewAttributes(GH_Component owner) : GH_ComponentAttribute
                 Host.ToggleChildren(parent);
                 return GH_ObjectResponse.Handled;
             case Part.Isolate when Row() is { } target:
-                Host.Isolate(target);
+                // The card's button: Exit isolate on the isolated row, Isolate on any other.
+                var state = Host.View.State;
+                Host.Isolate(state.Isolating && ReferenceEquals(target, state.Focused) ? null : target);
                 return GH_ObjectResponse.Handled;
             case Part.Unchanged:
                 Host.ToggleUnchanged();
@@ -365,6 +370,10 @@ public sealed class ReviewAttributes(GH_Component owner) : GH_ComponentAttribute
                 Host.SetTab((ReviewTab)hit.Index);
                 return GH_ObjectResponse.Handled;
             case Part.Row when Row() is { } row:
+                // A gesture's first press records the focus as it was; a double-click's second press keeps that record.
+                if (unchecked(Environment.TickCount - gestureTick) > SystemInformation.DoubleClickTime)
+                    gesture = (Host.View.State.Focused, Host.View.State.Isolating);
+                gestureTick = Environment.TickCount;
                 lastClicked = row;
                 Host.Focus(row);
                 return GH_ObjectResponse.Handled;
@@ -410,7 +419,12 @@ public sealed class ReviewAttributes(GH_Component owner) : GH_ComponentAttribute
         // The double-click's first click focused the row (a new revision, maybe not painted yet): the row it clicked counts.
         if (hit is { Part: Part.Row, Row: { } row } && (Panel.PaintedRevision == Host.PanelRevision || ReferenceEquals(row, lastClicked)))
         {
-            Host.Isolate(row);
+            // From the focus as it was when the gesture began (review round 4, item 4): the first click already moved it. A
+            // double-click on the row that was focused and isolated exits; on any other row it isolates that row.
+            bool exit = gesture.Isolating && ReferenceEquals(row, gesture.Focused);
+            Host.Isolate(exit ? null : row);
+            // The gesture is over: the next press starts a new one.
+            gestureTick = Environment.TickCount - 60_000;
             return GH_ObjectResponse.Handled;
         }
         // Anywhere else in the panel a double-click does nothing, rather than open an editor.

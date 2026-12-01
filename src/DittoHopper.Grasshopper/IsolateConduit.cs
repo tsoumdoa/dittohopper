@@ -43,8 +43,28 @@ internal static class Isolation
         catch (Exception ex) when (ex is not OutOfMemoryException) { return null; }
     }
 
+    // ---- Grasshopper decides whether the preview draws (review round 4, item 1). GH_Document draws its objects' previews
+    // (DrawViewportWires) in the PreDrawTransparentObjects stage, after PreDrawObjects and before DrawForeground, so the
+    // conduit clears a viewport's flag at PreDrawObjects, the latest isolator sets it as its wires are drawn there, and
+    // DrawForeground paints only where it is set. Whatever keeps Grasshopper from drawing the preview (a hidden or disabled
+    // component, a disabled definition, a closed editor, the preview off) keeps the wash off with it. ----
+
+    private static readonly HashSet<Guid> previewed = [];
+
+    /// <summary>A frame of <paramref name="viewport"/> starts: nothing is drawn in it yet.</summary>
+    internal static void FrameStarted(Guid viewport) => previewed.Remove(viewport);
+
+    /// <summary>Grasshopper drew <paramref name="component"/>'s preview in <paramref name="viewport"/>, this frame.</summary>
+    internal static void PreviewDrawn(ModelDiffComponent component, Guid viewport)
+    {
+        if (ReferenceEquals(Latest, component)) previewed.Add(viewport);
+    }
+
+    /// <summary>The latest isolator's preview was drawn in <paramref name="viewport"/> this frame.</summary>
+    internal static bool Previewed(Guid viewport) => previewed.Contains(viewport);
+
     /// <summary>The latest isolator's drawing for a view of <paramref name="doc"/>, or null.</summary>
-    internal static ModelDiffComponent.Scene? For(global::Rhino.RhinoDoc? doc) => Latest is { } c ? Prepare(() => c.WashFor(doc)) : null;
+    internal static ModelDiffComponent.Scene? For(global::Rhino.RhinoDoc? doc, Guid viewport) => Latest is { } c ? Prepare(() => c.WashFor(doc, viewport)) : null;
 }
 
 internal sealed class IsolateConduit : DisplayConduit
@@ -52,10 +72,12 @@ internal sealed class IsolateConduit : DisplayConduit
     /// <summary>The wash's opacity: about 80 %.</summary>
     public const int WashAlpha = 205;
 
+    protected override void PreDrawObjects(DrawEventArgs e) => Isolation.FrameStarted(e.Viewport.Id);
+
     protected override void DrawForeground(DrawEventArgs e)
     {
         // The isolated items first: without them nothing is painted.
-        if (Isolation.For(e.RhinoDoc) is not { } scene) return;
+        if (Isolation.For(e.RhinoDoc, e.Viewport.Id) is not { } scene) return;
         var back = global::Rhino.ApplicationSettings.AppearanceSettings.ViewportBackgroundColor;
         e.Display.Draw2dRectangle(e.Viewport.Bounds, Color.Transparent, 0, Color.FromArgb(WashAlpha, back));
         // On top of the wash, whatever is in front; the depth state as it was afterwards.
