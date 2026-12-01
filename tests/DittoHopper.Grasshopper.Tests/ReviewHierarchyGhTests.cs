@@ -70,6 +70,30 @@ public sealed class ReviewHierarchyGhTests(RhinoHost host, ITestOutputHelper out
     /// <summary>A double-click's second press at a rectangle's centre.</summary>
     private static GH_CanvasMouseEvent Second(RectangleF rect) => Press(new PointF(rect.X + rect.Width / 2, rect.Y + rect.Height / 2), 2);
 
+    /// <summary>
+    /// Raises a canvas event (MouseUp, MouseCaptureChanged) for the panel's own handlers, as WinForms would: through the
+    /// canvas's event list, so a panel that never subscribed gets nothing. Only the panel's handlers run.
+    /// </summary>
+    private static int RaiseCanvas(GH_Canvas canvas, ReviewAttributes panel, string name, EventArgs args)
+    {
+        const System.Reflection.BindingFlags Static = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static;
+        var field = typeof(Control).GetFields(Static).Single(f =>
+            string.Equals(f.Name, "s_" + name + "Event", StringComparison.OrdinalIgnoreCase) || string.Equals(f.Name, "Event" + name, StringComparison.OrdinalIgnoreCase));
+        var events = (System.ComponentModel.EventHandlerList)typeof(System.ComponentModel.Component)
+            .GetProperty("Events", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.GetValue(canvas)!;
+        int ran = 0;
+        foreach (var handler in events[field.GetValue(null)!]?.GetInvocationList() ?? [])
+            if (ReferenceEquals(handler.Target, panel))
+            {
+                handler.DynamicInvoke(canvas, args);
+                ran++;
+            }
+        return ran;
+    }
+
+    private static void LeftUp(GH_Canvas canvas, ReviewAttributes panel) =>
+        Assert.Equal(1, RaiseCanvas(canvas, panel, "MouseUp", new MouseEventArgs(MouseButtons.Left, 1, 0, 0, 0)));
+
     [RhinoFact]
     public void DocumentUserTextAndNotesFromFilesAreModelRowsThatNeverFailTheGate() => host.Run(() =>
     {
@@ -902,6 +926,82 @@ public sealed class ReviewHierarchyGhTests(RhinoHost host, ITestOutputHelper out
         Assert.Equal(GH_ObjectResponse.Handled, attributes.RespondToMouseDoubleClick(canvas, Press(moved, 2)));
         attributes.Release();
         Assert.Same(line.Row, diff.State.Isolated);
+    });
+
+    // ---- Review round 9: the canvas's real events, a lost capture, the left button only, and removal. ----
+
+    [RhinoFact]
+    public void TheGestureFollowsTheCanvassOwnEvents() => host.Run(() =>
+    {
+        Gh.Load();
+        var pair = Pair("hierarchy-double-wired");
+        var d = ModelDiffPanelTests.Solve(pair.A, pair.B);
+        using var doc = d.Doc;
+        var diff = d.Diff;
+        var attributes = (ReviewAttributes)diff.Attributes;
+        attributes.PerformLayout();
+        using var canvas = new GH_Canvas { Document = diff.OnPingDocument() };
+        diff.ToggleSection(PanelState.KeyOf(ReviewSection.Model));
+        ReviewPanel.Hit RowHit(string name)
+        {
+            Gh.Solve(d.Doc);
+            Paint(attributes, diff);
+            return attributes.Panel.Hits.First(h => h.Part == ReviewPanel.Part.Row && h.Row!.Name == name);
+        }
+        var buttons = ReviewAttributes.Buttons;
+        try
+        {
+            // A real pair: press, the canvas's release, the second press, the callback, the release.
+            var line = RowHit("L-01");
+            attributes.RespondToMouseDown(canvas, At(line.Rect));
+            LeftUp(canvas, attributes);
+            attributes.RespondToMouseDown(canvas, Second(line.Rect));
+            Assert.Equal(GH_ObjectResponse.Handled, attributes.RespondToMouseDoubleClick(canvas, Second(line.Rect)));
+            LeftUp(canvas, attributes);
+            Assert.Same(line.Row, diff.State.Isolated);
+            diff.Isolate(null);
+
+            // A press on L-01 whose capture is cancelled (WM_CANCELMODE) with the button still down, released off the
+            // canvas unseen; then a double-click begun on a neighbour (its first release seen), its second press on W-01.
+            line = RowHit("L-01");
+            attributes.RespondToMouseDown(canvas, At(line.Rect));
+            ReviewAttributes.Buttons = () => MouseButtons.Left;
+            Assert.Equal(1, RaiseCanvas(canvas, attributes, "MouseCaptureChanged", EventArgs.Empty));
+            ReviewAttributes.Buttons = () => MouseButtons.None;
+            LeftUp(canvas, attributes);
+            var wall = RowHit("W-01");
+            attributes.RespondToMouseDown(canvas, Second(wall.Rect));
+            attributes.RespondToMouseDoubleClick(canvas, Second(wall.Rect));
+            LeftUp(canvas, attributes);
+            Assert.False(diff.State.Isolating);
+
+            // An ordinary release also changes the capture, with the button up by then: the pair still completes.
+            line = RowHit("L-01");
+            attributes.RespondToMouseDown(canvas, At(line.Rect));
+            RaiseCanvas(canvas, attributes, "MouseCaptureChanged", EventArgs.Empty);
+            LeftUp(canvas, attributes);
+            attributes.RespondToMouseDown(canvas, Second(line.Rect));
+            attributes.RespondToMouseDoubleClick(canvas, Second(line.Rect));
+            LeftUp(canvas, attributes);
+            Assert.Same(line.Row, diff.State.Isolated);
+            diff.Isolate(null);
+
+            // A right press and release in time raise a right double-click: it doesn't complete a pending left one.
+            line = RowHit("L-01");
+            attributes.RespondToMouseDown(canvas, At(line.Rect));
+            LeftUp(canvas, attributes);
+            attributes.RespondToMouseDown(canvas, Second(line.Rect));
+            var centre = new PointF(line.Rect.X + line.Rect.Width / 2, line.Rect.Y + line.Rect.Height / 2);
+            attributes.RespondToMouseDoubleClick(canvas, new GH_CanvasMouseEvent(System.Drawing.Point.Round(centre), centre, MouseButtons.Right, 2, 0));
+            Assert.False(diff.State.Isolating);
+        }
+        finally { ReviewAttributes.Buttons = buttons; }
+
+        // Removed from its definition, the panel stops listening to the canvas.
+        Assert.True(attributes.Armed);
+        diff.OnPingDocument()!.RemoveObject(diff, false);
+        Assert.False(attributes.Armed);
+        Assert.Equal(0, RaiseCanvas(canvas, attributes, "MouseUp", new MouseEventArgs(MouseButtons.Left, 1, 0, 0, 0)));
     });
 
     [RhinoFact]

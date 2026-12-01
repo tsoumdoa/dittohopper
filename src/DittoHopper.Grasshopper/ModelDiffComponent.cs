@@ -1049,6 +1049,7 @@ public sealed class ModelDiffComponent : DittoComponent, IReviewHost
 
     public override void RemovedFromDocument(GH_Document document)
     {
+        (Attributes as ReviewAttributes)?.Disarm();
         Watch(null);
         sources.Removed();
         matched = null;

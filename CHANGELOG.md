@@ -406,3 +406,6 @@
   - Fixed after Sol's next confirmation (at 02b885c): the gesture follows the canvas's mouse releases instead of a place;
     the release after a press that went to another component, or the pair's own second release, ends it, and the
     double-click completes wherever it is released over the panel.
+  - Fixed after Sol's next confirmation (at 142b1a1): a capture lost with the left button held ends the gesture, only a
+    left double-click completes it, and a removed panel (Model Diff or Write Model) stops listening to the canvas. A
+    test drives the canvas's own MouseUp and MouseCaptureChanged events.

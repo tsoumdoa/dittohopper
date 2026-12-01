@@ -103,7 +103,37 @@ public sealed class ReviewAttributes(GH_Component owner) : GH_ComponentAttribute
 
     private void OnCanvasMouseUp(object? sender, MouseEventArgs e)
     {
+        if (Gone(sender)) return;
         if (e.Button == MouseButtons.Left) Release();
+    }
+
+    /// <summary>The mouse buttons held down now; tests replace it.</summary>
+    internal static Func<MouseButtons> Buttons = () => Control.MouseButtons;
+
+    /// <summary>
+    /// The canvas lost the mouse capture (review round 9). With the left button still held, a press is outstanding whose
+    /// release the canvas may never see (WM_CANCELMODE, say), so the gesture ends; an ordinary release, the button up by
+    /// then, keeps a gesture waiting for its second press.
+    /// </summary>
+    internal void CaptureLost()
+    {
+        if (gesture is not null && (Buttons() & MouseButtons.Left) != 0) gesture = null;
+    }
+
+    private void OnCanvasCaptureChanged(object? sender, EventArgs e)
+    {
+        if (!Gone(sender)) CaptureLost();
+    }
+
+    /// <summary>
+    /// The panel is no longer on that canvas's definition (deleted, or another file shown): it stops listening, and a
+    /// click arms it again. True when it was gone.
+    /// </summary>
+    private bool Gone(object? sender)
+    {
+        if (sender is GH_Canvas c && Owner.OnPingDocument() is { } doc && ReferenceEquals(c.Document, doc)) return false;
+        Disarm();
+        return true;
     }
 
     // ---- Keys. Grasshopper gives a component's attributes no key events, so the panel listens to its canvas's KeyDown,
@@ -124,35 +154,33 @@ public sealed class ReviewAttributes(GH_Component owner) : GH_ComponentAttribute
             canvas.KeyDown += OnKeyDown;
             canvas.MouseDown += OnCanvasMouseDown;
             canvas.MouseUp += OnCanvasMouseUp;
+            canvas.MouseCaptureChanged += OnCanvasCaptureChanged;
         }
         armed = true;
     }
 
-    private void Disarm()
+    /// <summary>Stops listening to the canvas and forgets any gesture: on a click elsewhere's document, or removal.</summary>
+    internal void Disarm()
     {
         armed = false;
         if (keyCanvas is null) return;
         keyCanvas.KeyDown -= OnKeyDown;
         keyCanvas.MouseDown -= OnCanvasMouseDown;
         keyCanvas.MouseUp -= OnCanvasMouseUp;
+        keyCanvas.MouseCaptureChanged -= OnCanvasCaptureChanged;
         keyCanvas = null;
         gesture = null;
     }
 
     private void OnCanvasMouseDown(object? sender, MouseEventArgs e)
     {
+        if (Gone(sender)) return;
         if (sender is GH_Canvas c && !Body.Contains(c.Viewport.UnprojectPoint(e.Location))) armed = false;
     }
 
     private void OnKeyDown(object? sender, KeyEventArgs e)
     {
-        if (sender is not GH_Canvas c) return;
-        // Gone from the canvas's definition (deleted, or another file shown): stop listening; a click arms it again.
-        if (Owner.OnPingDocument() is not { } doc || !ReferenceEquals(c.Document, doc))
-        {
-            Disarm();
-            return;
-        }
+        if (Gone(sender)) return;
         if (armed && e.Modifiers == Keys.None && Key(e.KeyCode)) e.Handled = true;
     }
 
@@ -452,7 +480,8 @@ public sealed class ReviewAttributes(GH_Component owner) : GH_ComponentAttribute
         // The gesture's row, if it is still a row of the review shown (a solve between the presses may have replaced it).
         // From the focus as it was when the gesture began (review round 4, item 4), since its first press already moved
         // it: a double-click on the row that was focused and isolated exits; on any other row it isolates that row.
-        if (gesture is { Second: true } g && ReferenceEquals(sender, g.Canvas) && Host.View.State.KeyOf(g.Row) is not null)
+        // Only the left button's double-click: WinForms also raises one for a right press and release in time (round 9).
+        if (e.Button == MouseButtons.Left && gesture is { Second: true } g && ReferenceEquals(sender, g.Canvas) && Host.View.State.KeyOf(g.Row) is not null)
         {
             gesture = null;
             Host.Isolate(g.WasIsolated ? null : g.Row);

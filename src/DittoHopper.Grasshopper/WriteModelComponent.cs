@@ -932,6 +932,7 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
 
     public override void RemovedFromDocument(GH_Document document)
     {
+        (Attributes as ReviewAttributes)?.Disarm();
         generation++;
         disk.Removed();
         diffs.Clear();
