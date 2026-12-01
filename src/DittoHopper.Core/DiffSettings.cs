@@ -73,5 +73,10 @@ public sealed record PropertyToggles
     public bool Linetype { get; init; } = true;
     public bool PrintWidth { get; init; }
     public bool Name { get; init; } = true;
+    /// <summary>Object user text, per key, and the document's user text.</summary>
     public bool UserText { get; init; } = true;
+    /// <summary>A layer shown or hidden. Listed as ignorable, and never fails a gate.</summary>
+    public bool Visibility { get; init; } = true;
+    /// <summary>A layer locked or unlocked. Listed as ignorable, and never fails a gate.</summary>
+    public bool Lock { get; init; } = true;
 }

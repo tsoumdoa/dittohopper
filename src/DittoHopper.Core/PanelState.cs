@@ -1,8 +1,8 @@
 namespace DittoHopper.Core;
 
 /// <summary>
-/// The kinds of row a filter chip hides: rows that need a look, or rows by what they are; a tally's rows are missing,
-/// doubled (in two parts), extra and changed.
+/// The kinds of row a filter chip hides: rows that need a look, or rows by what they are (<see cref="Events"/> is the
+/// Model chip: the whole Model section); a tally's rows are missing, doubled (in two parts), extra and changed.
 /// </summary>
 public enum RowFilter { NeedsLook, Modified, Added, Removed, Events, Missing, Doubled, Extra, Changed, Ambiguous }
 
@@ -19,17 +19,25 @@ public enum VerdictTone { Pass, Fail, NoGate, Stale }
 public sealed record Verdict(VerdictTone Tone, string Badge, string Text, bool? Pass, string Note);
 
 /// <summary>
-/// What the panel shows of a <see cref="Review"/>: the filter chips, the tab and the focused row, and from them the
-/// visible rows and the verdict. No Rhino types, so it is unit tested without Rhino; Model Diff owns one and saves it in
-/// the .gh file. The focus is kept by the row's identity, so it survives a solve of the same change and a new Scope.
+/// What the panel shows of a <see cref="Review"/>: the filter chips, the tab, By change or By object, the collapsed
+/// sections and sub-groups, the expanded rows, the focused and the isolated row, and whether unchanged objects are drawn;
+/// from them the rows listed, the rows drawn and the verdict. No Rhino types, so it is unit tested without Rhino; Model
+/// Diff owns one and saves the chips, tab, focus, grouping and the Unchanged toggle in the .gh file. Collapse, expansion
+/// and isolation are transient. The focus is kept by the row's identity, so it survives a solve of the same change and a
+/// new Scope.
 /// </summary>
 public sealed class PanelState
 {
     private readonly HashSet<RowFilter> hidden = [];
+    private readonly HashSet<string> collapsed = new(StringComparer.Ordinal);
+    private readonly HashSet<string> expanded = new(StringComparer.Ordinal);
+    // The rows of the current grouping, each top-level row followed by its children, with their keys and parents.
+    private ReviewRow[] rows = [];
     private string[] keys = [];
     private Dictionary<string, int> index = new(StringComparer.Ordinal);
     private Dictionary<ReviewRow, int> rowIndex = new(ReferenceEqualityComparer.Instance);
-    private string? focus;
+    private Dictionary<ReviewRow, ReviewRow> parents = new(ReferenceEqualityComparer.Instance);
+    private string? focus, isolated;
 
     /// <summary>The review the rows come from; null before the first <see cref="Attach"/> and after <see cref="Detach"/>.</summary>
     public Review? Review { get; private set; }
@@ -47,22 +55,67 @@ public sealed class PanelState
 
     private ReviewTab tab;
 
+    /// <summary>The Objects section by change or by object. A focus or isolation on a row the other grouping hasn't goes.</summary>
+    public ObjectGrouping Grouping
+    {
+        get => grouping;
+        set
+        {
+            if (grouping == value) return;
+            grouping = value;
+            Revision++;
+            Index();
+        }
+    }
+
+    private ObjectGrouping grouping;
+
+    /// <summary>The Unchanged chip: the viewport draws the unchanged objects too, as slate context.</summary>
+    public bool ShowUnchanged
+    {
+        get => showUnchanged;
+        set
+        {
+            if (showUnchanged == value) return;
+            showUnchanged = value;
+            Revision++;
+        }
+    }
+
+    private bool showUnchanged;
+
     /// <summary>
-    /// Counts every change to what is shown (a new review, a chip, the tab, the focus), so a painted panel can tell that
-    /// what it painted is out of date.
+    /// Counts every change to what is shown (a new review, a chip, the tab, the grouping, a collapse, the focus, the
+    /// isolation), so a painted panel or a viewport drawing can tell that it is out of date.
     /// </summary>
     public int Revision { get; private set; }
 
-    /// <summary>Shows <paramref name="review"/>, keeping the focus when its row is still there.</summary>
+    /// <summary>Shows <paramref name="review"/>, keeping the focus and the isolation when their rows are still there.</summary>
     public void Attach(Review review)
     {
         Review = review;
         Revision++;
-        var rows = review.Rows;
-        keys = new string[rows.Count];
-        index = new Dictionary<string, int>(rows.Count, StringComparer.Ordinal);
-        rowIndex = new Dictionary<ReviewRow, int>(rows.Count, ReferenceEqualityComparer.Instance);
-        for (int i = 0; i < rows.Count; i++)
+        Index();
+    }
+
+    private void Index()
+    {
+        var list = new List<ReviewRow>();
+        parents = new(ReferenceEqualityComparer.Instance);
+        foreach (var row in Review?.RowsOf(grouping) ?? [])
+        {
+            list.Add(row);
+            foreach (var child in row.Children)
+            {
+                list.Add(child);
+                parents[child] = row;
+            }
+        }
+        rows = [.. list];
+        keys = new string[rows.Length];
+        index = new Dictionary<string, int>(rows.Length, StringComparer.Ordinal);
+        rowIndex = new Dictionary<ReviewRow, int>(rows.Length, ReferenceEqualityComparer.Instance);
+        for (int i = 0; i < rows.Length; i++)
         {
             string key = Identity(rows[i]);
             // Two rows never share an identity in practice; if they do, the row id keeps them apart.
@@ -71,7 +124,9 @@ public sealed class PanelState
             index[key] = i;
             rowIndex[rows[i]] = i;
         }
+        if (Review is null) return;
         if (focus is not null && !index.ContainsKey(focus)) focus = null;
+        if (isolated is not null && !index.ContainsKey(isolated)) isolated = null;
     }
 
     /// <summary>Forgets the review (A went empty), keeping the chips, the tab and the focus for when it comes back.</summary>
@@ -80,17 +135,17 @@ public sealed class PanelState
         if (Review is null) return;
         Review = null;
         Revision++;
-        keys = [];
-        index = new(StringComparer.Ordinal);
-        rowIndex = new(ReferenceEqualityComparer.Instance);
+        Index();
     }
 
     /// <summary>
-    /// Which row it is, for the focus: a table event's id; for a change set, its kind, the property it changed and its
-    /// objects. Neither flags nor groups are part of it, so a new Scope keeps it.
+    /// Which row it is, for the focus: its <see cref="ReviewRow.Key"/> when it has one (a user-text key, an object, a
+    /// child); a table event's id; for a change set, its kind, the property it changed and its objects. Neither flags nor
+    /// groups are part of it, so a new Scope keeps it.
     /// </summary>
     public static string Identity(ReviewRow row)
     {
+        if (row.Key is { } key) return key;
         if (row.Event is { } e) return e.Id;
         var s = row.Set;
         var parts = new List<string?> { s?.Kind.ToString(), s?.Change?.Property.ToString(), s?.Change?.Key, row.Objects.Count.ToString(System.Globalization.CultureInfo.InvariantCulture) };
@@ -98,7 +153,7 @@ public sealed class PanelState
         return StableId.From("row", [.. parts]);
     }
 
-    /// <summary>A row's position in the attached review; -1 for a row of another review.</summary>
+    /// <summary>A row's position in the current grouping's rows; -1 for a row of another review or grouping.</summary>
     private int IndexOf(ReviewRow row) => rowIndex.TryGetValue(row, out int i) ? i : -1;
 
     private static int IndexByReference(IReadOnlyList<ReviewRow> rows, ReviewRow row)
@@ -110,7 +165,11 @@ public sealed class PanelState
     /// <summary>The key a row is focused by.</summary>
     public string? KeyOf(ReviewRow row) => IndexOf(row) is int i and >= 0 ? keys[i] : null;
 
-    public int Total => Review?.Rows.Count ?? 0;
+    /// <summary>The row a child row is under; null for a top-level row.</summary>
+    public ReviewRow? ParentOf(ReviewRow row) => parents.GetValueOrDefault(row);
+
+    /// <summary>The top-level rows of the current grouping.</summary>
+    public int Total => Review?.RowsOf(grouping).Count ?? 0;
 
     /// <summary>The chips switched off.</summary>
     public IReadOnlyCollection<RowFilter> Hidden => hidden;
@@ -118,31 +177,42 @@ public sealed class PanelState
     /// <summary>The focused row's key, for the .gh file.</summary>
     public string? FocusKey => focus;
 
-    /// <summary>Restores saved state, replacing whatever was there; the next <see cref="Attach"/> drops a focus that no longer applies.</summary>
-    public void Restore(IEnumerable<RowFilter> savedHidden, ReviewTab savedTab, string? focusKey)
+    /// <summary>
+    /// Restores saved state, replacing whatever was there; the next <see cref="Attach"/> drops a focus that no longer
+    /// applies. Collapse, expansion and isolation are not saved: they start afresh.
+    /// </summary>
+    public void Restore(IEnumerable<RowFilter> savedHidden, ReviewTab savedTab, string? focusKey,
+        ObjectGrouping savedGrouping = ObjectGrouping.ByChange, bool savedUnchanged = false)
     {
         hidden.Clear();
         hidden.UnionWith(savedHidden);
         Tab = savedTab;
+        grouping = savedGrouping;
+        showUnchanged = savedUnchanged;
         focus = string.IsNullOrEmpty(focusKey) ? null : focusKey;
+        isolated = null;
+        collapsed.Clear();
+        expanded.Clear();
         Revision++;
-        if (Review is { } review) Attach(review);
+        Index();
     }
 
-    /// <summary>The chip a row belongs to by what it is: a pairing to review is a modified row, a table event an event.</summary>
-    public static RowFilter KindOf(ReviewRow row) => row.Filter ?? row.Status switch
+    /// <summary>
+    /// The chip a row belongs to by what it is: a Model row is the Model chip's (<see cref="RowFilter.Events"/>), a pairing
+    /// to review a modified row; a tally's rows say theirs.
+    /// </summary>
+    public static RowFilter KindOf(ReviewRow row) => row.Filter ?? (row.Section == ReviewSection.Model ? RowFilter.Events : row.Status switch
     {
         ReviewStatus.Added => RowFilter.Added,
         ReviewStatus.Removed => RowFilter.Removed,
         ReviewStatus.Event => RowFilter.Events,
         _ => RowFilter.Modified,
-    };
+    });
 
-    /// <summary>The rows each chip counts: every row of that kind, or every row that needs a look.</summary>
-    public int Count(RowFilter filter) => Review?.Rows.Count(r => Is(r, filter)) ?? 0;
+    /// <summary>The top-level rows each chip counts, in the current grouping: every row of that kind, or every row that needs a look.</summary>
+    public int Count(RowFilter filter) => Review?.RowsOf(grouping).Count(r => Is(r, filter)) ?? 0;
 
-    private static bool Is(ReviewRow row, RowFilter filter) =>
-        filter == RowFilter.NeedsLook ? row.Group == ReviewGroupKind.NeedsLook : KindOf(row) == filter;
+    private static bool Is(ReviewRow row, RowFilter filter) => filter == RowFilter.NeedsLook ? row.NeedsLook : KindOf(row) == filter;
 
     public bool IsHidden(RowFilter filter) => hidden.Contains(filter);
 
@@ -152,15 +222,84 @@ public sealed class PanelState
         Revision++;
     }
 
-    /// <summary>Whether the chips let a row through: its kind is on, and, if it needs a look, Needs a look is on.</summary>
-    public bool IsVisible(ReviewRow row) =>
-        !hidden.Contains(KindOf(row)) && !(row.Group == ReviewGroupKind.NeedsLook && hidden.Contains(RowFilter.NeedsLook));
+    /// <summary>
+    /// Whether the chips let a row through: its kind is on, and, if it needs a look, Needs a look is on. A child row goes
+    /// with the row it is under.
+    /// </summary>
+    public bool IsVisible(ReviewRow row)
+    {
+        if (ParentOf(row) is { } parent) row = parent;
+        return !hidden.Contains(KindOf(row)) && !(row.NeedsLook && hidden.Contains(RowFilter.NeedsLook));
+    }
 
-    /// <summary>The rows the chips let through, in the review's order: what the Changes output passes on.</summary>
+    /// <summary>
+    /// The rows the chips let through, by change, in the review's order: what the Changes output passes on, whatever the
+    /// grouping and the collapsed sections.
+    /// </summary>
     public IReadOnlyList<ReviewRow> Visible => Review is { } r ? [.. r.Rows.Where(IsVisible)] : [];
 
-    /// <summary>The focused row, if it is still in the review. It may be hidden by a chip: it stays focused.</summary>
-    public ReviewRow? Focused => focus is not null && index.TryGetValue(focus, out int i) && Review is { } r ? r.Rows[i] : null;
+    // ---- Collapsed sections and sub-groups, expanded rows. ----
+
+    /// <summary>The key a section collapses by.</summary>
+    public static string KeyOf(ReviewSection section) => section.ToString();
+
+    /// <summary>The key a sub-group collapses by.</summary>
+    public static string KeyOf(ReviewGroup group) => $"{group.Section}:{group.Kind}";
+
+    public bool IsCollapsed(string key) => collapsed.Contains(key);
+
+    /// <summary>Collapses or expands a section (<see cref="KeyOf(ReviewSection)"/>) or a sub-group (<see cref="KeyOf(ReviewGroup)"/>).</summary>
+    public void ToggleCollapsed(string key)
+    {
+        if (!collapsed.Remove(key)) collapsed.Add(key);
+        Revision++;
+    }
+
+    /// <summary>A row with children shows them.</summary>
+    public bool IsExpanded(ReviewRow row) => KeyOf(row) is { } key && expanded.Contains(key);
+
+    public void ToggleExpanded(ReviewRow row)
+    {
+        if (row.Children.Count == 0 || KeyOf(row) is not { } key) return;
+        if (!expanded.Remove(key)) expanded.Add(key);
+        Revision++;
+    }
+
+    /// <summary>
+    /// The rows the list shows, in order: in each section and sub-group not collapsed, the rows the chips let through,
+    /// each followed by its children when it is expanded. ▲ ▼ walk them.
+    /// </summary>
+    public IReadOnlyList<ReviewRow> Shown
+    {
+        get
+        {
+            var shown = new List<ReviewRow>();
+            if (Review is not { } review) return shown;
+            foreach (var g in review.GroupsOf(grouping))
+            {
+                if (collapsed.Contains(KeyOf(g.Section)) || collapsed.Contains(KeyOf(g))) continue;
+                foreach (var row in g.Rows.Where(IsVisible))
+                {
+                    shown.Add(row);
+                    if (IsExpanded(row)) shown.AddRange(row.Children);
+                }
+            }
+            return shown;
+        }
+    }
+
+    /// <summary>
+    /// The rows the viewport draws: the top-level rows in sections and sub-groups not collapsed that the chips let
+    /// through (a row's children are among its own objects).
+    /// </summary>
+    public IReadOnlyList<ReviewRow> Drawn => Review is not { } review ? [] : [.. review.GroupsOf(grouping)
+        .Where(g => !collapsed.Contains(KeyOf(g.Section)) && !collapsed.Contains(KeyOf(g)))
+        .SelectMany(g => g.Rows.Where(IsVisible))];
+
+    // ---- Focus and isolation. ----
+
+    /// <summary>The focused row, if it is still in the review. It may be hidden by a chip or a collapse: it stays focused.</summary>
+    public ReviewRow? Focused => focus is not null && index.TryGetValue(focus, out int i) && Review is not null ? rows[i] : null;
 
     public void Focus(ReviewRow? row)
     {
@@ -168,30 +307,50 @@ public sealed class PanelState
         Revision++;
     }
 
+    /// <summary>The isolated row: drawn bold, everything else faded. Transient, never saved.</summary>
+    public ReviewRow? Isolated => isolated is not null && index.TryGetValue(isolated, out int i) && Review is not null ? rows[i] : null;
+
     /// <summary>
-    /// ▲ and ▼: the previous or next visible row. With nothing focused, ▼ goes to the first row and ▲ to the last;
-    /// a focus hidden by a chip moves to the nearest visible row in that direction.
+    /// Isolates a row (a double-click), and focuses it; the isolated row again, or null, exits isolation (a second
+    /// double-click, Esc).
+    /// </summary>
+    public void Isolate(ReviewRow? row)
+    {
+        if (row is null || ReferenceEquals(row, Isolated)) isolated = null;
+        else
+        {
+            isolated = KeyOf(row);
+            focus = isolated;
+        }
+        Revision++;
+    }
+
+    /// <summary>
+    /// ▲ and ▼: the previous or next row the list shows (children of expanded rows included). With nothing focused, ▼
+    /// goes to the first row and ▲ to the last; a focus hidden by a chip or a collapse moves to the nearest shown row in
+    /// that direction. While a row is isolated, the isolation moves with the focus.
     /// </summary>
     public ReviewRow? Move(int delta)
     {
-        var visible = Visible;
-        if (visible.Count == 0) return Focused;
+        var shown = Shown;
+        if (shown.Count == 0) return Focused;
         ReviewRow next;
-        if (Focused is not { } current) next = delta > 0 ? visible[0] : visible[^1];
+        if (Focused is not { } current) next = delta > 0 ? shown[0] : shown[^1];
         else
         {
-            int at = IndexByReference(visible, current);
-            if (at >= 0) next = visible[Math.Clamp(at + Math.Sign(delta), 0, visible.Count - 1)];
+            int at = IndexByReference(shown, current);
+            if (at >= 0) next = shown[Math.Clamp(at + Math.Sign(delta), 0, shown.Count - 1)];
             else
             {
-                // Hidden: the nearest visible row after (or before) it in the review's order.
+                // Hidden: the nearest shown row after (or before) it in the review's order.
                 int position = IndexOf(current);
                 next = delta > 0
-                    ? visible.FirstOrDefault(r => IndexOf(r) > position) ?? visible[^1]
-                    : visible.LastOrDefault(r => IndexOf(r) < position) ?? visible[0];
+                    ? shown.FirstOrDefault(r => IndexOf(r) > position) ?? shown[^1]
+                    : shown.LastOrDefault(r => IndexOf(r) < position) ?? shown[0];
             }
         }
         Focus(next);
+        if (isolated is not null) isolated = focus;
         return next;
     }
 
@@ -233,7 +392,7 @@ public sealed class PanelState
         }
     }
 
-    /// <summary>The footer's and the summary card's count line: "7 changes · 2 need a look"; a tally's chips.</summary>
+    /// <summary>The footer's and the summary card's count line, in the current grouping: "7 changes · 2 need a look"; a tally's chips.</summary>
     public string Counts => Review?.TallyResult is { } t
         ? $"{Describe.Count(t.Accounted)} accounted · {Describe.Count(t.Missing.Count)} missing · {Describe.Count(t.Doubled.Count)} in two parts · {Describe.Count(t.Extra.Count)} extra"
             + (t.Changed.Count > 0 ? $" · {Describe.Count(t.Changed.Count)} changed" : "")

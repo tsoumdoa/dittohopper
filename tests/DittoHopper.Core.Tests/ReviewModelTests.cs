@@ -51,29 +51,34 @@ public class ReviewModelTests
     private static readonly DiffSettings Scoped = new() { ScopeGlob = "Facade::*" };
 
     [Fact]
-    public void ChangesAreGroupedNeedsALookThenTableEventsThenInScope()
+    public void ChangesAreInModelThenObjectsWithRowsThatNeedALookFirstInTheirSubGroup()
     {
         var review = Build(Scoped);
 
-        Assert.Equal([ReviewGroupKind.NeedsLook, ReviewGroupKind.TableEvents, ReviewGroupKind.InScope], review.Groups.Select(g => g.Kind));
-        Assert.Equal(["Needs a look", "Table events", "In scope · Facade::*"], review.Groups.Select(g => g.Label));
-        Assert.Equal(["C-08", "Grid-C"], review.Groups[0].Rows.Select(r => r.Name).Order());
-        var colour = Assert.Single(review.Groups[1].Rows);
+        // Model: the layer table's event. Objects: what changed the objects themselves, then their attributes.
+        Assert.Equal([ReviewGroupKind.Layers, ReviewGroupKind.Geometry, ReviewGroupKind.Attributes], review.Groups.Select(g => g.Kind));
+        Assert.Equal([ReviewSection.Model, ReviewSection.Objects, ReviewSection.Objects], review.Groups.Select(g => g.Section));
+        Assert.Equal(["Layers", "Geometry", "Attributes"], review.Groups.Select(g => g.Label));
+        var colour = Assert.Single(review.Groups[0].Rows);
         Assert.Equal(ReviewStatus.Event, colour.Status);
         Assert.Equal("Facade::Panels", colour.Name);
-        Assert.Equal(["FP-N06", "FP-N06a", "FP-S04b"], review.Groups[2].Rows.Select(r => r.Name).Order());
-        // J and K walk the groups in display order.
+        // Needs a look is no group of its own: a flagged row sorts first in its sub-group.
+        Assert.Equal(["C-08", "FP-N06", "FP-N06a"], review.Groups[1].Rows.Select(r => r.Name).Order());
+        Assert.Equal("C-08", review.Groups[1].Rows[0].Name);
+        Assert.Equal(["FP-S04b", "Grid-C"], review.Groups[2].Rows.Select(r => r.Name).Order());
+        Assert.Equal("Grid-C", review.Groups[2].Rows[0].Name);
+        Assert.Equal(["C-08", "Grid-C"], review.Rows.Where(r => r.NeedsLook).Select(r => r.Name).Order());
         Assert.Equal(review.Groups.SelectMany(g => g.Rows), review.Rows);
     }
 
     [Fact]
-    public void WithoutAScopeTheLastGroupIsChangesAndOnlyDetectorsFlag()
+    public void WithoutAScopeOnlyDetectorsFlag()
     {
         var review = Build();
 
-        Assert.Equal(["Needs a look", "Table events", "Changes"], review.Groups.Select(g => g.Label));
+        Assert.Equal(["Layers", "Geometry", "Attributes"], review.Groups.Select(g => g.Label));
         // Only the detectors flag now: Default layer and the tiny nudge.
-        var look = review.Groups[0].Rows.ToDictionary(r => r.Name);
+        var look = review.Rows.Where(r => r.NeedsLook).ToDictionary(r => r.Name);
         Assert.Equal(["Default layer"], look["Grid-C"].Flags);
         Assert.Equal(["Tiny nudge"], look["C-08"].Flags);
         Assert.StartsWith("6 of 10 objects are identical.", review.Sentence);
@@ -103,7 +108,7 @@ public class ReviewModelTests
         Assert.Equal("Facade::Panels", removed.Layer);
         Assert.Equal("—", removed.Badge);
         Assert.Equal("1 object added", review.Rows.Single(r => r.Status == ReviewStatus.Added).Description);
-        Assert.Equal("layer table", review.Rows.Single(r => r.Status == ReviewStatus.Event).Layer);
+        Assert.Equal("3 ByLayer objects", review.Rows.Single(r => r.Status == ReviewStatus.Event).Layer);
     }
 
     [Fact]
@@ -127,7 +132,7 @@ public class ReviewModelTests
         Assert.Equal("Modified", card.Status);
         Assert.Equal("Grid-C", card.Title);
         Assert.Equal("key", card.Badge);
-        Assert.Equal("Needs a look · 1 object", card.Meta);
+        Assert.Equal("Attributes · 1 object", card.Meta);
         Assert.Equal([new CardChange("layer", "Grid", "Default")], card.Changed);
         Assert.Equal([Detectors.Describe(Detectors.DefaultLayer), Detectors.Describe(Detectors.OutsideScope)], card.Why);
         Assert.Equal(Compared.Where(p => p != "layer"), card.Unchanged);
@@ -154,8 +159,8 @@ public class ReviewModelTests
         var colour = review.Rows.Single(r => r.Status == ReviewStatus.Event);
         var card = review.Card(colour);
 
-        Assert.Equal("Table event", card.Status);
-        Assert.Equal("Table events · 3 ByLayer objects", card.Meta);
+        Assert.Equal("Model", card.Status);
+        Assert.Equal("Layers · 3 ByLayer objects", card.Meta);
         var change = Assert.Single(card.Changed);
         Assert.Equal("layer color", change.Property);
         Assert.NotEqual(change.From, change.To);
@@ -214,7 +219,8 @@ public class ReviewModelTests
         // Its shape changed too, so the row is a modification; the badge still says the pairing is uncertain.
         var row = Assert.Single(review.Rows);
         Assert.Equal(ReviewStatus.Modified, row.Status);
-        Assert.Equal(ReviewGroupKind.NeedsLook, row.Group);
+        Assert.True(row.NeedsLook);
+        Assert.Equal(ReviewGroupKind.Geometry, row.Group);
         Assert.Matches(@"^fuzzy 0\.\d\d · needs review$", row.Badge);
         Assert.Equal(["Fuzzy match"], row.Flags);
         Assert.Equal(row.Badge, review.Card(row).Badge);

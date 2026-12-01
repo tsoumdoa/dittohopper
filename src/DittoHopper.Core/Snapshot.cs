@@ -16,6 +16,12 @@ public sealed record ModelSnapshot
 
     /// <summary>The layer that was current when the snapshot was taken; null when unknown (a .3dm file doesn't say).</summary>
     public Guid? CurrentLayerId { get; init; }
+
+    /// <summary>Document user text (Rhino's document strings), by key. Diffed key by key, under the Document table.</summary>
+    public IReadOnlyDictionary<string, string> DocumentText { get; init; } = new Dictionary<string, string>();
+
+    /// <summary>The model's notes; null or empty when it has none. Diffed as text, under the Document table.</summary>
+    public string? Notes { get; init; }
 }
 
 /// <summary>Where a snapshot came from and how its coordinates were hashed.</summary>

@@ -326,3 +326,33 @@
     members sit on) becomes one layer per part, so a diff of the merge against the original shows block content
     changes for the definitions on the later copy (a tally passes); a tally can't confirm text and hatches scaled from
     other units (the geometry ladder doesn't measure them): they show as changed.
+- Review hierarchy, version 0.3.0-beta.3: **Model Diff's panel keeps model changes apart from object changes, and
+  isolates a row in the viewport** (the owner's requests after trying 0.3.0-beta.2; docs/mocks/v3-review-hierarchy.html).
+  - The Changes tab has two collapsible sections. **Model**: layer, block, material, linetype and group changes and the
+    document, in sub-groups (only those with rows). **Objects**: *Geometry* (added, removed, placement, shape, block
+    swap, fuzzy pairing) and *Attributes* (layer, name, colour, material, linetype, print width, display order, user
+    text, groups). "Needs a look" is no longer a group: flagged rows sort first in their sub-group with their flag tags;
+    the Needs a look chip still filters them and the verdict still says "N need a look". The Events chip is now
+    **Model** and hides the Model section. A tally keeps its own groups under Objects and its table events under Model.
+  - **By change / By object** in the Objects header (saved): one row per change set, or one row per object with its
+    changes joined (under Geometry if any of them is one, else *Attributes only*). By change, user text is one row per
+    key ("User text · status", changed on 5 objects) that expands to a child row per value change, each focusable and
+    isolatable. An edited block definition is one Model row that expands to its instances; an instance whose only
+    difference comes through that definition is no longer listed under Objects.
+  - **Isolate**: double-click a row (or the card's Isolate) to draw it bold and fade everything else; double-click again
+    or press Esc to exit. Zoom moves to the card's **Zoom (Z)** button and the Z key. Keys act after a click in the
+    panel, until a click elsewhere on the canvas.
+  - **Viewport**: Model Diff's preview now draws every row the chips and the sections let through, in the status
+    colours (removed objects as their red ghost), the focused or isolated row bold with A's dashed ghost. The drawing is
+    built once per change of what is shown, never per frame. The dashed **Unchanged** chip is a toggle (off by default,
+    saved): it draws the unchanged objects in slate as context, faded while isolating.
+  - **Document user text and notes** are read from files, Models and the live document and diffed (a known gap: Model
+    Diff didn't report them): user text key by key, the notes as text with a line diff in the card, under Model ›
+    Document. They never fail a gate.
+  - **Layer visibility and lock** are tagged *ignorable* and never fail a gate; `visibility` and `lock` join Diff
+    Settings' Ignore (compared by default). The golden results gain the two toggles.
+  - Saved state: Model Diff's format 4 adds the grouping and the Unchanged chip, Write Model's format 2 the grouping;
+    older formats read as By change with the chip off. Collapsed sections, expanded rows and isolation aren't saved.
+  - Unchanged: Diff Preview, Compact, matching and comparing. Limits: objects' own visibility and lock aren't compared;
+    named views, styles and material contents are out of scope for the document; Write Model has no preview, so a
+    double-click there focuses and zooms as before.

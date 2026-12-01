@@ -77,8 +77,10 @@ public sealed class ModelDiffPanelTests(RhinoHost host, ITestOutputHelper output
         Assert.Equal("Walls", ((ResultGoo)d.DiffOutput).Value.Result.Settings.ScopeText);
         Assert.Same(d.Diff.Run, ((ResultGoo)d.DiffOutput).Value);
         Assert.Equal(true, d.Pass); // Structure::Slabs: nothing on it changed
-        Assert.Equal(["Needs a look", "In scope · Walls"], review.Groups.Select(g => g.Label));
-        Assert.Equal("C-01", Assert.Single(review.Groups[0].Rows).Name);
+        // Every change is to an object: the Objects section only, the flagged row first.
+        Assert.All(review.Groups, g => Assert.Equal(ReviewSection.Objects, g.Section));
+        Assert.Equal("C-01", review.Groups[0].Rows[0].Name);
+        Assert.Equal("C-01", Assert.Single(review.Rows, r => r.NeedsLook).Name);
 
         // Every chip on: Changes passes on every visible row, which is every row.
         Assert.Same(d.Diff.Run, d.Changes);
@@ -333,8 +335,7 @@ public sealed class ModelDiffPanelTests(RhinoHost host, ITestOutputHelper output
         GH_CanvasMouseEvent Click(PointF p) => new(System.Drawing.Point.Round(p), p, MouseButtons.Left, 1, 0);
         PointF Centre(RectangleF r) => new(r.X + r.Width / 2, r.Y + r.Height / 2);
         var nudge = d.Row("C-01");
-        int index = d.Diff.Review.Rows.ToList().IndexOf(nudge);
-        var row = at1.Single(h => h.Part == ReviewPanel.Part.Row && h.Index == index);
+        var row = at1.Single(h => h.Part == ReviewPanel.Part.Row && ReferenceEquals(h.Row, nudge));
         Assert.Equal(body.Left, row.Rect.Left, 1); // the whole row is the row: nothing else at its left edge
         Assert.Equal(ReviewPanel.Part.Row, attributes.Panel.HitAt(new PointF(row.Rect.X + 12, row.Rect.Y + 8)).Part);
         Assert.Equal(GH_ObjectResponse.Handled, attributes.RespondToMouseDown(canvas, Click(new PointF(row.Rect.X + 12, row.Rect.Y + 8))));

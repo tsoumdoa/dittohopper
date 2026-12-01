@@ -840,6 +840,32 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
         global::Grasshopper.Instances.InvalidateCanvas();
     }
 
+    public void SetGrouping(ObjectGrouping grouping)
+    {
+        State.Grouping = grouping;
+        global::Grasshopper.Instances.InvalidateCanvas();
+    }
+
+    public void ToggleSection(string key)
+    {
+        State.ToggleCollapsed(key);
+        global::Grasshopper.Instances.InvalidateCanvas();
+    }
+
+    public void ToggleChildren(ReviewRow row)
+    {
+        State.ToggleExpanded(row);
+        global::Grasshopper.Instances.InvalidateCanvas();
+    }
+
+    /// <summary>Write Model has no preview to isolate in: a double-click focuses the row and zooms to it, as before.</summary>
+    public void Isolate(ReviewRow? row)
+    {
+        if (row is null) return;
+        Focus(row);
+        ZoomToFocus();
+    }
+
     public bool ZoomToFocus()
     {
         var doc = SnapshotSource.OpenDocument(this);
@@ -919,10 +945,10 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
         base.DocumentContextChanged(document, context);
     }
 
-    // ---- Saved with the .gh file: size, chips, tab, focus and the expanded file. ----
+    // ---- Saved with the .gh file: size, chips, tab, focus, By change / By object (format 2) and the expanded file. ----
 
     private const string Chunk = "DittoWrite";
-    public const int SavedVersion = 1;
+    public const int SavedVersion = 2;
 
     public override bool Write(GH_IWriter writer)
     {
@@ -934,6 +960,7 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
         chunk.SetString("Hidden", string.Join(",", State.Hidden.Order()));
         if (State.FocusKey is { } focus) chunk.SetString("Focus", focus);
         if (expandedPath is not null) chunk.SetString("Expanded", expandedPath);
+        chunk.SetInt32("Grouping", (int)State.Grouping);
         return base.Write(writer);
     }
 
@@ -942,7 +969,7 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
         var found = reader.FindChunk(Chunk);
         var saved = SavedState.Read(found);
         PanelSize = found is null ? DefaultSize : saved.Size;
-        State.Restore(saved.Hidden, saved.Tab, saved.Focus);
+        State.Restore(saved.Hidden, saved.Tab, saved.Focus, saved.Grouping);
         try
         {
             var items = found?.Items ?? [];

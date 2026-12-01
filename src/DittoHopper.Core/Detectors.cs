@@ -181,13 +181,14 @@ internal sealed class Flagger
 
     /// <summary>
     /// Flags table events outside the declared scope: a layer event when any layer it touches, in A or B, misses the
-    /// glob; a block event when any layer of its affected top-level instances does.
+    /// glob; a block event when any layer of its affected top-level instances does. A layer shown, hidden, locked or unlocked
+    /// is ignorable (<see cref="Gate.Ignorable"/>), so it is never flagged: it never needs a look, as it never fails a gate.
     /// </summary>
     public List<TableEvent> ForEvents(IEnumerable<TableEvent> events) => [.. events.Select(e =>
     {
         bool outside = e.Table switch
         {
-            TableKind.Layer => (e.A is Guid a && OutsideA(a)) || (e.B is Guid b && OutsideB(b)) || e.Shares.Any(x => OutsideB(x.B)),
+            TableKind.Layer when !Gate.Ignorable(e) => (e.A is Guid a && OutsideA(a)) || (e.B is Guid b && OutsideB(b)) || e.Shares.Any(x => OutsideB(x.B)),
             TableKind.Block => LayerRows.InstanceLayers(ctx, e) is var (la, lb) && (la.Any(OutsideA) || lb.Any(OutsideB)),
             _ => false,
         };

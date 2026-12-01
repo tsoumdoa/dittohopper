@@ -39,7 +39,9 @@
       "linetype": true,
       "printWidth": false,
       "name": true,
-      "userText": true
+      "userText": true,
+      "visibility": true,
+      "lock": true
     }
   },
   "tableMatches": [],

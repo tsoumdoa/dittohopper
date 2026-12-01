@@ -3,8 +3,17 @@ namespace DittoHopper.Core;
 /// <summary>What a review row is about, and so the colour it is drawn in.</summary>
 public enum ReviewStatus { Modified, Added, Removed, Event, Pairing }
 
-/// <summary>The Changes tab's groups, in display order; a tally's are Missing, Doubled, Extra, Changed, then table events.</summary>
-public enum ReviewGroupKind { NeedsLook, TableEvents, InScope, Changes, Missing, Doubled, Extra, Changed, Ambiguous }
+/// <summary>The Changes tab's two sections: the model's tables and document, then its objects.</summary>
+public enum ReviewSection { Model, Objects }
+
+/// <summary>How the Objects section lists its rows: one per change set, or one per object with its changes joined.</summary>
+public enum ObjectGrouping { ByChange, ByObject }
+
+/// <summary>
+/// The sub-groups of the Changes tab, in display order. Model: one per table, then the document. Objects: Geometry and
+/// Attributes (By object: Geometry and Attributes only); a tally's Missing, Doubled, Extra, Changed and Ambiguous.
+/// </summary>
+public enum ReviewGroupKind { Layers, Blocks, Materials, Linetypes, Groups, Document, Geometry, Attributes, AttributesOnly, Missing, Doubled, Extra, Changed, Ambiguous }
 
 public enum ChipKind { NeedsLook, Modified, Added, Removed, Events, Unchanged, Missing, Doubled, Extra, Changed, Accounted, Ambiguous }
 
@@ -12,14 +21,36 @@ public enum ChipKind { NeedsLook, Modified, Added, Removed, Events, Unchanged, M
 public sealed record ReviewChip(ChipKind Kind, int Count, string Text);
 
 /// <summary>
-/// One row of the Changes tab: a change set or a table event. Objects are the pairs to focus, zoom to and select: a
-/// set's own objects; for a table event, the objects it changed (through the layer, block, material or linetype they
-/// use, or as the root cause of their own change).
+/// One row of the Changes tab: a change set or a table event; a user-text key or the document's user text (several);
+/// one object with all its changes (By object); or a child row (a value of a user-text key, an instance of an edited
+/// block). Objects are the pairs to focus, isolate, zoom to and select: a set's own objects; for a table event, the
+/// objects it changed (through the layer, block, material or linetype they use, or as the root cause of their own change).
 /// </summary>
 public sealed record ReviewRow
 {
     public required string Id { get; init; }
     public required ReviewGroupKind Group { get; init; }
+
+    /// <summary>Model or Objects, from the sub-group.</summary>
+    public ReviewSection Section => Review.SectionOf(Group);
+
+    /// <summary>Not yet intended, and flagged: sorted first in its sub-group, and what the Needs a look chip hides.</summary>
+    public bool NeedsLook { get; init; }
+
+    /// <summary>A layer shown, hidden, locked or unlocked: listed, but never failing a gate (<see cref="Core.Gate.Ignorable"/>).</summary>
+    public bool Ignorable { get; init; }
+
+    /// <summary>Rows under this one, shown when it is expanded: a user-text key's value changes, an edited block's instances.</summary>
+    public IReadOnlyList<ReviewRow> Children { get; init; } = [];
+
+    /// <summary>What the row is focused by, when its <see cref="Set"/> or <see cref="Event"/> doesn't say (<see cref="PanelState.Identity"/>).</summary>
+    public string? Key { get; init; }
+
+    /// <summary>Every change set the row stands for: its own set; a key's or an object's sets; the instance changes an edited block causes.</summary>
+    public IReadOnlyList<ChangeSet> Sets { get; init; } = [];
+
+    /// <summary>Every table event the row stands for: its event; the document's user-text keys.</summary>
+    public IReadOnlyList<TableEvent> Events { get; init; } = [];
     public required ReviewStatus Status { get; init; }
     /// <summary>The object's name, a few names, "212 objects", or the table entry's label.</summary>
     public required string Name { get; init; }
@@ -45,7 +76,10 @@ public sealed record ReviewRow
     public ReviewCard? Card { get; init; }
 }
 
-public sealed record ReviewGroup(ReviewGroupKind Kind, string Label, IReadOnlyList<ReviewRow> Rows);
+public sealed record ReviewGroup(ReviewGroupKind Kind, string Label, IReadOnlyList<ReviewRow> Rows)
+{
+    public ReviewSection Section => Review.SectionOf(Kind);
+}
 
 /// <summary>
 /// One line of an object card: a property, from → to (null is "none" or "not there"), or, when the change has no two
@@ -65,7 +99,11 @@ public sealed record CardChange(string Property, string? From, string? To)
 /// </summary>
 public sealed record ReviewCard(
     string Status, string Title, string Badge, string Meta,
-    IReadOnlyList<CardChange> Changed, IReadOnlyList<string> Why, IReadOnlyList<string> Unchanged);
+    IReadOnlyList<CardChange> Changed, IReadOnlyList<string> Why, IReadOnlyList<string> Unchanged)
+{
+    /// <summary>The notes' changed lines ("- old", "+ new"), at most <see cref="Review.DiffLines"/> of them.</summary>
+    public IReadOnlyList<DiffLine> Diff { get; init; } = [];
+}
 
 /// <summary>
 /// One A layer on the Unchanged tab: of its <see cref="Objects"/>, how many came through identical, how many of those
@@ -74,10 +112,10 @@ public sealed record ReviewCard(
 public sealed record UnchangedLayer(string Path, int Identical, int Objects, int ThroughTables, string Names);
 
 /// <summary>
-/// The one presentation of a diff that Model Diff's panel and the Grasshopper text share: the summary,
-/// the count chips, the Changes tab's groups and rows, each row's object card, the Unchanged tab and an optional gate.
-/// Plain data, built once per result; every text comes from <see cref="Describe"/>, <see cref="DiffSummary"/> and
-/// <see cref="Detectors"/>.
+/// The one presentation of a diff that Model Diff's panel and the Grasshopper text share: the summary, the count chips,
+/// the Changes tab's two sections (Model: the tables and the document; Objects: Geometry and Attributes, by change or by
+/// object), each row's card, the Unchanged tab and an optional gate. Plain data, built once per result; every text comes
+/// from <see cref="Describe"/>, <see cref="DiffSummary"/> and <see cref="Detectors"/>.
 /// </summary>
 public sealed class Review
 {
@@ -85,6 +123,8 @@ public sealed class Review
     public const int Names = 3;
     /// <summary>Most lines in a card's <c>Changed</c> list.</summary>
     public const int CardChanges = 12;
+    /// <summary>Most changed lines a notes card shows.</summary>
+    public const int DiffLines = 12;
 
     private Review(DiffIndex run) => Run = run;
 
@@ -93,9 +133,33 @@ public sealed class Review
     public string Header { get; private init; } = "";
     public string Sentence { get; private init; } = "";
     public IReadOnlyList<ReviewChip> Chips { get; private init; } = [];
-    public IReadOnlyList<ReviewGroup> Groups { get; private init; } = [];
-    /// <summary>Every row in group order: the order J and K walk.</summary>
-    public IReadOnlyList<ReviewRow> Rows { get; private init; } = [];
+
+    /// <summary>The Model section's sub-groups: one per table with events, then the document.</summary>
+    public IReadOnlyList<ReviewGroup> ModelGroups { get; private init; } = [];
+
+    private IReadOnlyList<ReviewGroup> byChange = [], byObject = [];
+    private IReadOnlyList<ReviewRow>? rowsByChange, rowsByObject;
+
+    /// <summary>The Objects section's sub-groups, by change (Geometry, Attributes) or by object (Geometry, Attributes only).</summary>
+    public IReadOnlyList<ReviewGroup> ObjectGroups(ObjectGrouping grouping) => grouping == ObjectGrouping.ByObject ? byObject : byChange;
+
+    /// <summary>Every sub-group in display order: Model's, then Objects' in <paramref name="grouping"/>.</summary>
+    public IReadOnlyList<ReviewGroup> GroupsOf(ObjectGrouping grouping) => [.. ModelGroups, .. ObjectGroups(grouping)];
+
+    /// <summary>The sub-groups by change.</summary>
+    public IReadOnlyList<ReviewGroup> Groups => GroupsOf(ObjectGrouping.ByChange);
+
+    /// <summary>Every top-level row in display order (children are under their rows), in <paramref name="grouping"/>.</summary>
+    public IReadOnlyList<ReviewRow> RowsOf(ObjectGrouping grouping) => grouping == ObjectGrouping.ByObject
+        ? rowsByObject ??= [.. GroupsOf(grouping).SelectMany(g => g.Rows)]
+        : rowsByChange ??= [.. GroupsOf(grouping).SelectMany(g => g.Rows)];
+
+    /// <summary>Every top-level row by change: what Changes passes on (through the chips).</summary>
+    public IReadOnlyList<ReviewRow> Rows => RowsOf(ObjectGrouping.ByChange);
+
+    /// <summary>The By change / By object switch applies: a diff's; a tally has one grouping.</summary>
+    public bool Groupable => TallyResult is null;
+
     /// <summary>The Unchanged tab's opening line: what was checked and found identical.</summary>
     public string UnchangedSummary { get; private init; } = "";
     public IReadOnlyList<UnchangedLayer> Unchanged { get; private init; } = [];
@@ -105,7 +169,7 @@ public sealed class Review
     /// <summary>The tally this review presents (<see cref="Tally"/>), or null for a diff.</summary>
     public TallyResult? TallyResult { get; private init; }
 
-    /// <summary>The chips, in order: a diff's (needs a look, modified, added, removed, events) or a tally's.</summary>
+    /// <summary>The chips, in order: a diff's (needs a look, modified, added, removed, model) or a tally's.</summary>
     public IReadOnlyList<RowFilter> Filters { get; private init; } = DiffFilters;
 
     public static readonly IReadOnlyList<RowFilter> DiffFilters = [RowFilter.NeedsLook, RowFilter.Modified, RowFilter.Added, RowFilter.Removed, RowFilter.Events];
@@ -121,6 +185,9 @@ public sealed class Review
     public string Strip =>
         string.Join(" · ", Chips.Select(c => c.Text)) + (Gate is { } g ? $" · Gate {g.Layers} {(g.Pass ? "passes" : "fails")}" : "");
 
+    /// <summary>Model for the tables and the document, Objects for the rest.</summary>
+    public static ReviewSection SectionOf(ReviewGroupKind kind) => kind <= ReviewGroupKind.Document ? ReviewSection.Model : ReviewSection.Objects;
+
     /// <summary>
     /// Builds the review of one diff. <paramref name="gate"/> is a QA gate (Model Diff's Gate): layer patterns, one
     /// per item; none means no gate (not the whole model, which every change would fail).
@@ -128,13 +195,32 @@ public sealed class Review
     public static Review Build(DiffIndex run, IEnumerable<string>? gate = null)
     {
         var r = run.Result;
-        var rows = new List<ReviewRow>();
-        foreach (var e in r.TableEvents) rows.Add(EventRow(run, e));
-        foreach (var s in r.ChangeSets) rows.Add(SetRow(run, s));
-        // Causes first, objects second: within a group, table events come before change sets (the sort is stable).
-        var groups = rows.GroupBy(x => x.Group).OrderBy(g => g.Key)
-            .Select(g => new ReviewGroup(g.Key, GroupLabel(r, g.Key), [.. g])).ToList();
-        int needs = groups.FirstOrDefault(g => g.Kind == ReviewGroupKind.NeedsLook)?.Rows.Count ?? 0;
+        // An instance whose only change comes through an edited definition (nested in its own) is listed under that
+        // definition's Model row, as its child, never under Objects.
+        var through = r.ChangeSets.Where(s => s.Change?.Property == PropertyKind.BlockContent && s.RootCauseEventId is not null).ToList();
+        var caused = through.GroupBy(s => s.RootCauseEventId!).ToDictionary(g => g.Key, g => (IReadOnlyList<ChangeSet>)[.. g], StringComparer.Ordinal);
+        var objectSets = r.ChangeSets.Except(through).ToList();
+
+        var model = new List<ReviewRow>();
+        foreach (var e in r.TableEvents.Where(e => !IsDocumentText(e)))
+            model.Add(EventRow(run, e, caused.GetValueOrDefault(e.Id) ?? []));
+        if (r.TableEvents.Where(IsDocumentText).ToList() is { Count: > 0 } text) model.Add(DocumentTextRow(text));
+
+        var byChange = new List<ReviewRow>();
+        var keys = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var s in objectSets)
+        {
+            // User text: one row per key, where its first set was, with a child per value change.
+            if (s.Change is { Property: PropertyKind.UserText, Key: { } key })
+            {
+                if (keys.Add(key)) byChange.Add(UserTextRow(run, key, [.. objectSets.Where(x => x.Change is { Property: PropertyKind.UserText } c && c.Key == key)]));
+            }
+            else byChange.Add(SetRow(run, s));
+        }
+
+        var modelGroups = Grouped(r, model);
+        var changeGroups = Grouped(r, byChange);
+        int needs = modelGroups.Concat(changeGroups).Sum(g => g.Rows.Count(x => x.NeedsLook));
         var patterns = new LayerPatterns(gate ?? []);
         return new Review(run)
         {
@@ -149,52 +235,117 @@ public sealed class Review
                 new(ChipKind.Events, r.TableEvents.Count, Describe.Plural(r.TableEvents.Count, "table event")),
                 new(ChipKind.Unchanged, r.UnchangedObjects, $"{Describe.Count(r.UnchangedObjects)} unchanged"),
             ],
-            Groups = groups,
-            Rows = [.. groups.SelectMany(g => g.Rows)],
+            ModelGroups = modelGroups,
+            byChange = changeGroups,
+            byObject = Grouped(r, ObjectRows(run, objectSets)),
             UnchangedSummary = UnchangedLine(run),
             Unchanged = UnchangedLayers(run),
             Gate = patterns.MatchesAll ? null : Core.Gate.Check(run, patterns),
         };
     }
 
+    private static bool IsDocumentText(TableEvent e) => e is { Table: TableKind.Document, Property: PropertyKind.UserText };
+
+    /// <summary>Rows into their sub-groups, in the sub-groups' order; within one, rows that need a look first (a stable sort).</summary>
+    private static List<ReviewGroup> Grouped(DiffResult r, IEnumerable<ReviewRow> rows) => [.. rows
+        .GroupBy(x => x.Group).OrderBy(g => g.Key)
+        .Select(g => new ReviewGroup(g.Key, GroupLabel(r, g.Key), [.. g.OrderByDescending(x => x.NeedsLook)]))];
+
     public static string GroupLabel(DiffResult r, ReviewGroupKind kind) => kind switch
     {
-        ReviewGroupKind.NeedsLook => "Needs a look",
-        ReviewGroupKind.TableEvents => "Table events",
-        ReviewGroupKind.InScope => $"In scope · {r.Settings.ScopeText}",
+        ReviewGroupKind.AttributesOnly => "Attributes only",
         ReviewGroupKind.Missing => "Missing: in no part",
         ReviewGroupKind.Doubled => "In two parts",
         ReviewGroupKind.Extra => "Extra: not in the whole",
-        ReviewGroupKind.Changed => "Changed",
         ReviewGroupKind.Ambiguous => "Ambiguous: the GUID and the geometry disagree",
-        _ => "Changes",
+        _ => kind.ToString(),
     };
 
-    private static bool HasScope(DiffResult r) => r.Settings.ScopeText is not null;
+    private static ReviewGroupKind GroupOf(TableKind table) => table switch
+    {
+        TableKind.Layer => ReviewGroupKind.Layers,
+        TableKind.Block => ReviewGroupKind.Blocks,
+        TableKind.Material => ReviewGroupKind.Materials,
+        TableKind.Linetype => ReviewGroupKind.Linetypes,
+        TableKind.Group => ReviewGroupKind.Groups,
+        _ => ReviewGroupKind.Document,
+    };
 
-    private static ReviewRow EventRow(DiffIndex run, TableEvent e)
+    /// <summary>
+    /// What changed the object itself: added, removed, placed, reshaped (text content included), swapped for another
+    /// block, a nested block edited, or paired by a fuzzy match. Everything else (layer, name, colour, material, linetype,
+    /// print width, display order, user text, groups) is an attribute.
+    /// </summary>
+    public static bool IsGeometry(ChangeSet s) => s.Kind != ChangeKind.Modified
+        || s.Change?.Property is null or PropertyKind.Transform or PropertyKind.Geometry or PropertyKind.Block or PropertyKind.BlockContent or PropertyKind.Pairing;
+
+    private static ReviewRow EventRow(DiffIndex run, TableEvent e, IReadOnlyList<ChangeSet> caused)
     {
         var objects = run.ObjectsOf(e);
-        string description = Describe.Event(e);
+        int count = e.AffectedObjects > 0 ? e.AffectedObjects : objects.Count;
+        // An edited definition lists its instances as children: the objects it changes, B's when they are there.
+        IReadOnlyList<ReviewRow> children = e is { Table: TableKind.Block, Property: PropertyKind.Content }
+            ? [.. objects.Select(p => InstanceRow(run, e, p)).OrderBy(x => x.Name, StringComparer.OrdinalIgnoreCase)]
+            : [];
         return new ReviewRow
         {
             Id = e.Id,
-            Group = e.NeedsLook ? ReviewGroupKind.NeedsLook : ReviewGroupKind.TableEvents,
+            Group = GroupOf(e.Table),
             Status = ReviewStatus.Event,
-            Name = e.Label,
-            Description = description,
-            Layer = e.Table.ToString().ToLowerInvariant() + " table",
+            Name = e is { Table: TableKind.Document, Property: PropertyKind.Notes } ? "Notes" : e.Label,
+            Description = Describe.Event(e, count: false),
+            Layer = count > 0 ? Describe.Plural(count, Describe.Affected(e)) : "",
             Flags = [.. e.Flags.Select(Detectors.Label)],
+            NeedsLook = e.NeedsLook,
+            Ignorable = Core.Gate.Ignorable(e),
             Badge = EventBadge(run.Result, e),
             Objects = objects,
             Event = e,
+            Events = [e],
+            Sets = caused,
+            Children = children,
+        };
+    }
+
+    private static ReviewRow InstanceRow(DiffIndex run, TableEvent e, ObjectPair p) => new()
+    {
+        Id = StableId.From("instance", e.Id, p.A?.ToString("N"), p.B?.ToString("N")),
+        Key = $"instance:{e.Id}:{p.A:N}:{p.B:N}",
+        Group = ReviewGroupKind.Blocks,
+        Status = ReviewStatus.Event,
+        Name = NamesOf(run, [p]),
+        Description = (p.B is Guid b ? run.LayerOfB(b) : run.LayerOfA(p.A!.Value)) ?? "",
+        Badge = Badge(run, [p]),
+        Objects = [p],
+        Events = [e],
+    };
+
+    /// <summary>The document's user text: one row, a card line per key.</summary>
+    private static ReviewRow DocumentTextRow(IReadOnlyList<TableEvent> events)
+    {
+        var parts = events.Select(e => e.Kind switch
+        {
+            TableEventKind.Added => $"+ {e.Label}",
+            TableEventKind.Removed => $"− {e.Label}",
+            _ => $"{e.Label} {e.From} → {e.To}",
+        }).ToList();
+        return new ReviewRow
+        {
+            Id = StableId.From("document", "usertext"),
+            Key = "document:usertext",
+            Group = ReviewGroupKind.Document,
+            Status = ReviewStatus.Event,
+            Name = "User text",
+            Description = string.Join(" · ", parts.Take(Names)) + (parts.Count > Names ? $" and {Describe.Count(parts.Count - Names)} more" : ""),
+            Layer = Describe.Plural(events.Count, "key"),
+            Badge = "—",
+            Events = events,
         };
     }
 
     private static ReviewRow SetRow(DiffIndex run, ChangeSet s)
     {
         var r = run.Result;
-        var group = s.NeedsLook ? ReviewGroupKind.NeedsLook : HasScope(r) ? ReviewGroupKind.InScope : ReviewGroupKind.Changes;
         var status = s.Kind switch
         {
             ChangeKind.Added => ReviewStatus.Added,
@@ -212,36 +363,132 @@ public sealed class Review
         string description = Capital(change);
         if (s.RootCauseEventId is { } id && r.TableEvents.FirstOrDefault(e => e.Id == id) is { } cause)
             description += " · cause: " + Describe.Cause(cause);
-        // A pairing's only flag is fuzzy-match, which its description already says.
-        var flags = Describe.IsPairing(s) ? [] : s.Flags.Select(Detectors.Label).ToList();
-        string name = RowName(run, s);
         return new ReviewRow
         {
             Id = s.Id,
-            Group = group,
+            Group = IsGeometry(s) ? ReviewGroupKind.Geometry : ReviewGroupKind.Attributes,
             Status = status,
-            Name = name,
+            Name = NamesOf(run, s.Objects),
             Description = description,
             Layer = s.Layer ?? Describe.Layers(run.LayersOf(s)),
-            Flags = flags,
-            Badge = SetBadge(run, s),
+            Flags = FlagsOf([s]),
+            NeedsLook = s.NeedsLook,
+            Badge = Badge(run, s.Objects),
             Objects = s.Objects,
             Set = s,
+            Sets = [s],
         };
     }
 
-    private static string RowName(DiffIndex run, ChangeSet s)
+    /// <summary>
+    /// One user-text key on objects (By change): "User text · status", changed on 5 objects, with a child row per value
+    /// change ("wip → issued", ×4), each with its own objects.
+    /// </summary>
+    private static ReviewRow UserTextRow(DiffIndex run, string key, IReadOnlyList<ChangeSet> sets)
     {
-        if (s.Objects.Count > Names) return Describe.Plural(s.Objects.Count, "object");
-        return string.Join(", ", s.Objects
-            .Select(p => p.B is Guid b ? Describe.Object(run.ObjectB(b), b) : Describe.Object(run.ObjectA(p.A!.Value), p.A.Value))
-            .Order(StringComparer.OrdinalIgnoreCase));
+        var children = sets.GroupBy(s => (s.Change!.From, s.Change.To)).Select(g =>
+        {
+            var objects = g.SelectMany(s => s.Objects).Distinct().ToList();
+            var (from, to) = g.Key;
+            return new ReviewRow
+            {
+                Id = StableId.From("usertext", key, from, to),
+                Key = $"usertext:{key}:{from}\u001f{to}",
+                Group = ReviewGroupKind.Attributes,
+                Status = ReviewStatus.Modified,
+                Name = $"{from ?? "—"} → {to ?? "—"}",
+                Description = NamesOf(run, objects, list: true),
+                Layer = "×" + Describe.Count(objects.Count),
+                Flags = FlagsOf(g),
+                NeedsLook = g.Any(s => s.NeedsLook),
+                Badge = Badge(run, objects),
+                Objects = objects,
+                Sets = [.. g],
+            };
+        }).OrderByDescending(c => c.Objects.Count).ThenBy(c => c.Name, StringComparer.Ordinal).ToList();
+        var all = sets.SelectMany(s => s.Objects).Distinct().ToList();
+        string verb = sets.All(s => s.Change!.From is null) ? "added on" : sets.All(s => s.Change!.To is null) ? "removed from" : "changed on";
+        return new ReviewRow
+        {
+            Id = StableId.From("usertext", key),
+            Key = "usertext:" + key,
+            Group = ReviewGroupKind.Attributes,
+            Status = ReviewStatus.Modified,
+            Name = "User text · " + key,
+            Description = $"{Capital(verb)} {Describe.Plural(all.Count, "object")}",
+            Layer = Describe.Plural(children.Count, "value"),
+            Flags = FlagsOf(sets),
+            NeedsLook = sets.Any(s => s.NeedsLook),
+            Badge = Badge(run, all),
+            Objects = all,
+            Sets = sets,
+            Children = children,
+        };
     }
 
-    /// <summary>The weakest evidence among a set's pairs, so a fuzzy pairing never hides behind a certain one.</summary>
-    private static string SetBadge(DiffIndex run, ChangeSet s)
+    /// <summary>
+    /// By object: one row per object (pair), its changes joined in the description. Under Geometry when any of its changes
+    /// is (<see cref="IsGeometry"/>), else under Attributes only.
+    /// </summary>
+    private static IEnumerable<ReviewRow> ObjectRows(DiffIndex run, IReadOnlyList<ChangeSet> sets)
     {
-        var weakest = s.Objects.Select(p => p.A is Guid a ? run.MatchOfA(a) : null).OfType<Match>()
+        var order = new List<ObjectPair>();
+        var of = new Dictionary<ObjectPair, List<ChangeSet>>();
+        foreach (var s in sets)
+            foreach (var p in s.Objects)
+            {
+                if (!of.TryGetValue(p, out var list)) { of[p] = list = []; order.Add(p); }
+                list.Add(s);
+            }
+        foreach (var p in order)
+        {
+            var list = of[p];
+            var geometry = run.GeometryOf(p);
+            var status = list.Any(s => s.Kind == ChangeKind.Added) ? ReviewStatus.Added
+                : list.Any(s => s.Kind == ChangeKind.Removed) ? ReviewStatus.Removed
+                : list.All(Describe.IsPairing) ? ReviewStatus.Pairing : ReviewStatus.Modified;
+            string text = string.Join(" · ", list.Select(s => s.Kind switch
+            {
+                ChangeKind.Added => "added",
+                ChangeKind.Removed => "removed",
+                _ => s.Change is { } c ? Describe.Change(c, geometry) : "changed",
+            }));
+            yield return new ReviewRow
+            {
+                Id = StableId.From("object", p.A?.ToString("N"), p.B?.ToString("N")),
+                Key = $"object:{p.A:N}:{p.B:N}",
+                Group = list.Any(IsGeometry) ? ReviewGroupKind.Geometry : ReviewGroupKind.AttributesOnly,
+                Status = status,
+                Name = NamesOf(run, [p]),
+                Description = Capital(text),
+                Layer = (p.B is Guid b ? run.LayerOfB(b) : run.LayerOfA(p.A!.Value)) ?? "",
+                Flags = FlagsOf(list),
+                NeedsLook = list.Any(s => s.NeedsLook),
+                Badge = Badge(run, [p]),
+                Objects = [p],
+                Set = list.Count == 1 ? list[0] : null,
+                Sets = list,
+            };
+        }
+    }
+
+    /// <summary>Detector flags as labels, once each; a pairing's fuzzy-match flag is left out (its description says it).</summary>
+    private static List<string> FlagsOf(IEnumerable<ChangeSet> sets) =>
+        [.. sets.SelectMany(s => Describe.IsPairing(s) ? [] : s.Flags).Distinct().Select(Detectors.Label)];
+
+    /// <summary>The objects' names, sorted, or "212 objects" past <see cref="Names"/>; with <paramref name="list"/>, "A, B, C and 2 more".</summary>
+    private static string NamesOf(DiffIndex run, IReadOnlyList<ObjectPair> objects, bool list = false)
+    {
+        if (objects.Count > Names && !list) return Describe.Plural(objects.Count, "object");
+        var names = objects.Select(p => p.B is Guid b ? Describe.Object(run.ObjectB(b), b) : Describe.Object(run.ObjectA(p.A!.Value), p.A.Value))
+            .Order(StringComparer.OrdinalIgnoreCase).ToList();
+        return names.Count > Names ? string.Join(", ", names.Take(Names)) + $" and {Describe.Count(names.Count - Names)} more" : string.Join(", ", names);
+    }
+
+    /// <summary>The weakest evidence among the pairs, so a fuzzy pairing never hides behind a certain one.</summary>
+    private static string Badge(DiffIndex run, IEnumerable<ObjectPair> objects)
+    {
+        var weakest = objects.Select(p => p.A is Guid a ? run.MatchOfA(a) : null).OfType<Match>()
             .OrderByDescending(m => m.By).ThenBy(m => m.Confidence).FirstOrDefault();
         return weakest is null ? "—" : Describe.Evidence(weakest);
     }
@@ -259,14 +506,14 @@ public sealed class Review
         };
     }
 
-    /// <summary>The object card for a row of this review.</summary>
+    /// <summary>The card for a row of this review.</summary>
     public ReviewCard Card(ReviewRow row)
     {
         if (row.Card is { } made) return made;
         var r = Run.Result;
         string status = row.Status switch
         {
-            ReviewStatus.Event => "Table event",
+            ReviewStatus.Event => row.Event is null && row.Objects.Count > 0 ? "Instance" : "Model",
             var s => s.ToString(),
         };
         int count = row.Event is { } e && e.AffectedObjects > 0 ? e.AffectedObjects : row.Objects.Count;
@@ -274,10 +521,13 @@ public sealed class Review
         string meta = $"{GroupLabel(r, row.Group)} · {Describe.Plural(count, noun)}";
 
         var why = new List<string>();
-        var flags = row.Set?.Flags ?? row.Event?.Flags ?? [];
-        why.AddRange(flags.Where(f => !(row.Status == ReviewStatus.Pairing && f == Detectors.FuzzyMatch)).Select(Detectors.Describe));
-        if (row.Set?.RootCauseEventId is { } id && r.TableEvents.FirstOrDefault(x => x.Id == id) is { } cause)
-            why.Add("Cause: " + Describe.Cause(cause) + ".");
+        var flags = row.Sets.SelectMany(s => s.Flags.Where(f => !(Describe.IsPairing(s) && f == Detectors.FuzzyMatch)))
+            .Concat(row.Events.SelectMany(x => x.Flags)).Distinct();
+        why.AddRange(flags.Select(Detectors.Describe));
+        if (row.Event is null)
+            foreach (var id in row.Sets.Select(s => s.RootCauseEventId).OfType<string>().Distinct())
+                if (r.TableEvents.FirstOrDefault(x => x.Id == id) is { } cause)
+                    why.Add("Cause: " + Describe.Cause(cause) + ".");
         if (row.Event is { } t)
         {
             if (t is { Table: TableKind.Layer, Kind: TableEventKind.PropertyChanged, AffectedObjects: > 0 }
@@ -286,24 +536,33 @@ public sealed class Review
                     "different though their own settings did not change.");
             if (t.Inferred)
                 why.Add($"Matched by the objects on it, not by id, path or name: confidence {t.Confidence.ToString("0.00", System.Globalization.CultureInfo.InvariantCulture)}.");
+            if (row.Children.Count > 0)
+                why.Add("Its instances are listed here; one with a change of its own is under Objects too.");
         }
+        if (row.Ignorable)
+            why.Add("Visibility and lock changes are listed but never fail a gate. Add \"visibility\" or \"lock\" to Diff Settings' Ignore to hide them.");
+        if (row.Events.Any(x => x.Table == TableKind.Document))
+            why.Add("The document's user text and notes are on no layer, so they never fail a gate.");
 
         List<CardChange> changed;
-        if (row.Event is { } te) changed = EventChanges(te);
+        if (row.Events.Count > 0) changed = [.. row.Events.SelectMany(EventChanges).Take(CardChanges)];
         else
         {
-            // The row's own change first, then anything else that changed on the same objects.
-            var sets = new List<ChangeSet> { row.Set! };
-            sets.AddRange(row.Objects.SelectMany(Run.SetsOf).Where(s => s.Id != row.Set!.Id).DistinctBy(s => s.Id));
+            // The row's own changes first, then anything else that changed on the same objects.
+            var sets = row.Sets.Concat(row.Objects.SelectMany(Run.SetsOf)).DistinctBy(s => s.Id);
             var single = row.Objects.Count == 1 ? row.Objects[0] : (ObjectPair?)null;
             changed = [.. sets.Select(s => SetChange(s, single)).Distinct().Take(CardChanges)];
         }
 
         IReadOnlyList<string> unchanged = [];
         var pairs = row.Objects.Where(p => p.A is not null && p.B is not null).ToList();
-        if (row.Event is null && pairs.Count > 0)
+        if (row.Events.Count == 0 && pairs.Count > 0)
             unchanged = pairs.Select(UnchangedOf).Aggregate((x, y) => [.. x.Intersect(y)]);
-        return new ReviewCard(status, row.Name, row.Badge, meta, changed, why, unchanged);
+        List<DiffLine> notes = row.Event is { Property: PropertyKind.Notes } n ? [.. TextDiff.Lines(n.From, n.To).Where(l => l.Kind != 0)] : [];
+        IReadOnlyList<DiffLine> diff = notes.Count > DiffLines
+            ? [.. notes.Take(DiffLines - 1), new DiffLine(0, $"… and {Describe.Count(notes.Count - DiffLines + 1)} more lines")]
+            : notes;
+        return new ReviewCard(status, row.Name, row.Badge, meta, changed, why, unchanged) { Diff = diff };
     }
 
     private CardChange SetChange(ChangeSet s, ObjectPair? single)
@@ -325,16 +584,26 @@ public sealed class Review
         };
     }
 
-    private static List<CardChange> EventChanges(TableEvent e) => e.Kind switch
+    private static List<CardChange> EventChanges(TableEvent e) => e switch
     {
-        TableEventKind.Renamed => [new("name", e.From, e.To)],
-        TableEventKind.Reparented => [new("parent", e.From ?? "top level", e.To ?? "top level")],
-        TableEventKind.Added => [CardChange.Described(e.Table.ToString().ToLowerInvariant(), "added")],
-        TableEventKind.Removed => [CardChange.Described(e.Table.ToString().ToLowerInvariant(), "deleted")],
-        TableEventKind.Split => [.. e.Shares.Select(s => CardChange.Described("→ " + s.Label,
-            $"{Describe.Plural(s.Objects, "object")} ({s.Share.ToString("P0", System.Globalization.CultureInfo.InvariantCulture)})"))],
-        TableEventKind.PropertyChanged when e.Property == PropertyKind.Content => [CardChange.Described(e.Table == TableKind.Block ? "definition" : "settings", "edited")],
-        _ => [new($"{e.Table.ToString().ToLowerInvariant()} {Describe.Name(e.Property)}", e.From, e.To)],
+        { Table: TableKind.Document, Property: PropertyKind.Notes } => [CardChange.Described("notes", e.Kind switch
+        {
+            TableEventKind.Added => "added",
+            TableEventKind.Removed => "removed",
+            _ => Describe.NotesSummary(e.From, e.To),
+        })],
+        { Table: TableKind.Document } => [new(e.Label, e.From, e.To)],
+        _ => e.Kind switch
+        {
+            TableEventKind.Renamed => [new("name", e.From, e.To)],
+            TableEventKind.Reparented => [new("parent", e.From ?? "top level", e.To ?? "top level")],
+            TableEventKind.Added => [CardChange.Described(e.Table.ToString().ToLowerInvariant(), "added")],
+            TableEventKind.Removed => [CardChange.Described(e.Table.ToString().ToLowerInvariant(), "deleted")],
+            TableEventKind.Split => [.. e.Shares.Select(s => CardChange.Described("→ " + s.Label,
+                $"{Describe.Plural(s.Objects, "object")} ({s.Share.ToString("P0", System.Globalization.CultureInfo.InvariantCulture)})"))],
+            TableEventKind.PropertyChanged when e.Property == PropertyKind.Content => [CardChange.Described(e.Table == TableKind.Block ? "definition" : "settings", "edited")],
+            _ => [new($"{e.Table.ToString().ToLowerInvariant()} {Describe.Name(e.Property)}", e.From, e.To)],
+        },
     };
 
     /// <summary>
@@ -488,22 +757,25 @@ public sealed class Review
             rows.Add(new ReviewRow
             {
                 Id = StableId.From("tally", "event", e.Part.ToString(System.Globalization.CultureInfo.InvariantCulture), ev.Id),
-                Group = ReviewGroupKind.TableEvents,
+                Group = GroupOf(ev.Table),
                 Status = ReviewStatus.Event,
                 Filter = RowFilter.Events,
                 Name = ev.Label,
-                Description = $"{Describe.Event(ev)} · in {Part(e.Part)}",
-                Layer = ev.Table.ToString().ToLowerInvariant() + " table",
+                Description = Describe.Event(ev),
+                Layer = Part(e.Part),
                 Badge = "—",
                 Objects = [],
                 Event = ev,
+                Events = [ev],
                 Part = e.Part,
-                Card = new ReviewCard("Table event", ev.Label, "—", $"Table events · {Part(e.Part)}", EventChanges(ev),
+                Card = new ReviewCard("Model", ev.Label, "—", $"{GroupLabel(whole.Result, GroupOf(ev.Table))} · {Part(e.Part)}", EventChanges(ev),
                     ["A table event never fails a tally: a rename from a prefix or a clash, say."], []),
             });
         }
-        var order = new[] { ReviewGroupKind.Missing, ReviewGroupKind.Doubled, ReviewGroupKind.Extra, ReviewGroupKind.Changed, ReviewGroupKind.Ambiguous, ReviewGroupKind.TableEvents };
-        var groups = order.Select(k => new ReviewGroup(k, k == ReviewGroupKind.TableEvents ? "Table events · never fail a tally" : GroupLabel(whole.Result, k),
+        // The parts' table events under Model, by table; the tally's own rows under Objects, in one grouping.
+        var modelGroups = Grouped(whole.Result, rows.Where(r => r.Section == ReviewSection.Model));
+        var order = new[] { ReviewGroupKind.Missing, ReviewGroupKind.Doubled, ReviewGroupKind.Extra, ReviewGroupKind.Changed, ReviewGroupKind.Ambiguous };
+        var groups = order.Select(k => new ReviewGroup(k, GroupLabel(whole.Result, k),
             [.. rows.Where(r => r.Group == k)])).Where(g => g.Rows.Count > 0).ToList();
         string parts = Describe.Plural(t.Parts.Count, "part");
         string sentence = t.Pass
@@ -529,8 +801,9 @@ public sealed class Review
                 new(ChipKind.Events, t.Events.Count, Describe.Plural(t.Events.Count, "table event")),
                 new(ChipKind.Accounted, t.Accounted, $"{Describe.Count(t.Accounted)} accounted"),
             ],
-            Groups = groups,
-            Rows = [.. groups.SelectMany(g => g.Rows)],
+            ModelGroups = modelGroups,
+            byChange = groups,
+            byObject = groups,
             UnchangedSummary = $"{Describe.Count(t.Accounted)} of {Describe.Plural(t.Checked, "object")} of the whole {(t.Accounted == 1 ? "is" : "are")} each in exactly one part, unchanged." +
                 (t.Notes.Count > 0 ? " " + string.Join(" ", t.Notes) : ""),
             Unchanged = [.. t.Parts.Select(p => new UnchangedLayer(p.Name, p.Matched, p.Objects, 0, Accounted(p)))],

@@ -50,22 +50,34 @@ panel shows:
 
 - **A → B**, the **verdict**: PASS or FAIL with the gate and its first reason (NO GATE without one;
   the tooltip lists every reason), and how many rows need a look; then the summary sentence.
-- **Filter chips**: Needs a look, Modified, Added, Removed and Events show or hide their rows; the
-  Unchanged count is beside them.
-- **Changes**: *Needs a look* (flagged, or outside the scope), then *Table events* (layers, blocks,
-  materials, linetypes, groups), then *In scope* (or *Changes* without a scope). Each row has its
-  status colour, what changed, its flags and its layer. Click a row to focus it: it opens a card with
-  each property from → to, why it is flagged, how it was matched, and **Zoom to** and **Select in
-  Rhino** (when B is the open document). Double-click a row to zoom to it.
+- **Filter chips**: Needs a look, Modified, Added, Removed and Model show or hide their rows. The
+  dashed **Unchanged** chip shows the count; click it to draw the unchanged objects too, in slate, as
+  context in the viewport (off by default).
+- **Changes**, in two sections that collapse and expand on a click (see the
+  [hierarchy mock](docs/mocks/v3-review-hierarchy.html)):
+  - **Model**: layer, block, material, linetype and group changes, and the document's user text and
+    notes. A layer shown, hidden, locked or unlocked is tagged *ignorable*: it never fails a gate (add
+    `visibility` or `lock` to Diff Settings' Ignore to leave it out). An edited block definition is one
+    row that expands to its instances.
+  - **Objects**: *Geometry* (added, removed, moved, reshaped) and *Attributes* (layer, name, colour,
+    material, user text…). The switch in its header lists them **By change** (one row per change; user
+    text one row per key, which expands to each value change) or **By object** (one row per object
+    with all its changes).
+  Rows that need a look (flagged, or outside the scope) come first in their group. Click a row to
+  focus it: it opens a card with each property from → to, why it is flagged, how it was matched, and
+  **Zoom (Z)**, **Isolate** and **Select in Rhino** (when B is the open document). Double-click a row
+  to isolate it: the viewport draws it bold and fades everything else; double-click again or press
+  Esc to exit.
 - **Unchanged**: per layer, how many objects were checked and found identical, and which of them
   look different only because a layer, block, material or linetype they use changed.
 - **7 changes · 2 need a look**, and ▲ ▼ for the previous and next row.
 
-The chips, the tab and the focused row are saved in the `.gh` file. Drag the bottom-right corner to
-resize the panel; the mouse wheel zooms the canvas, so the list scrolls with its scrollbar and ▲ ▼.
-Right-click → **Compact** for a small card with just the verdict and the counts (saved with the
-file). Zoomed out below 60 %, the full panel shows the same. Approval and sign-off of a review are
-not in this version; they will be designed later.
+The chips, the tab, the focused row, By change / By object and the Unchanged chip are saved in the
+`.gh` file. Esc and Z act after a click in the panel, until you click elsewhere on the canvas. Drag
+the bottom-right corner to resize the panel; the mouse wheel zooms the canvas, so the list scrolls
+with its scrollbar and ▲ ▼. Right-click → **Compact** for a small card with just the verdict and the
+counts (saved with the file). Zoomed out below 60 %, the full panel shows the same. Approval and
+sign-off of a review are not in this version; they will be designed later.
 
 Outputs:
 - **Result**, the whole diff, for Diff Filter and Diff Preview; a Panel on it shows the summary.
@@ -75,11 +87,13 @@ Outputs:
   gate fails or the diff is stale; no data without a Gate. Gate `*` checks the whole model. Use it to
   gate a Bake or a Data Dam.
 
-The diff runs again only when A, B or the settings change. Focusing, the chips, the tabs and Compact
-never rerun it; a new Gate only re-checks the gate, and a new Scope only re-flags the changes.
+The diff runs again only when A, B or the settings change. Focusing, the chips, the tabs, the
+sections, isolating and Compact never rerun it; a new Gate only re-checks the gate, and a new Scope
+only re-flags the changes.
 
-The component's viewport preview draws only the focused row: bold in its status colour, with A's
-version as a dashed ghost. Diff Preview still colours everything. There is no text in the viewport.
+The component's viewport preview draws every row the list shows in its status colour (removed
+objects as a red ghost), the focused or isolated row bold with A's version as a dashed ghost. Diff
+Preview still colours everything. There is no text in the viewport.
 
 When B is the open document and you edit it, the diff is **stale** until it runs again: the panel says
 "Model changed since this diff" and Pass is false. Pass always describes the model as it was when the

@@ -9,7 +9,7 @@ namespace DittoHopper.Core;
 public static class Vocabulary
 {
     private sealed record Property(string Name, string[] Aliases, PropertyKind[] Kinds,
-        Func<PropertyToggles, bool> Get, Func<PropertyToggles, bool, PropertyToggles> Set);
+        Func<PropertyToggles, bool> Get, Func<PropertyToggles, bool, PropertyToggles> Set, bool OnObjects = true);
 
     private static readonly Property[] Properties =
     [
@@ -25,6 +25,9 @@ public static class Vocabulary
         new("print width", [], [PropertyKind.PrintWidth], t => t.PrintWidth, (t, v) => t with { PrintWidth = v }),
         new("name", [], [PropertyKind.Name], t => t.Name, (t, v) => t with { Name = v }),
         new("user text", [], [PropertyKind.UserText], t => t.UserText, (t, v) => t with { UserText = v }),
+        // A layer's state, not an object's: listed as ignorable, never failing a gate, and not on an object card.
+        new("visibility", ["visible"], [PropertyKind.Visible], t => t.Visibility, (t, v) => t with { Visibility = v }, OnObjects: false),
+        new("lock", ["locked"], [PropertyKind.Locked], t => t.Lock, (t, v) => t with { Lock = v }, OnObjects: false),
     ];
 
     public static IEnumerable<string> Names => Properties.Select(p => p.Name);
@@ -38,7 +41,7 @@ public static class Vocabulary
     {
         var hit = changed.ToHashSet();
         return [.. Properties
-            .Where(p => p.Get(toggles) && (p.Name == "block" ? instance : !(instance && p.Name == "shape")) && !p.Kinds.Any(hit.Contains))
+            .Where(p => p.OnObjects && p.Get(toggles) && (p.Name == "block" ? instance : !(instance && p.Name == "shape")) && !p.Kinds.Any(hit.Contains))
             .Select(p => p.Name)];
     }
 

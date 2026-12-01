@@ -13,7 +13,10 @@ public static class Gate
     public static IReadOnlyList<string> Unmatched(DiffIndex run, LayerPatterns glob) =>
         glob.Unmatched(run.LayerPathsA.Values.Concat(run.LayerPathsB.Values));
 
-    /// <summary>Every change set and table event that touches a matching layer fails the gate, one line each.</summary>
+    /// <summary>
+    /// Every change set and table event that touches a matching layer fails the gate, one line each; except the events that
+    /// <see cref="NeverFails"/> (a layer's visibility or lock, the document's user text and notes).
+    /// </summary>
     public static GateResult Check(DiffIndex run, LayerPatterns glob)
     {
         // Every pattern must match a layer: a typo beside a valid pattern would otherwise check less than asked.
@@ -21,7 +24,7 @@ public static class Gate
             return new(glob.ToString(), false, [$"No layer in A or B matches {string.Join(", ", unmatched)}, so the gate can't check it. Check the spelling."]);
 
         var why = new List<string>();
-        foreach (var e in run.Result.TableEvents.Where(e => Touches(run, e, glob)))
+        foreach (var e in run.Result.TableEvents.Where(e => !NeverFails(e) && Touches(run, e, glob)))
             why.Add(Describe.Event(e));
         foreach (var set in run.Result.ChangeSets)
         {
@@ -38,6 +41,15 @@ public static class Gate
         int checkedObjects = run.ModelA.Objects.Count(o => glob.Matches(run.LayerPathsA.GetValueOrDefault(o.LayerId)));
         return new(glob.ToString(), true, [$"Nothing on {glob} changed: {Describe.Plural(checkedObjects, "object")} checked."]);
     }
+
+    /// <summary>
+    /// Events no gate fails on: a layer shown, hidden, locked or unlocked (<see cref="Ignorable"/>), and the document's
+    /// user text and notes, which sit on no layer.
+    /// </summary>
+    public static bool NeverFails(TableEvent e) => Ignorable(e) || e.Table == TableKind.Document;
+
+    /// <summary>A layer's visibility or lock changed: listed, tagged "ignorable", and never a gate failure.</summary>
+    public static bool Ignorable(TableEvent e) => e.Property is PropertyKind.Visible or PropertyKind.Locked;
 
     /// <summary>True when a table event touches a layer the patterns match, as the gate counts it.</summary>
     public static bool Touches(DiffIndex run, TableEvent e, LayerPatterns glob)

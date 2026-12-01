@@ -1,0 +1,296 @@
+using System.Drawing;
+using System.Windows.Forms;
+using DittoHopper.Core;
+using DittoHopper.Rhino;
+using DittoHopper.Rhino.Tests;
+using Model = DittoHopper.Rhino.Tests.Model;
+using GH_IO.Serialization;
+using Grasshopper.GUI;
+using Grasshopper.GUI.Canvas;
+using Grasshopper.Kernel;
+using Grasshopper.Kernel.Types;
+using Rhino.FileIO;
+using Rhino.Geometry;
+using Xunit;
+using Xunit.Abstractions;
+using Status = DittoHopper.Rhino.DiffScene.Status;
+
+namespace DittoHopper.Grasshopper.Tests;
+
+/// <summary>
+/// The review hierarchy in Model Diff, solved headless (docs/mocks/v3-review-hierarchy.html): the viewport drawing every
+/// shown row, isolation by double-click and Esc, the Unchanged toggle, By change / By object, document user text and
+/// notes read from files, and the panel's saved state with its older formats.
+/// </summary>
+[Collection("Rhino")]
+[Trait("Category", "RhinoIntegration")]
+public sealed class ReviewHierarchyGhTests(RhinoHost host, ITestOutputHelper output)
+{
+    /// <summary>
+    /// The wall moved 500 mm, the column nudged 0.05 mm, a line added; an empty Furniture layer hidden; the document's
+    /// user text (rev 3 → 4, + stage) and notes changed. The slab is unchanged.
+    /// </summary>
+    private static FixturePair Pair(string name) => FixturePair.Create(name, a =>
+    {
+        ModelDiffPanelTests.BuildModel(a);
+        Model.Layer(a, "Furniture");
+        a.Strings.SetString("rev", "3");
+        a.Notes = new File3dmNotes { Notes = "Issued for coordination\nColumns as drawn" };
+    }, b =>
+    {
+        Model.Transform(b, "wall", Transform.Translation(500, 0, 0));
+        Model.Transform(b, "column", Transform.Translation(0.05, 0, 0));
+        Model.Add(b, new LineCurve(new Point3d(0, 1000, 0), new Point3d(4000, 1000, 0)), ModelDiffPanelTests.LayerIndex(b, "Walls"), "new-line", "L-01");
+        foreach (var l in b.AllLayers)
+            if (l.Name == "Furniture") l.IsVisible = false;
+        b.Strings.SetString("rev", "4");
+        b.Strings.SetString("stage", "IFC");
+        b.Notes = new File3dmNotes { Notes = "Issued for construction\nColumns as drawn\nColumns re-checked 30 Nov" };
+    });
+
+    private static void Paint(ReviewAttributes attributes, ModelDiffComponent diff)
+    {
+        using var bitmap = new Bitmap(1200, 1400);
+        using var g = Graphics.FromImage(bitmap);
+        float scroll = 0;
+        attributes.Panel.Paint(g, attributes.Body, diff.View, ref scroll, null, 1);
+    }
+
+    private static GH_CanvasMouseEvent At(RectangleF rect)
+    {
+        var at = new PointF(rect.X + rect.Width / 2, rect.Y + rect.Height / 2);
+        return new GH_CanvasMouseEvent(System.Drawing.Point.Round(at), at, MouseButtons.Left, 1, 0);
+    }
+
+    [RhinoFact]
+    public void DocumentUserTextAndNotesFromFilesAreModelRowsThatNeverFailTheGate() => host.Run(() =>
+    {
+        Gh.Load();
+        var pair = Pair("hierarchy-document");
+        var d = ModelDiffPanelTests.Solve(pair.A, pair.B, gate: "Structure::Slabs");
+        using var doc = d.Doc;
+        var review = d.Diff.Review!;
+        foreach (var row in review.Rows) output.WriteLine($"[{row.Section} › {row.Group}] {row.Name} · {row.Description} · {row.Layer}");
+
+        Assert.Equal([ReviewGroupKind.Layers, ReviewGroupKind.Document], review.ModelGroups.Select(g => g.Kind));
+        var furniture = Assert.Single(review.ModelGroups[0].Rows);
+        Assert.True(furniture.Ignorable);
+        var text = review.ModelGroups[1].Rows.Single(r => r.Name == "User text");
+        Assert.Equal("rev 3 → 4 · + stage", text.Description);
+        var notes = review.ModelGroups[1].Rows.Single(r => r.Name == "Notes");
+        Assert.Equal(["- Issued for coordination", "+ Issued for construction", "+ Columns re-checked 30 Nov"], review.Card(notes).Diff.Select(l => l.ToString()));
+        // On no layer, and visibility never counts: the gate on the slabs passes.
+        Assert.Equal(true, d.Pass);
+
+        // A gate on the whole model fails for the objects only.
+        Gh.Set(d.Diff.Params.Input[4], new GH_String("*"));
+        Gh.Solve(d.Doc);
+        Assert.Equal(false, d.Pass);
+        Assert.DoesNotContain(d.Diff.Review!.Gate!.Why, w => w.Contains("Document", StringComparison.Ordinal) || w.Contains("Furniture", StringComparison.Ordinal));
+    });
+
+    [RhinoFact]
+    public void TheViewportDrawsEveryShownRowAndRebuildsOnlyWhenWhatIsShownChanges() => host.Run(() =>
+    {
+        Gh.Load();
+        var pair = Pair("hierarchy-viewport");
+        var d = ModelDiffPanelTests.Solve(pair.A, pair.B);
+        using var doc = d.Doc;
+        var diff = d.Diff;
+
+        // Every row the chips and sections let through, in its colour; the unchanged slab not, by default.
+        var scene = diff.CurrentScene;
+        Assert.Equal([Status.Modified, Status.Modified, Status.Added], scene.Items.Select(i => i.Item.Status).OrderBy(s => s == Status.Added));
+        Assert.All(scene.Items, i => Assert.False(i.Bold || i.Faded));
+        Assert.Empty(scene.GhostLines);
+        Assert.True(diff.ClippingBox.IsValid);
+        int builds = diff.SceneBuilds;
+        for (int frame = 0; frame < 5; frame++) _ = (diff.CurrentScene, diff.ClippingBox);
+        Assert.Equal(builds, diff.SceneBuilds); // never per frame
+
+        // The Unchanged chip: the slab joins, in slate, as context; Changes stays the same.
+        var changes = d.Changes;
+        diff.ToggleUnchanged();
+        Assert.True(diff.State.ShowUnchanged);
+        Assert.Contains(diff.CurrentScene.Items, i => i.Item.Status == Status.Unchanged);
+        Assert.Same(changes, d.Changes);
+        diff.ToggleUnchanged();
+
+        // A collapsed Objects section draws nothing of it.
+        diff.ToggleSection(PanelState.KeyOf(ReviewSection.Objects));
+        Assert.Empty(diff.CurrentScene.Items);
+        diff.ToggleSection(PanelState.KeyOf(ReviewSection.Objects));
+
+        // The focused row bold, with A's version as a dashed ghost.
+        diff.Focus(d.Row("W-01"));
+        Gh.Solve(d.Doc);
+        Assert.Contains(diff.CurrentScene.Items, i => i.Bold && i.Item.Status == Status.Modified);
+        Assert.NotEmpty(diff.CurrentScene.GhostLines);
+
+        // Isolated: bold, everything else faded (still drawn), and focused.
+        diff.Isolate(d.Row("L-01"));
+        Gh.Solve(d.Doc);
+        Assert.Same(d.Row("L-01"), diff.State.Isolated);
+        Assert.Same(d.Row("L-01"), diff.State.Focused);
+        Assert.Single(d.Focus);
+        var isolated = diff.CurrentScene;
+        Assert.Equal(Status.Added, Assert.Single(isolated.Items, i => i.Bold).Item.Status);
+        Assert.Equal(2, isolated.Items.Count(i => i.Faded));
+        Assert.Empty(isolated.GhostLines); // an added object has no A version
+
+        // A document row has no geometry: isolating it fades everything and says so.
+        var notes = diff.Review!.Rows.Single(r => r.Name == "Notes");
+        diff.Isolate(notes);
+        Gh.Solve(d.Doc);
+        Assert.All(diff.CurrentScene.Items, i => Assert.True(i.Faded));
+        Assert.Contains("no geometry", diff.Status);
+        diff.Isolate(null);
+        Assert.Null(diff.State.Isolated);
+        Assert.DoesNotContain(diff.CurrentScene.Items, i => i.Faded);
+    });
+
+    [RhinoFact]
+    public void DoubleClickIsolatesAndAgainOrEscExitsAndZZooms() => host.Run(() =>
+    {
+        Gh.Load();
+        var pair = Pair("hierarchy-isolate");
+        var d = ModelDiffPanelTests.Solve(pair.A, pair.B);
+        using var doc = d.Doc;
+        var attributes = (ReviewAttributes)d.Diff.Attributes;
+        attributes.PerformLayout();
+        Paint(attributes, d.Diff);
+        var hit = attributes.Panel.Hits.First(h => h.Part == ReviewPanel.Part.Row && h.Row!.Name == "W-01");
+        using var canvas = new GH_Canvas();
+
+        // The double-click's first click focuses; the second isolates the row it clicked, even before a repaint.
+        Assert.Equal(GH_ObjectResponse.Handled, attributes.RespondToMouseDown(canvas, At(hit.Rect)));
+        Assert.Same(hit.Row, d.Diff.State.Focused);
+        Assert.True(attributes.Armed);
+        Assert.Equal(GH_ObjectResponse.Handled, attributes.RespondToMouseDoubleClick(canvas, At(hit.Rect)));
+        Assert.Same(hit.Row, d.Diff.State.Isolated);
+
+        // Double-click again: out of isolation.
+        Gh.Solve(d.Doc);
+        Paint(attributes, d.Diff);
+        Assert.Equal(GH_ObjectResponse.Handled, attributes.RespondToMouseDoubleClick(canvas, At(hit.Rect)));
+        Assert.Null(d.Diff.State.Isolated);
+
+        // Esc exits; with nothing isolated, it does nothing (Grasshopper keeps the key).
+        d.Diff.Isolate(hit.Row);
+        Assert.True(attributes.Key(Keys.Escape));
+        Assert.Null(d.Diff.State.Isolated);
+        Assert.False(attributes.Key(Keys.Escape));
+        // Z zooms to the focused row (no view here: it says so, rather than throw).
+        Assert.True(attributes.Key(Keys.Z));
+        Assert.False(attributes.Key(Keys.A));
+
+        // The card's Isolate button does the same as a double-click (the Model section collapsed, so the card is in view).
+        d.Diff.ToggleSection(PanelState.KeyOf(ReviewSection.Model));
+        Gh.Solve(d.Doc);
+        Paint(attributes, d.Diff);
+        var button = attributes.Panel.Hits.Single(h => h.Part == ReviewPanel.Part.Isolate);
+        attributes.RespondToMouseDown(canvas, At(button.Rect));
+        Assert.Same(hit.Row, d.Diff.State.Isolated);
+    });
+
+    [RhinoFact]
+    public void TheSectionsSubGroupsSwitchAndUnchangedChipAreClickable() => host.Run(() =>
+    {
+        Gh.Load();
+        var pair = Pair("hierarchy-clicks");
+        var d = ModelDiffPanelTests.Solve(pair.A, pair.B);
+        using var doc = d.Doc;
+        var diff = d.Diff;
+        var attributes = (ReviewAttributes)diff.Attributes;
+        attributes.PerformLayout();
+        using var canvas = new GH_Canvas();
+        int matches = diff.MatchRuns;
+        var changes = d.Changes;
+
+        Paint(attributes, diff);
+        var sections = attributes.Panel.Hits.Where(h => h.Part == ReviewPanel.Part.Section).Select(h => h.Key).ToList();
+        output.WriteLine(string.Join(", ", sections));
+        Assert.Equal(["Model", "Model:Layers", "Model:Document", "Objects", "Objects:Geometry"], sections);
+
+        // By object, from the switch in the Objects header: view state, no new diff, Changes the same.
+        var byObject = attributes.Panel.Hits.Single(h => h.Part == ReviewPanel.Part.Grouping && h.Index == (int)ObjectGrouping.ByObject);
+        attributes.RespondToMouseDown(canvas, At(byObject.Rect));
+        Assert.Equal(ObjectGrouping.ByObject, diff.State.Grouping);
+        Gh.Solve(d.Doc);
+        Assert.Equal(matches, diff.MatchRuns);
+        Assert.Equal(changes.Result.ChangeSets, d.Changes.Result.ChangeSets);
+
+        // Collapse the Model section from its header.
+        Paint(attributes, diff);
+        attributes.RespondToMouseDown(canvas, At(attributes.Panel.Hits.First(h => h.Part == ReviewPanel.Part.Section && h.Key == "Model").Rect));
+        Assert.True(diff.State.IsCollapsed("Model"));
+        Paint(attributes, diff);
+        Assert.DoesNotContain(attributes.Panel.Hits, h => h.Key == "Model:Layers");
+
+        // The dashed Unchanged chip toggles.
+        var chip = attributes.Panel.Hits.Single(h => h.Part == ReviewPanel.Part.Unchanged);
+        attributes.RespondToMouseDown(canvas, At(chip.Rect));
+        Assert.True(diff.State.ShowUnchanged);
+    });
+
+    [RhinoFact]
+    public void GroupingAndTheUnchangedChipAreSavedAndOlderFormatsReadAsDefaults() => host.Run(() =>
+    {
+        Gh.Load();
+        var diff = new ModelDiffComponent();
+        diff.CreateAttributes();
+        diff.SetGrouping(ObjectGrouping.ByObject);
+        diff.ToggleUnchanged();
+        var chunk = new GH_LooseChunk("review");
+        Assert.True(diff.Write(chunk));
+        Assert.Equal(4, chunk.FindChunk("DittoReview").GetInt32("Version"));
+        var read = new GH_LooseChunk("review");
+        read.Deserialize_Binary(chunk.Serialize_Binary());
+        var copy = new ModelDiffComponent();
+        copy.CreateAttributes();
+        Assert.True(copy.Read(read));
+        Assert.Equal(ObjectGrouping.ByObject, copy.State.Grouping);
+        Assert.True(copy.State.ShowUnchanged);
+        Assert.Null(copy.State.Isolated);
+
+        // Format 3 (0.3.0-beta.2): no grouping, no Unchanged chip. By change and off.
+        var v3 = new GH_LooseChunk("v3");
+        v3.SetInt32("Version", 3);
+        v3.SetSingle("Width", 480);
+        v3.SetSingle("Height", 560);
+        v3.SetString("Hidden", "Events");
+        var old = SavedState.Read(v3);
+        Assert.Equal(ObjectGrouping.ByChange, old.Grouping);
+        Assert.False(old.ShowUnchanged);
+        Assert.Equal([RowFilter.Events], old.Hidden);
+        var holder = new GH_LooseChunk("holder");
+        Assert.True(copy.Write(holder));
+        holder.RemoveChunk("DittoReview");
+        var legacy = holder.CreateChunk("DittoReview");
+        legacy.SetInt32("Version", 3);
+        legacy.SetString("Hidden", "Events");
+        Assert.True(copy.Read(holder));
+        Assert.Equal(ObjectGrouping.ByChange, copy.State.Grouping);
+        Assert.False(copy.State.ShowUnchanged);
+
+        // Wrong types and unknown values: defaults, never a throw.
+        var odd = new GH_LooseChunk("odd");
+        odd.SetInt32("Grouping", 99);
+        odd.SetString("Unchanged", "yes");
+        Assert.Equal((ObjectGrouping.ByChange, false), (SavedState.Read(odd).Grouping, SavedState.Read(odd).ShowUnchanged));
+        var typed = new GH_LooseChunk("typed");
+        typed.SetString("Grouping", "ByObject");
+        Assert.Equal(ObjectGrouping.ByChange, SavedState.Read(typed).Grouping);
+
+        // Write Model keeps its grouping too.
+        var write = new WriteModelComponent();
+        write.CreateAttributes();
+        write.SetGrouping(ObjectGrouping.ByObject);
+        var w = new GH_LooseChunk("write");
+        Assert.True(write.Write(w));
+        var again = new WriteModelComponent();
+        again.CreateAttributes();
+        Assert.True(again.Read(w));
+        Assert.Equal(ObjectGrouping.ByObject, again.State.Grouping);
+    });
+}

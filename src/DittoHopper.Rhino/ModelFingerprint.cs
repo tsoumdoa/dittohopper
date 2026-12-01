@@ -32,6 +32,8 @@ internal static class ModelSnapshots
             src.Blocks.Add(new SourceBlock(b.Id, b.Name, b.Linked, [.. b.Members.Select(e => new SourceObject(e.Id, e.Shared, e.SharedAttributes, e))]));
         foreach (var o in m.Objects) src.Objects.Add(new SourceObject(o.Id, o.Shared, o.SharedAttributes, o));
         src.Skipped.AddRange(m.Skipped);
+        foreach (var (key, value) in m.DocumentText) src.DocumentText[key] = value;
+        src.Notes = m.Carried.Notes;
         var snapshot = SnapshotReader.ReadShared(src);
         if (m.LiveSource is { } live)
         {

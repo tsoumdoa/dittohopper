@@ -96,11 +96,43 @@ public static class Describe
         _ => "manual",
     };
 
-    /// <summary>One table event: "Layer renamed: Walls → A-WALL · 212 objects".</summary>
-    public static string Event(TableEvent e)
+    /// <summary>One table event: "Layer renamed: Walls → A-WALL · 212 objects"; without <paramref name="count"/>, no "· 212 objects".</summary>
+    public static string Event(TableEvent e, bool count = true)
     {
         string table = e.Table.ToString();
-        string text = e.Kind switch
+        string text = e switch
+        {
+            { Table: TableKind.Document, Property: PropertyKind.Notes } => e.Kind switch
+            {
+                TableEventKind.Added => "Document notes added",
+                TableEventKind.Removed => "Document notes removed",
+                _ => "Document notes changed: " + NotesSummary(e.From, e.To),
+            },
+            { Table: TableKind.Document } => "Document " + Change(new PropertyChange(PropertyKind.UserText, e.Label, e.From, e.To)),
+            _ => EventText(e, table),
+        };
+        if (count && e.AffectedObjects > 0) text += " · " + Plural(e.AffectedObjects, Affected(e));
+        if (e.Inferred) text += " · inferred " + e.Confidence.ToString("0.00", Inv);
+        return text;
+    }
+
+    /// <summary>"1 line changed, 1 added": what a line diff of the notes did.</summary>
+    public static string NotesSummary(string? from, string? to)
+    {
+        var lines = TextDiff.Lines(from, to);
+        int removed = lines.Count(l => l.Kind < 0), added = lines.Count(l => l.Kind > 0), changed = Math.Min(removed, added);
+        var parts = new List<string>();
+        // The first part names the lines: "1 line changed, 2 added", "3 lines removed".
+        string N(int n) => parts.Count == 0 ? Plural(n, "line") : Count(n);
+        if (changed > 0) parts.Add($"{N(changed)} changed");
+        if (added > changed) parts.Add($"{N(added - changed)} added");
+        if (removed > changed) parts.Add($"{N(removed - changed)} removed");
+        return parts.Count == 0 ? "line endings only" : string.Join(", ", parts);
+    }
+
+    private static string EventText(TableEvent e, string table)
+    {
+        return e.Kind switch
         {
             TableEventKind.Renamed => $"{table} renamed: {e.From} → {e.To}",
             TableEventKind.Reparented => $"{table} {e.Label} moved from {e.From ?? "top level"} to {e.To ?? "top level"}",
@@ -113,9 +145,6 @@ public static class Describe
             TableEventKind.PropertyChanged => $"{table} {e.Label} {Name(e.Property)}: {e.From} → {e.To}",
             _ => $"{table} {e.Label} {e.Kind}",
         };
-        if (e.AffectedObjects > 0) text += " · " + Plural(e.AffectedObjects, Affected(e));
-        if (e.Inferred) text += " · inferred " + e.Confidence.ToString("0.00", Inv);
-        return text;
     }
 
     /// <summary>A table event as the cause of an object change: "layer Temp deleted".</summary>

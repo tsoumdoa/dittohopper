@@ -17,14 +17,15 @@ public sealed class ReviewPanel
     /// <summary>Below this canvas zoom the panel draws only its verdict and counts.</summary>
     public const float DetailZoom = 0.6f;
 
-    public enum Part { None, Chip, Tab, Row, Zoom, Select, Prev, Next, Thumb, Track, Grip, Verdict, Message, File, Write, Open, Back, CleanUp }
+    public enum Part { None, Chip, Tab, Row, Zoom, Select, Prev, Next, Thumb, Track, Grip, Verdict, Message, File, Write, Open, Back, CleanUp, Section, Grouping, Twisty, Isolate, Unchanged }
 
     /// <summary>
     /// A clickable part: a chip's <see cref="RowFilter"/> or a tab's <see cref="ReviewTab"/> as <see cref="Index"/>; for a
-    /// row or its card's buttons, the row as painted. A row hit is only acted on while
+    /// row, its twisty or its card's buttons, the row as painted; a section's or sub-group's header, its collapse key in
+    /// <see cref="Key"/>; the By change / By object switch, the <see cref="ObjectGrouping"/>. A row hit is only acted on while
     /// <see cref="PaintedRevision"/> is still the component's revision.
     /// </summary>
-    public readonly record struct Hit(Part Part, RectangleF Rect, int Index, ReviewRow? Row = null);
+    public readonly record struct Hit(Part Part, RectangleF Rect, int Index, ReviewRow? Row = null, string? Key = null);
 
     /// <summary>Everything the panel paints, read from the component once per paint.</summary>
     /// <param name="Source">"A.3dm → this document"; empty without a result.</param>
@@ -43,6 +44,9 @@ public sealed class ReviewPanel
 
         /// <summary>Write Model's files and its Write bar; null for Model Diff.</summary>
         public FileList? Files { get; init; }
+
+        /// <summary>The host draws the shown rows in the viewport (Model Diff): the card offers Isolate, and the Unchanged chip toggles.</summary>
+        public bool Preview { get; init; }
 
         /// <summary>The zoomed-out summary's counts line, instead of the review's.</summary>
         public string? SummaryCounts { get; init; }
@@ -80,6 +84,9 @@ public sealed class ReviewPanel
     public static readonly Color Event = Rgb(0x4b, 0x7b, 0xd8), Unchanged = Rgb(0x9c, 0xa3, 0xaf), Look = Rgb(0xb4, 0x53, 0x09);
     private static readonly Color Body = Rgb(0x37, 0x41, 0x51), Desc = Rgb(0x4b, 0x55, 0x63), Hover = Rgb(0xf1, 0xf3, 0xf5), Focused = Rgb(0xff, 0xf4, 0xdf);
     private static readonly Color FlagBack = Rgb(0xfd, 0xec, 0xd3), FlagInk = Rgb(0x8a, 0x4b, 0x08);
+    // Unchanged context in the viewport (#374151), the "isolated" tag, and the grey "ignorable" tag; section headers' band.
+    public static readonly Color Slate = Rgb(0x37, 0x41, 0x51);
+    private static readonly Color IgnoreBack = Rgb(0xee, 0xf0, 0xf3), Band = Rgb(0xf3, 0xf4, 0xf6), SegBorder = Rgb(0xc7, 0xcb, 0xd1);
     private static readonly Color CardBorder = Rgb(0xf0, 0xd9, 0xae), CardBack = Rgb(0xff, 0xfa, 0xf0), From = Rgb(0x9b, 0x2c, 0x2c), To = Rgb(0x1d, 0x6b, 0x3f);
     private static readonly Color ButtonBorder = Rgb(0xd8, 0xc5, 0x9e), Soft = Rgb(0xee, 0xf0, 0xf3), Track = Rgb(0xe5, 0xe7, 0xeb), Thumb = Rgb(0xc4, 0xc8, 0xce);
 
@@ -134,7 +141,7 @@ public sealed class ReviewPanel
     private static string Label(RowFilter f) => f switch
     {
         RowFilter.NeedsLook => "Needs a look",
-        RowFilter.Events => "Events",
+        RowFilter.Events => "Model",
         RowFilter.Doubled => "In two parts",
         _ => f.ToString(),
     };
@@ -285,10 +292,15 @@ public sealed class ReviewPanel
             cx += cw + 5;
         }
         {
-            string text = review?.UnchangedLabel ?? "Unchanged", count = Describe.Count(review?.UnchangedCount ?? 0);
+            // The dashed chip: with a preview, a toggle that draws the unchanged objects as slate context (off by default).
+            bool toggle = c.Preview && review is { TallyResult: null };
+            string text = (review?.UnchangedLabel ?? "Unchanged") + (toggle ? list.ShowUnchanged ? " · shown" : " · hidden" : "");
+            string count = Describe.Count(review?.UnchangedCount ?? 0);
             float cw = 6 + 8 + 5 + Width(g, text, Small) + 4 + Width(g, count, Caps) + 8;
             if (cx > x + 10 && cx + cw > right - 10) { cx = x + 10; y += chipH + 5; }
-            Chip(g, new RectangleF(cx, y, cw, chipH), Unchanged, text, count, off: false, dashed: true);
+            var rect = new RectangleF(cx, y, cw, chipH);
+            Chip(g, rect, Slate, text, count, off: false, dashed: !(toggle && list.ShowUnchanged), on: toggle && list.ShowUnchanged);
+            if (toggle) Hits.Add(new Hit(Part.Unchanged, rect, 0));
         }
         y += chipH + 7;
         Rule(g, x, right, y);
@@ -611,6 +623,11 @@ public sealed class ReviewPanel
         public void Paint(Graphics g, float x, float y, ReviewRow? hover) => Draw(g, x, y, hover);
     }
 
+    /// <summary>
+    /// The Changes tab: two collapsible sections, Model and Objects (with the By change / By object switch), each with
+    /// collapsible sub-groups; rows that need a look first in each; a row with children has a twisty and shows them
+    /// indented when expanded; the focused row expands into its card.
+    /// </summary>
     private List<Item> ChangesItems(Graphics g, View c, float width)
     {
         var items = new List<Item>();
@@ -626,51 +643,127 @@ public sealed class ReviewPanel
             return items;
         }
         var focused = list.Focused;
+        var isolated = list.Isolated;
         FocusExtent = RectangleF.Empty;
         int shown = 0;
-        var rowIndex = new Dictionary<ReviewRow, int>(ReferenceEqualityComparer.Instance);
-        for (int r = 0; r < review.Rows.Count; r++) rowIndex[review.Rows[r]] = r;
-        foreach (var group in review.Groups)
+        var groups = review.GroupsOf(list.Grouping);
+        foreach (var section in new[] { ReviewSection.Model, ReviewSection.Objects })
         {
-            var rows = group.Rows.Where(list.IsVisible).ToList();
-            if (rows.Count == 0) continue;
-            bool look = group.Kind == ReviewGroupKind.NeedsLook;
-            string label = (look ? "⚠ " : "") + group.Label.ToUpperInvariant();
-            string count = Describe.Count(rows.Count);
-            float top = y;
-            items.Add(new Item
+            var visible = groups.Where(gr => gr.Section == section).Select(gr => (Group: gr, Rows: gr.Rows.Where(list.IsVisible).ToList())).Where(x => x.Rows.Count > 0).ToList();
+            // Objects keeps its header (and its switch) while it has rows in either grouping; Model only while it has rows shown.
+            if (visible.Count == 0 && (section == ReviewSection.Model || review.ObjectGroups(list.Grouping).Count == 0)) continue;
+            string key = PanelState.KeyOf(section);
+            bool open = !list.IsCollapsed(key);
+            items.Add(SectionHeader(g, section, visible.Sum(x => x.Rows.Count), open, key, section == ReviewSection.Objects && review.Groupable ? list.Grouping : null, width, ref y));
+            if (!open) continue;
+            foreach (var (group, rows) in visible)
             {
-                Top = top,
-                Height = 20,
-                Draw = (gg, x, yy, _) =>
+                string gkey = PanelState.KeyOf(group);
+                bool gopen = !list.IsCollapsed(gkey);
+                items.Add(GroupHeader(group.Label, rows.Count, rows.Count(r => r.NeedsLook), gopen, gkey, width, ref y));
+                if (!gopen) continue;
+                foreach (var row in rows)
                 {
-                    Clip(gg, label, Caps, look ? Look : Muted, x + 10, yy + 6, width - 50);
-                    Draw(gg, count, Caps, look ? Look : Muted, x + width - 4 - Width(gg, count, Caps), yy + 6);
-                },
-            });
-            y += 20;
-            foreach (var row in rows)
-            {
-                int i = rowIndex[row];
-                bool isFocused = ReferenceEquals(row, focused);
-                float h = RowHeight(g, review, row, width);
-                float rowTop = y;
-                var item = new Item { Top = rowTop, Height = h, Draw = (gg, x, yy, hover) => PaintRow(gg, review, row, x, yy, width, h, isFocused, ReferenceEquals(row, hover)) };
-                item.Hits.Add(new Hit(Part.Row, new RectangleF(0, rowTop, width, h), i, row));
-                items.Add(item);
-                y += h;
-                shown++;
-                if (isFocused)
-                {
-                    var card = Card(g, c, row, i, width, ref y);
-                    items.Add(card);
-                    FocusExtent = new RectangleF(0, rowTop, width, card.Bottom - rowTop);
+                    AddRow(row, child: false);
+                    shown++;
+                    if (list.IsExpanded(row))
+                        foreach (var kid in row.Children) AddRow(kid, child: true);
                 }
-                else if (ReferenceEquals(row, focused)) FocusExtent = new RectangleF(0, rowTop, width, h);
             }
         }
-        if (shown == 0) items.Add(Message(g, "Every row is hidden by the chips above. Click a chip to show its rows again.", width, ref y));
+        if (shown == 0 && items.Count > 0 && groups.Any(gr => gr.Rows.Any(list.IsVisible)))
+            items.Add(Message(g, "Every section is collapsed. Click a section's name to open it.", width, ref y));
+        else if (shown == 0) items.Add(Message(g, "Every row is hidden by the chips above. Click a chip to show its rows again.", width, ref y));
         return items;
+
+        void AddRow(ReviewRow row, bool child)
+        {
+            bool isFocused = ReferenceEquals(row, focused);
+            var tags = Tags(row, ReferenceEquals(row, isolated));
+            float h = RowHeight(g, row, width, child, tags);
+            float rowTop = y;
+            bool open = list.IsExpanded(row);
+            var item = new Item { Top = rowTop, Height = h, Draw = (gg, x, yy, hover) => PaintRow(gg, row, x, yy, width, h, isFocused, ReferenceEquals(row, hover), child, open, tags) };
+            item.Hits.Add(new Hit(Part.Row, new RectangleF(0, rowTop, width, h), 0, row));
+            // The twisty after the row, so it wins where they overlap (topmost).
+            if (row.Children.Count > 0) item.Hits.Add(new Hit(Part.Twisty, new RectangleF(0, rowTop, Indent(child) + 2, h), 0, row));
+            items.Add(item);
+            y += h;
+            if (isFocused)
+            {
+                var card = Card(g, c, row, width, child, ref y);
+                items.Add(card);
+                FocusExtent = new RectangleF(0, rowTop, width, card.Bottom - rowTop);
+            }
+        }
+    }
+
+    /// <summary>A section's header: ▾ MODEL 3, in a band; Objects' carries the By change / By object switch on the right.</summary>
+    private static Item SectionHeader(Graphics g, ReviewSection section, int count, bool open, string key, ObjectGrouping? grouping, float width, ref float y)
+    {
+        float top = y + (y > 4 ? 4 : 0);
+        const float h = 22;
+        string label = (open ? "▾ " : "▸ ") + section.ToString().ToUpperInvariant();
+        string n = Describe.Count(count);
+        var hits = new List<Hit> { new(Part.Section, new RectangleF(0, top, width, h), (int)section, null, key) };
+        // The switch's two halves, laid out at x = 0 in content coordinates like every hit in the list.
+        var segments = new List<(ObjectGrouping Mode, string Text, RectangleF Rect)>();
+        if (grouping is not null)
+        {
+            float sx = width - 6;
+            foreach (var (mode, text) in new[] { (ObjectGrouping.ByObject, "By object"), (ObjectGrouping.ByChange, "By change") })
+            {
+                float sw = Width(g, text, Tiny) + 12;
+                sx -= sw;
+                var rect = new RectangleF(sx, top + 4, sw, 15);
+                segments.Insert(0, (mode, text, rect));
+                hits.Add(new Hit(Part.Grouping, rect, (int)mode));
+            }
+        }
+        y = top + h;
+        return new Item
+        {
+            Top = top,
+            Height = h,
+            Hits = hits,
+            Draw = (gg, x, yy, _) =>
+            {
+                Fill(gg, Band, new RectangleF(x, yy, width + 10, h), 0);
+                Rule(gg, x, x + width + 10, yy);
+                Draw(gg, label, Caps, Ink, x + 10, yy + 6);
+                Draw(gg, n, Caps, Muted, x + 10 + Width(gg, label, Caps) + 6, yy + 6);
+                if (grouping is not { } current) return;
+                foreach (var (mode, text, r) in segments)
+                {
+                    var rect = new RectangleF(x + r.X, yy + (r.Y - top), r.Width, r.Height);
+                    bool on = mode == current;
+                    Fill(gg, on ? Slate : Color.White, rect, 0);
+                    using (var pen = new Pen(SegBorder, 1)) gg.DrawRectangle(pen, rect.X, rect.Y, rect.Width, rect.Height);
+                    Draw(gg, text, Tiny, on ? Color.White : Muted, rect.X + 6, rect.Y + 1.5f);
+                }
+            },
+        };
+    }
+
+    /// <summary>A sub-group's header: ▾ LAYERS · 2, amber when some of its rows need a look.</summary>
+    private static Item GroupHeader(string label, int count, int look, bool open, string key, float width, ref float y)
+    {
+        float top = y;
+        const float h = 19;
+        string text = (open ? "▾ " : "▸ ") + label.ToUpperInvariant() + " · " + Describe.Count(count);
+        string note = look > 0 ? $"{Describe.Count(look)} {(look == 1 ? "needs" : "need")} a look" : "";
+        y = top + h;
+        return new Item
+        {
+            Top = top,
+            Height = h,
+            Hits = [new Hit(Part.Section, new RectangleF(0, top, width, h), -1, null, key)],
+            Draw = (gg, x, yy, _) =>
+            {
+                Clip(gg, text, Tiny, Muted, x + 14, yy + 5, width - 30 - (note.Length > 0 ? Width(gg, note, Tiny) + 8 : 0));
+                if (note.Length > 0) Draw(gg, note, Tiny, Look, x + width - 4 - Width(gg, note, Tiny), yy + 5);
+            },
+        };
     }
 
     private static Item Message(Graphics g, string text, float width, ref float y)
@@ -681,33 +774,52 @@ public sealed class ReviewPanel
         return new Item { Top = top, Height = h, Draw = (gg, x, yy, _) => Wrapped(gg, text, Text11, Muted, x + 10, yy, width - 20) };
     }
 
-    private float RowHeight(Graphics g, Review review, ReviewRow row, float width)
+    /// <summary>A row's tags: its flags, "ignorable", "isolated".</summary>
+    private static List<(string Text, Color Back, Color Ink)> Tags(ReviewRow row, bool isolated)
     {
-        if (rowHeights.TryGetValue(row, out var known) && known.Width == width) return known.Height;
-        float h = LayoutRow(g, null, review, row, 0, 0, width);
-        rowHeights[row] = (width, h);
+        var tags = row.Flags.Select(f => (f, FlagBack, FlagInk)).ToList();
+        if (row.Ignorable) tags.Add(("ignorable", IgnoreBack, Muted));
+        if (isolated) tags.Add(("isolated", Slate, Color.White));
+        return tags;
+    }
+
+    private float RowHeight(Graphics g, ReviewRow row, float width, bool child, List<(string, Color, Color)> tags)
+    {
+        // Tags change the height (isolated comes and goes), so they are part of what a known height was measured with.
+        int key = tags.Count;
+        if (rowHeights.TryGetValue(row, out var known) && known.Width == width + key * 1e-3f) return known.Height;
+        float h = LayoutRow(g, null, row, 0, 0, width, child, tags);
+        rowHeights[row] = (width + key * 1e-3f, h);
         return h;
     }
 
-    private static void PaintRow(Graphics g, Review review, ReviewRow row, float x, float y, float width, float h, bool focused, bool hover)
+    /// <summary>Where a row's stripe sits: in the left padding, further in for a child row.</summary>
+    private static float Indent(bool child) => child ? 26 : 10;
+
+    private static void PaintRow(Graphics g, ReviewRow row, float x, float y, float width, float h, bool focused, bool hover, bool child, bool open,
+        List<(string, Color, Color)> tags)
     {
         if (focused) Fill(g, Focused, new RectangleF(x, y, width, h), 0);
         else if (hover) Fill(g, Hover, new RectangleF(x, y, width, h), 0);
-        // The status stripe at the left padding, then the row's text.
-        Fill(g, ColorOf(row.Status), new RectangleF(x + 10, y + 5, 4, h - 10), 2);
-        LayoutRow(g, g, review, row, x, y, width);
+        float stripe = x + Indent(child);
+        // The twisty left of the stripe, then the stripe, then the row's text.
+        if (row.Children.Count > 0) Draw(g, open ? "▾" : "▸", Small, Muted, stripe - 9, y + 5);
+        Fill(g, ColorOf(row.Status), new RectangleF(stripe, y + 5, 4, h - 10), 2);
+        LayoutRow(g, g, row, x, y, width, child, tags);
     }
 
     /// <summary>Where a row's text starts, past its status stripe.</summary>
     private const float RowText = 22;
 
-    /// <summary>A row's name, description (two lines at most), flags and layer. Draws when <paramref name="draw"/> is given; returns the height.</summary>
-    private static float LayoutRow(Graphics measure, Graphics? draw, Review review, ReviewRow row, float x, float y, float width)
+    /// <summary>A row's name, description (two lines at most), tags and layer. Draws when <paramref name="draw"/> is given; returns the height.</summary>
+    private static float LayoutRow(Graphics measure, Graphics? draw, ReviewRow row, float x, float y, float width, bool child,
+        List<(string, Color, Color)> tags)
     {
         string where = row.Layer;
         float layer = Math.Min(Width(measure, where, Tiny), width * 0.3f);
-        float content = width - RowText - layer - 18;
-        float left = x + RowText, top = y;
+        float left = x + RowText + (child ? 16 : 0);
+        float content = width - (left - x) - layer - 18;
+        float top = y;
         y += 5;
         if (draw is not null)
         {
@@ -716,37 +828,46 @@ public sealed class ReviewPanel
         }
         y += 15;
         y = Wrapped(draw ?? measure, row.Description, DescFont, Desc, left, y, content, maxLines: 2, draw: draw is not null);
-        if (row.Flags.Count > 0) y = Flags(measure, draw, row.Flags, left, y + 3, content);
+        if (tags.Count > 0) y = Tags(measure, draw, tags, left, y + 3, content);
         return y + 6 - top;
     }
 
-    private static float Flags(Graphics measure, Graphics? draw, IReadOnlyList<string> flags, float x, float y, float width)
+    private static float Tags(Graphics measure, Graphics? draw, List<(string Text, Color Back, Color Ink)> tags, float x, float y, float width)
     {
         float fx = x, h = 14;
-        foreach (var flag in flags)
+        foreach (var (text, back, ink) in tags)
         {
-            float fw = Math.Min(Width(measure, flag, Tiny) + 8, width);
+            float fw = Math.Min(Width(measure, text, Tiny) + 8, width);
             if (fx > x && fx + fw > x + width) { fx = x; y += h + 3; }
             if (draw is not null)
             {
-                Fill(draw, FlagBack, new RectangleF(fx, y, fw, h), 3);
-                Clip(draw, flag, Tiny, FlagInk, fx + 4, y + 1, fw - 8);
+                Fill(draw, back, new RectangleF(fx, y, fw, h), 3);
+                Clip(draw, text, Tiny, ink, fx + 4, y + 1, fw - 8);
             }
             fx += fw + 4;
         }
         return y + h;
     }
 
-    /// <summary>The focused row's card: from → to, why it is flagged, how it was matched, and its buttons.</summary>
-    private static Item Card(Graphics g, View c, ReviewRow row, int index, float width, ref float y)
+    private static readonly Font Mono = new("Consolas", 10.5f, FontStyle.Regular, GraphicsUnit.Pixel);
+
+    /// <summary>
+    /// The focused row's card: from → to, the notes' changed lines, why it is flagged, how it was matched, and its buttons:
+    /// Zoom (Z), Isolate or Exit isolate (Esc) with a preview, and Select in Rhino.
+    /// </summary>
+    private static Item Card(Graphics g, View c, ReviewRow row, float width, bool child, ref float y)
     {
         var review = c.Review!;
         var card = review.Card(row);
-        float left = RowText - 12, cardWidth = width - left - 10, inner = cardWidth - 16;
+        float left = RowText - 12 + (child ? 16 : 0), cardWidth = width - left - 10, inner = cardWidth - 16;
         float top = y;
         var hits = new List<Hit>();
         bool canSelect = c.CanSelect;
         string? status = c.Status;
+        bool isolated = ReferenceEquals(row, c.State.Isolated);
+        var buttons = new List<(string Text, Part Part, bool Enabled)> { ("Zoom (Z)", Part.Zoom, true) };
+        if (c.Preview) buttons.Add((isolated ? "Exit isolate (Esc)" : "Isolate", Part.Isolate, true));
+        buttons.Add(("Select in Rhino", Part.Select, canSelect));
 
         // Measures and draws with the Graphics of the paint that calls it (m), never the one the layout was first built
         // with: the cached item outlives that paint, and its Graphics is disposed after it.
@@ -759,18 +880,24 @@ public sealed class ReviewPanel
                 float b = Value(m, d, change, vx, cy, vw);
                 cy = Math.Max(a, b) + 2;
             }
+            foreach (var line in card.Diff)
+            {
+                if (d is not null) Clip(d, line.ToString(), Mono, line.Kind < 0 ? From : line.Kind > 0 ? To : Muted, px, cy, inner);
+                cy += 13;
+            }
             foreach (var why in card.Why.Take(3))
                 cy = Wrapped(m, why, Tiny, Look, px, cy + 1, inner, maxLines: 2, draw: d is not null);
             cy = Wrapped(m, "Matched by " + card.Badge + " · " + card.Meta, Tiny, Muted, px, cy + 3, inner, maxLines: 2, draw: d is not null);
             if (status is not null) cy = Wrapped(m, status, Tiny, Look, px, cy + 2, inner, maxLines: 3, draw: d is not null);
             cy += 5;
             float bx = px;
-            foreach (var (text, part, enabled) in new[] { ("Zoom to", Part.Zoom, true), ("Select in Rhino", Part.Select, canSelect) })
+            foreach (var (text, part, enabled) in buttons)
             {
                 float bw = Width(m, text, Small) + 14;
+                if (bx > px && bx + bw > px + inner) { bx = px; cy += 21; }
                 var rect = new RectangleF(bx, cy, bw, 17);
-                if (d is not null) Button(d, rect, text, ButtonBorder, Color.White, enabled ? Ink : Unchanged, Small);
-                else hits.Add(new Hit(part, rect, index, row));
+                if (d is not null) Button(d, rect, text, ButtonBorder, part == Part.Isolate && isolated ? Track : Color.White, enabled ? Ink : Unchanged, Small);
+                else hits.Add(new Hit(part, rect, 0, row));
                 bx += bw + 6;
             }
             return cy + 17 + 7 - y0;
@@ -971,13 +1098,14 @@ public sealed class ReviewPanel
         return w;
     }
 
-    private static void Chip(Graphics g, RectangleF r, Color dot, string text, string count, bool off, bool dashed = false)
+    private static void Chip(Graphics g, RectangleF r, Color dot, string text, string count, bool off, bool dashed = false, bool on = false)
     {
         int alpha = off ? 110 : 255;
         using (var path = Round(r, r.Height / 2))
-        using (var fill = new SolidBrush(off ? Color.FromArgb(alpha, Color.White) : Color.White))
-        using (var pen = new Pen(Color.FromArgb(alpha, dashed ? Soft : Line), 1))
+        using (var fill = new SolidBrush(on ? Track : off ? Color.FromArgb(alpha, Color.White) : Color.White))
+        using (var pen = new Pen(on ? Slate : Color.FromArgb(alpha, dashed ? Unchanged : Line), 1))
         {
+            if (dashed) pen.DashPattern = [3, 2];
             g.FillPath(fill, path);
             g.DrawPath(pen, path);
         }

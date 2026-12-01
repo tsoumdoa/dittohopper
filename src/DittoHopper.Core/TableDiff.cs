@@ -113,6 +113,29 @@ internal static class TableDiff
         SimpleEvents(ctx, ctx.Materials, s => s.Materials, s => s.MaterialById, s => s.MaterialUsers, t.Material);
         SimpleEvents(ctx, ctx.Linetypes, s => s.Linetypes, s => s.LinetypeById, s => s.LinetypeUsers, t.Linetype);
         GroupEvents(ctx);
+        DocumentEvents(ctx);
+    }
+
+    /// <summary>
+    /// The document's own user text, key by key (added, removed, changed; with the user-text toggle), and its notes as
+    /// text: <see cref="TableKind.Document"/> events, about no layer and no object.
+    /// </summary>
+    private static void DocumentEvents(DiffContext ctx)
+    {
+        var (a, b) = (ctx.A, ctx.B);
+        if (ctx.Settings.Toggles.UserText)
+            foreach (var key in a.DocumentText.Keys.Union(b.DocumentText.Keys).Order(StringComparer.Ordinal))
+            {
+                string? x = a.DocumentText.GetValueOrDefault(key), y = b.DocumentText.GetValueOrDefault(key);
+                if (x == y) continue;
+                var kind = x is null ? TableEventKind.Added : y is null ? TableEventKind.Removed : TableEventKind.PropertyChanged;
+                Emit(ctx, TableKind.Document, kind, null, null, key, 0, PropertyKind.UserText, x, y, key: key);
+            }
+        if (a.Notes != b.Notes)
+        {
+            var kind = a.Notes is null ? TableEventKind.Added : b.Notes is null ? TableEventKind.Removed : TableEventKind.PropertyChanged;
+            Emit(ctx, TableKind.Document, kind, null, null, "Notes", 0, PropertyKind.Notes, a.Notes, b.Notes);
+        }
     }
 
     private static void LayerEvents(DiffContext ctx)
@@ -181,9 +204,9 @@ internal static class TableDiff
             Ev(PropertyKind.Material, a.MaterialLabel(la.MaterialId), b.MaterialLabel(lb.MaterialId), o => o.Material.Source == ValueSource.ByLayer);
         if (t.PrintWidth && la.PrintWidth != lb.PrintWidth)
             Ev(PropertyKind.PrintWidth, Format.Number(la.PrintWidth), Format.Number(lb.PrintWidth), o => o.PrintWidth.Source == ValueSource.ByLayer);
-        if (la.Visible != lb.Visible)
+        if (t.Visibility && la.Visible != lb.Visible)
             Ev(PropertyKind.Visible, Format.Bool(la.Visible), Format.Bool(lb.Visible), _ => true);
-        if (la.Locked != lb.Locked)
+        if (t.Lock && la.Locked != lb.Locked)
             Ev(PropertyKind.Locked, Format.Bool(la.Locked), Format.Bool(lb.Locked), _ => true);
     }
 
@@ -292,9 +315,11 @@ internal static class TableDiff
 
     private static string Emit(DiffContext ctx, TableKind table, TableEventKind kind, Guid? a, Guid? b, string label, int affected,
         PropertyKind? property = null, string? from = null, string? to = null, bool inferred = false, double confidence = 1,
-        IReadOnlyList<SplitShare>? shares = null)
+        IReadOnlyList<SplitShare>? shares = null, string? key = null)
     {
-        string id = StableId.From("ev", table.ToString(), kind.ToString(), a?.ToString(), b?.ToString(), property?.ToString());
+        // A document user-text event is told apart by its key; every other event keeps the id it always had.
+        string id = key is null ? StableId.From("ev", table.ToString(), kind.ToString(), a?.ToString(), b?.ToString(), property?.ToString())
+            : StableId.From("ev", table.ToString(), kind.ToString(), a?.ToString(), b?.ToString(), property?.ToString(), key);
         ctx.Events.Add(new TableEvent
         {
             Id = id, Table = table, Kind = kind, A = a, B = b, Label = label, Property = property, From = from, To = to,

@@ -69,7 +69,7 @@ public sealed class TextTests
 
         Assert.Equal(DiffSummary.Sentence(r) + Environment.NewLine + "3 change sets · 1 table event", Describe.Summary(r));
         Assert.StartsWith("2 of 5 objects are identical.", Describe.Summary(r));
-        Assert.Equal(["Layer renamed: Walls → A-WALL · 3 objects"], r.TableEvents.Select(Describe.Event));
+        Assert.Equal(["Layer renamed: Walls → A-WALL · 3 objects"], r.TableEvents.Select(e => Describe.Event(e)));
         var changes = r.ChangeSets.Where(s => s.Change is not null).Select(s => Describe.Change(s.Change!)).ToList();
         Assert.Contains("layer Walls → Default", changes);
         Assert.Contains("user text + supplier = FX-02", changes);
