@@ -198,6 +198,8 @@ public sealed class NestLayersGhTests(RhinoHost host, ITestOutputHelper output)
             Assert.Null(FilterModelComponent.ObjectId(new GH_Curve(new LineCurve(Point3d.Origin, new Point3d(1, 0, 0)))));
             Assert.Null(FilterModelComponent.ObjectId(new GH_Integer(3)));
             Assert.Null(FilterModelComponent.ObjectId(new GH_String("panel-0")));
+            Assert.Null(FilterModelComponent.ObjectId(new GH_Guid(Guid.Empty))); // no object's id
+            Assert.Null(FilterModelComponent.ObjectId(new GH_String(Guid.Empty.ToString())));
 
             using var doc = new GH_Document { Enabled = true, FilePath = Path.Combine(folder, "definition.gh") };
             var open = Gh.Add<OpenModelComponent>(doc);
@@ -226,9 +228,48 @@ public sealed class NestLayersGhTests(RhinoHost host, ITestOutputHelper output)
             Gh.Set(filter.Params.Input[1], new GH_String("Facade::*"));
             Gh.Solve(doc);
             Assert.Equal([Id("panel-0")], ((ModelGoo)Gh.Out(filter, 0).Single()).Value.Objects.Select(o => o.Id));
-            Gh.Set(filter.Params.Input[1], new GH_String("MEP"));
+
+            // Review of 5c826c4, item 1: stale picks never make an empty export writable. Export the picks first.
+            var write = Gh.Add<WriteModelComponent>(doc);
+            Gh.Wire(filter.Params.Output[0], write.Params.Input[0]);
+            Gh.Set(write.Params.Input[1], new GH_String("out/picks.3dm"));
             Gh.Solve(doc);
-            Assert.Contains("None of the Objects is in the Model on layers matching MEP.", string.Join("\n", filter.RuntimeMessages(GH_RuntimeMessageLevel.Warning)));
+            write.ClickWrite();
+            Gh.Idle();
+            Assert.Equal(1, write.FilesWritten);
+            Gh.Solve(doc);
+            Assert.Equal(FileStatus.NoChange, write.Files.Single().Plan.Status);
+            void Stale(string error)
+            {
+                Gh.Solve(doc);
+                Assert.Contains(error, string.Join("\n", filter.RuntimeMessages(GH_RuntimeMessageLevel.Error)));
+                Assert.Empty(Gh.Out(filter, 0));
+                Assert.Empty(write.Files);
+                Assert.False(write.Summary.CanWrite);
+            }
+            // Objects and Layers together keep nothing.
+            Gh.Set(filter.Params.Input[1], new GH_String("MEP"));
+            Stale("None of the Objects is in the Model on layers matching MEP (deleted, or from another document): pick them again. Nothing goes out.");
+            Gh.Set<GH_String>(filter.Params.Input[1]); // Layers empty: any layer
+            // Every pick deleted (an id the Model doesn't hold).
+            picks.PersistentData.Clear();
+            picks.PersistentData.Append(new GH_Guid(unknown));
+            picks.ExpireSolution(false);
+            Stale("None of the Objects is in the Model (deleted, or from another document): pick them again. Nothing goes out.");
+            // The empty id: not an object at all.
+            picks.PersistentData.Clear();
+            picks.PersistentData.Append(new GH_Guid(Guid.Empty));
+            picks.ExpireSolution(false);
+            Stale("Objects is connected but holds no object");
+            // A partial match still goes out, with the warning.
+            picks.PersistentData.Append(new GH_Guid(Id("panel-0")));
+            picks.PersistentData.Append(new GH_Guid(unknown));
+            picks.ExpireSolution(false);
+            Gh.Solve(doc);
+            Assert.Contains($"1 object in Objects isn't in the Model (deleted, or from another document): {unknown}.", string.Join("\n", filter.RuntimeMessages(GH_RuntimeMessageLevel.Warning)));
+            Assert.Equal([Id("panel-0")], ((ModelGoo)Gh.Out(filter, 0).Single()).Value.Objects.Select(o => o.Id));
+            Assert.Equal(FileStatus.NoChange, write.Files.Single().Plan.Status); // the export (written with Layers Facade::*) is panel-0
+            write.Params.Input[0].RemoveAllSources();
 
             // Connected but empty: an error, and nothing goes out (so Write Model writes nothing).
             picks.PersistentData.Clear();

@@ -163,8 +163,9 @@ public static class ModelMerge
                     if (!b.Skipped.Contains(s)) b.Skipped.Add(s);
             foreach (var model in models) b.Report.AddRange(model.Report);
             b.Report.AddRange(report);
+            // The current layer follows its layer: to the layer it merged into (an identical clash), or none when it's gone.
             if (first.Settings.CurrentLayer is Guid current && !b.Layers.Any(l => l.Id == current))
-                b.Settings = b.Settings with { CurrentLayer = null };
+                b.Settings = b.Settings with { CurrentLayer = inputs[0].Map.Layers.TryGetValue(current, out var now) && b.Layers.Any(l => l.Id == now) ? now : null };
             b.Lineage = new ModelLineage { MergedFrom = inputs };
             return new MergeResult(b.Build(), [.. report]) { Warnings = [.. warnings] };
         }
@@ -547,8 +548,22 @@ public static class ModelMerge
                 if (Nest is not null && layerOwner[existing] >= 0 && usedParents.Add(path)) report.Add($"Layer '{path}' is already in the model: used as the parent.");
                 return existing;
             }
-            var id = NameUuid.From(Space, "layer-path", path);
-            if (!ids.Add(id)) id = Fresh("layer-path", id, 0, ids);
+            // Nest Layers: the id comes from the path as Rhino compares it (without case), so retyping Parent in another case
+            // keeps it; and it never takes an id one of the input's layers has (a renamed earlier parent, say), which a
+            // moved layer keeps.
+            Guid id;
+            if (Nest is null)
+            {
+                id = NameUuid.From(Space, "layer-path", path);
+                if (!ids.Add(id)) id = Fresh("layer-path", id, 0, ids);
+            }
+            else
+            {
+                string key = path.ToUpperInvariant();
+                id = NameUuid.From(Space, "layer-path", key);
+                for (int n = 1; models[0].Layers.Any(x => x.Id == id) || !ids.Add(id); n++)
+                    id = NameUuid.From(Space, "layer-path", key, n.ToString(System.Globalization.CultureInfo.InvariantCulture));
+            }
             var l = new Layer { Name = name, Id = id, ParentLayerId = parent is int q ? layerAt[q].Id : Guid.Empty };
             l.Index = nextLayer++;
             Register(l, path, -1);

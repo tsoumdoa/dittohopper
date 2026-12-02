@@ -54,6 +54,9 @@ public sealed class NestLayersTests(RhinoHost host, ITestOutputHelper output)
         return path;
     }
 
+    /// <summary>A parent level's id: from its path as Rhino compares it, without case.</summary>
+    private static Guid ParentId(string path) => NameUuid.From("dittohopper-merge", "layer-path", path.ToUpperInvariant());
+
     private static Guid Id(DModel m, string truth) => m.Objects.Single(o => o.SharedAttributes.GetUserString(Model.TruthKey) == truth).Id;
 
     /// <summary>The owner's picks: the panels, the mullions and the Bracket instance on Panels.</summary>
@@ -118,7 +121,7 @@ public sealed class NestLayersTests(RhinoHost host, ITestOutputHelper output)
         Assert.Equal(new[] { "Issue-A", "Issue-A::Facade", "Issue-A::Facade::Panels", "Issue-A::Facade::Mullions", "Issue-A::Fixings" }.Order(),
             nested.LayerPaths.Order());
         var parent = LayerAt(nested, "Issue-A");
-        Assert.Equal(NameUuid.From("dittohopper-merge", "layer-path", "Issue-A"), parent.Id);
+        Assert.Equal(ParentId("Issue-A"), parent.Id);
         Assert.Equal(Guid.Empty, parent.ParentLayerId);
         foreach (var l in filtered.Layers) Assert.Contains(nested.Layers, x => x.Id == l.Id);
         var facade = LayerAt(nested, "Issue-A::Facade");
@@ -191,7 +194,7 @@ public sealed class NestLayersTests(RhinoHost host, ITestOutputHelper output)
         // A deeper parent under it: the existing top level used, the new level made with an id from its path.
         var deeper = ModelMerge.Nest(model, "Issue-A::Consultant", All).Model;
         Assert.Equal(existingId, LayerAt(deeper, "Issue-A").Id);
-        Assert.Equal(NameUuid.From("dittohopper-merge", "layer-path", "Issue-A::Consultant"), LayerAt(deeper, "Issue-A::Consultant").Id);
+        Assert.Equal(ParentId("Issue-A::Consultant"), LayerAt(deeper, "Issue-A::Consultant").Id);
         Assert.Contains("Issue-A::Consultant::Facade::Mullions", deeper.LayerPaths);
         Assert.Contains("Issue-A::Old", deeper.LayerPaths);
     });
@@ -284,14 +287,71 @@ public sealed class NestLayersTests(RhinoHost host, ITestOutputHelper output)
         var result = ModelMerge.Nest(model, "A::B", All);
         foreach (string line in result.Report) output.WriteLine(line);
         var nested = result.Model;
-        Assert.Equal(NameUuid.From("dittohopper-merge", "layer-path", "A"), LayerAt(nested, "A").Id);
+        Assert.Equal(ParentId("A"), LayerAt(nested, "A").Id);
         var b = LayerAt(nested, "A::B");
-        Assert.Equal(NameUuid.From("dittohopper-merge", "layer-path", "A::B"), b.Id);
+        Assert.Equal(ParentId("A::B"), b.Id);
         Assert.Equal(b.Id, LayerAt(nested, "A::B::Facade").ParentLayerId);
         Assert.Contains("A::B::Structure::Columns", nested.LayerPaths);
         Assert.Equal(["A", "A::B"], nested.LayerPaths.Where(p => !p.StartsWith("A::B::", StringComparison.Ordinal)).Order());
         Assert.Contains("Layer 'A' made as the parent.", result.Report);
         Assert.Contains("Layer 'A::B' made as the parent.", result.Report);
         Assert.Contains("3 layers nested under A::B: Facade → A::B::Facade, Structure → A::B::Structure, Fixings → A::B::Fixings.", result.Report);
+    });
+
+    /// <summary>
+    /// Review of 5c826c4, item 2: Parent retyped in another case names the same layers, so the levels it makes keep their
+    /// ids (Rhino compares layer paths without case); the names are as typed. Merge Models' prefix ids are unchanged.
+    /// </summary>
+    [RhinoFact]
+    public void TheParentsIdsIgnoreCase() => host.Run(() =>
+    {
+        var model = ModelReader.FromFile(Tower(Folder("case")));
+        var upper = ModelMerge.Nest(model, "Issue-A::Consultant", All).Model;
+        var lower = ModelMerge.Nest(model, "issue-a::consultant", All).Model;
+        Assert.Equal(LayerAt(upper, "Issue-A").Id, LayerAt(lower, "issue-a").Id);
+        Assert.Equal(LayerAt(upper, "Issue-A::Consultant").Id, LayerAt(lower, "issue-a::consultant").Id);
+        Assert.Contains("issue-a::consultant::Facade", lower.LayerPaths);
+        Assert.Contains("Issue-A::Consultant::Facade", upper.LayerPaths);
+        var merged = ModelMerge.Merge([model], ["Issue-A::"]).Model;
+        Assert.Equal(NameUuid.From("dittohopper-merge", "layer-path", "Issue-A"), LayerAt(merged, "Issue-A").Id);
+    });
+
+    /// <summary>
+    /// Review of 5c826c4, item 3: the current layer follows a moved layer merged into an identical one already at its new
+    /// path, and stays on a moved layer that keeps its id.
+    /// </summary>
+    [RhinoFact]
+    public void TheCurrentLayerFollowsAnIdenticalClash() => host.Run(() =>
+    {
+        var read = ModelReader.FromFile(Tower(Folder("current"), extra: f => Model.Layer(f, "Fixings", Color.Orange, parent: Model.Layer(f, "Issue-A"))));
+        DModel WithCurrent(string path)
+        {
+            var b = read.Edit();
+            b.Settings = b.Settings with { CurrentLayer = LayerAt(read, path).Id };
+            return b.Build();
+        }
+        var merged = ModelMerge.Nest(WithCurrent("Fixings"), "Issue-A", All).Model;
+        Assert.DoesNotContain(merged.Layers, l => l.Id == LayerAt(read, "Fixings").Id); // merged into Issue-A::Fixings
+        Assert.Equal(LayerAt(read, "Issue-A::Fixings").Id, merged.Settings.CurrentLayer);
+        var moved = ModelMerge.Nest(WithCurrent("Facade::Panels"), "Issue-A", All).Model;
+        Assert.Equal(LayerAt(read, "Facade::Panels").Id, moved.Settings.CurrentLayer);
+    });
+
+    /// <summary>
+    /// Review of 5c826c4, item 4: an earlier generated parent, renamed, nested under a new parent of that path keeps its
+    /// id; the new parent takes another, the same on every run.
+    /// </summary>
+    [RhinoFact]
+    public void ANewParentNeverTakesAMovedLayersId() => host.Run(() =>
+    {
+        var earlier = ParentId("Issue-A");
+        var model = ModelReader.FromFile(Tower(Folder("reserved"), extra: f => f.AllLayers.Add(new Layer { Name = "Issue-A (old)", Id = earlier })));
+        var one = ModelMerge.Nest(model, "Issue-A", All).Model;
+        var two = ModelMerge.Nest(model, "Issue-A", All).Model;
+        Assert.Equal(earlier, LayerAt(one, "Issue-A::Issue-A (old)").Id);
+        Assert.NotEqual(earlier, LayerAt(one, "Issue-A").Id);
+        Assert.Equal(LayerAt(one, "Issue-A").Id, LayerAt(two, "Issue-A").Id);
+        Assert.All(model.Layers, l => Assert.Contains(one.Layers, x => x.Id == l.Id));
+        Assert.Equal(one.Layers.Count, one.Layers.Select(l => l.Id).Distinct().Count());
     });
 }

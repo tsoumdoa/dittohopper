@@ -286,28 +286,40 @@ public sealed class FilterModelComponent : DittoComponent
                 AddRuntimeMessage(GH_RuntimeMessageLevel.Error, "Objects is connected but holds no object: pick some, or disconnect it to keep every object. Nothing goes out.");
                 return;
             }
+        }
+        var picked = ids;
+        var result = Cached(ref last, model, Key(glob, ids), m => picked is null ? ModelFilter.Layers(m, glob) : ModelFilter.Objects(m, picked, glob), out bool computed);
+        if (computed) Filters++;
+        if (ids is not null)
+        {
+            // Stale picks keep nothing: an error with nothing out, as connected but empty is, so a Write Model downstream
+            // never offers to overwrite the last export with an empty file.
+            if (result.Objects.Count == 0)
+            {
+                AddRuntimeMessage(GH_RuntimeMessageLevel.Error, (glob.MatchesAll ? "None of the Objects is in the Model" : $"None of the Objects is in the Model on layers matching {glob}") +
+                    " (deleted, or from another document): pick them again. Nothing goes out.");
+                return;
+            }
             var missing = ModelFilter.MissingIds(model, ids);
             if (missing.Count > 0)
                 AddRuntimeMessage(GH_RuntimeMessageLevel.Warning,
                     $"{Describe.Plural(missing.Count, "object")} in Objects {(missing.Count == 1 ? "isn't" : "aren't")} in the Model (deleted, or from another document): " +
                     $"{string.Join(", ", missing.Take(Review.Names))}{(missing.Count > Review.Names ? $" and {Describe.Count(missing.Count - Review.Names)} more" : "")}.");
         }
-        var picked = ids;
-        var result = Cached(ref last, model, Key(glob, ids), m => picked is null ? ModelFilter.Layers(m, glob) : ModelFilter.Objects(m, picked, glob), out bool computed);
-        if (computed) Filters++;
-        if (result.Objects.Count == 0 && (ids is not null || !glob.MatchesAll))
-            AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, ids is null ? $"No objects on layers matching {glob}." :
-                glob.MatchesAll ? "None of the Objects is in the Model." : $"None of the Objects is in the Model on layers matching {glob}.");
+        else if (result.Objects.Count == 0 && !glob.MatchesAll)
+            AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, $"No objects on layers matching {glob}.");
         da.SetData(0, new ModelGoo(result));
     }
 
     /// <summary>
     /// An object's id from an Objects item: a Rhino 8 Model Object (picked in the viewport), referenced geometry, an id,
-    /// or id text. Null for anything else.
+    /// or id text. Null for anything else, and for the empty id, which is no object's.
     /// </summary>
-    internal static Guid? ObjectId(IGH_Goo goo) => goo switch
+    internal static Guid? ObjectId(IGH_Goo goo) => AnyId(goo) is Guid id && id != Guid.Empty ? id : null;
+
+    private static Guid? AnyId(IGH_Goo goo) => goo switch
     {
-        global::Grasshopper.Rhinoceros.ModelContent content => content.Id is Guid id && id != Guid.Empty ? id : null,
+        global::Grasshopper.Rhinoceros.ModelContent content => content.Id,
         IGH_GeometricGoo { IsReferencedGeometry: true } geometry => geometry.ReferenceID,
         GH_Guid guid => guid.Value,
         GH_String text => Guid.TryParse(text.Value?.Trim(), out var id) ? id : null,

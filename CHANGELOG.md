@@ -511,5 +511,9 @@
     that isn't there gets an id from its path (the same on every run), one that is there is used; a clash merges when
     identical and is renamed `Name (file)` and reported when not. Layers picks which top-level layers move. Merge
     Models' own behaviour is unchanged.
+  - Fixed after the review of 5c826c4, each with a test: picks that keep nothing (every id deleted, the empty id, or
+    none on the matching layers) are an error with nothing out, so Write Model can't overwrite an export with an empty
+    file; a parent's id comes from its path without case; a new parent never takes an id one of the input's layers has;
+    the current layer follows a layer merged into an identical one.
   - Write Model's notes lead with Nest Layers' summary ("2 layers nested under Issue-A: Facade → Issue-A::Facade, …");
     the review's layer rows already read "Layer Facade moved from top level to Issue-A" and are unchanged.
