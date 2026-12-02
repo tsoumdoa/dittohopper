@@ -87,9 +87,11 @@ public sealed class ObjectEntry
     internal int SnapshotRuns { get; private set; }
 
     /// <summary>
-    /// The snapshot's geometry (a bare surface as the one-face Brep a document stores it as; otherwise the entry's own
-    /// geometry, which is never changed) and its signature, cached per hash grid and the table names its hash uses
-    /// (<see cref="GeometryHasher.NamesKey"/>: none for most geometry, so a filtered or merged Model reuses the record).
+    /// The snapshot's geometry (a private copy, a bare surface as the one-face Brep a document stores it as) and its
+    /// signature, cached per hash grid and the table names its hash uses (<see cref="GeometryHasher.NamesKey"/>: none for
+    /// most geometry, so a filtered or merged Model reuses the record). Never the entry's own geometry: measuring it (a
+    /// mesh's closed flag, a Brep's boxes) caches derived values that a write would carry, and reading a Model must never
+    /// change it (Sol's second review of PR #16). The diff, the tally and the drawing all query this copy.
     /// </summary>
     internal (GeometryBase Owned, GeometrySignature Signature) Snapshot(double grid, double tolerance, HashNames names)
     {
@@ -98,7 +100,7 @@ public sealed class ObjectEntry
         {
             if (snapshot is { } s && s.Grid == grid && s.Tolerance == tolerance && s.Names == namesKey) return (s.Owned, s.Signature);
         }
-        var owned = SnapshotReader.Normalised(Shared);
+        var owned = SnapshotReader.Owned(Shared);
         var signature = GeometryHasher.Signature(owned, GeometryHasher.Hash(owned, grid, names), tolerance);
         lock (gate)
         {

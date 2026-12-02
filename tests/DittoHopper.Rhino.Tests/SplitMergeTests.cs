@@ -647,6 +647,69 @@ public sealed class SplitMergeTests(RhinoHost host, ITestOutputHelper output)
     });
 
     /// <summary>
+    /// Sol's second review of PR #16 (blocker): reading a Model never changes its shared geometry. A merge of every geometry
+    /// kind and an open terrain mesh, fingerprinted (Write Model's review), tallied (passing) against its inputs, and a Model
+    /// Diff review of the site against a moved copy, its scene and outlines built: each shared object of every Model serialises (normalised) as it did
+    /// before. The snapshot's topology summary used to set the shared mesh's closed flag.
+    /// </summary>
+    [RhinoFact]
+    public void ReadingAModelNeverChangesItsSharedGeometry() => host.Run(() =>
+    {
+        string folder = Folder("read-only");
+        Mesh Terrain(double dz)
+        {
+            var terrain = Mesh.CreateFromPlane(Plane.WorldXY, new Interval(0, 60000), new Interval(0, 40000), 30, 20);
+            for (int i = 0; i < terrain.Vertices.Count; i++)
+            {
+                var p = terrain.Vertices.Point3dAt(i);
+                terrain.Vertices.SetVertex(i, p.X, p.Y, dz + 300 * Math.Sin(p.X / 9000) * Math.Cos(p.Y / 7000));
+            }
+            return terrain;
+        }
+        void Site(File3dm f, double dz)
+        {
+            Model.Setup(f);
+            int site = Model.Layer(f, "Site");
+            Model.Add(f, Terrain(dz), site, "terrain", "Terrain");
+            Model.Add(f, Brep.CreateFromBox(new BoundingBox(new Point3d(0, 0, dz), new Point3d(4000, 3000, dz + 2500))), site, "kiosk");
+            Model.Add(f, TextEntity.Create("Site", new Plane(new Point3d(0, 0, dz), Vector3d.ZAxis), new DimensionStyle(), false, 0, 0), site, "label");
+        }
+        var kinds = Read(folder, "kinds.3dm", f =>
+        {
+            Model.Setup(f);
+            int layer = Model.Layer(f, "Kinds");
+            Samples.AddAll(f, layer);
+            int kit = Model.Block(f, "Kit", [Brep.CreateFromBox(new BoundingBox(Point3d.Origin, new Point3d(500, 500, 500))), Terrain(0)],
+                [new ObjectAttributes { LayerIndex = layer }, new ObjectAttributes { LayerIndex = layer }]);
+            f.Objects.AddInstanceObject(kit, Transform.Translation(9000, 0, 0), Model.Attr(layer, "kit"));
+        });
+        var site = Read(folder, "site.3dm", f => Site(f, 0));
+        var moved = Read(folder, "moved.3dm", f => Site(f, 50));
+        var merged = ModelMerge.Merge([kinds, site], []).Model;
+        var options = new SerializationOptions { WriteUserData = true, WriteRenderMeshes = false, WriteAnalysisMeshes = false };
+        Dictionary<string, string> Bytes() => new[] { ("merged", merged), ("kinds", kinds), ("site", site), ("moved", moved) }
+            .SelectMany(m => m.Item2.Objects.Select(o => ($"{m.Item1} {o.SharedAttributes.GetUserString(Model.TruthKey)} {o.Shared.GetType().Name}", o.Shared))
+                .Concat(m.Item2.Blocks.SelectMany(b => b.Members.Select((e, k) => ($"{m.Item1} {b.Name} member {k} {e.Shared.GetType().Name}", e.Shared)))))
+            .Select(x => (x.Item1, Convert.ToBase64String(ArchiveNormaliser.Normalise(ModelFingerprint.Data(x.Item2.ToJSON(options))))))
+            .ToDictionary(x => x.Item1, x => x.Item2);
+        var before = Bytes();
+        Assert.Contains(before.Keys, k => k.StartsWith("merged terrain Mesh", StringComparison.Ordinal));
+        Assert.Contains("merged Kit member 1 Mesh", before.Keys);
+        foreach (var m in new[] { merged, kinds, site, moved }) _ = m.FingerprintFor(8); // Write Model's review and audit
+        Assert.True(Tally(merged, [kinds, site]).Result.Pass);
+        var diff = RhinoDiff.Diff(site.Snapshot, moved.Snapshot);
+        Assert.NotEmpty(diff.ChangeSets);
+        var run = new DiffRun(diff, site.Snapshot, moved.Snapshot);
+        foreach (var item in DiffScene.Build(run, ghost: true, null)) _ = DiffScene.Outline(item);
+        // The merge against its first input: the instance and its members drawn, as Model Diff's preview builds them.
+        var whole = new DiffRun(RhinoDiff.Diff(kinds.Snapshot, merged.Snapshot), kinds.Snapshot, merged.Snapshot);
+        foreach (var item in DiffScene.Build(whole, ghost: true, null)) _ = DiffScene.Outline(item);
+        var after = Bytes();
+        var changed = before.Keys.Where(k => before[k] != after[k]).ToList();
+        Assert.True(changed.Count == 0, "changed by reading: " + string.Join(", ", changed));
+    });
+
+    /// <summary>
     /// Sol's review of PR #16, item 5: a mesh caches whether it is manifold and its solid orientation, and serialises both,
     /// as it does whether it is closed. Asking a shared mesh either after its Model's fingerprint was taken must not make
     /// the written file differ from it: open and closed meshes, versions 7 and 8.

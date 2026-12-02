@@ -24,7 +24,8 @@ namespace DittoHopper.Core;
 /// </summary>
 public static class ArchiveNormaliser
 {
-    public const uint ClassChunk = 0x00027FFA, ClassId = 0x0002FFFB, ClassData = 0x0002FFFC, UserData = 0x00027FFD, UserDataHeader = 0x0002FFF9;
+    public const uint ClassChunk = 0x00027FFA, ClassId = 0x0002FFFB, ClassData = 0x0002FFFC, UserData = 0x00027FFD, UserDataHeader = 0x0002FFF9,
+        ClassEnd = 0x80027FFF;
     private const uint ShortBit = 0x80000000, CrcBit = 0x00008000;
 
     /// <summary>The offset of the copy count in a user data header: after the class id and the user data id.</summary>
@@ -52,21 +53,32 @@ public static class ArchiveNormaliser
 
     /// <summary>
     /// Only the user data chunks of an object's (normalised) serialization, in order: what an object carries besides its own
-    /// data, for comparing objects whose own data a write changes (text, written as plain text). When the bytes aren't one
-    /// object's class chunk as known, all of them: when in doubt, it differs.
+    /// data, for comparing objects whose own data a write changes (text, written as plain text). Only the layout opennurbs
+    /// writes is taken apart: exactly one class chunk, holding its class id, its data, its user data chunks and its end
+    /// chunk, with nothing before, between or after them. Anything else (a suffix, an unknown chunk, a truncation) returns
+    /// the bytes unchanged, so the comparison is conservative: when in doubt, it differs.
     /// </summary>
     public static byte[] UserDataOnly(ReadOnlySpan<byte> data)
     {
-        if (!Header(data, 0, out uint tcode, out int length) || tcode != ClassChunk) return data.ToArray();
-        var output = new List<byte>();
+        if (!Header(data, 0, out uint tcode, out int length) || tcode != ClassChunk || 12 + length != data.Length) return data.ToArray();
         var span = data.Slice(12, length);
-        int pos = 0;
-        while (Header(span, pos, out uint inner, out int size))
+        var output = new List<byte>();
+        int pos = 0, step = 0; // 0: the class id is next, 1: its data, 2: user data or the end, 3: ended
+        while (pos < span.Length)
         {
-            if (inner == UserData) Append(output, span.Slice(pos, 12 + size));
-            pos += 12 + size;
+            if (step == 3 || !Header(span, pos, out uint inner, out int size)) return data.ToArray();
+            int chunk = 12 + size;
+            switch (step)
+            {
+                case 0 when inner == ClassId: step = 1; break;
+                case 1 when inner == ClassData: step = 2; break;
+                case 2 when inner == UserData: Append(output, span.Slice(pos, chunk)); break;
+                case 2 when inner == ClassEnd: step = 3; break;
+                default: return data.ToArray();
+            }
+            pos += chunk;
         }
-        return [.. output];
+        return step == 3 ? [.. output] : data.ToArray();
     }
 
     /// <summary>

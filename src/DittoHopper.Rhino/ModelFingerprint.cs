@@ -255,10 +255,12 @@ public static class ModelFingerprint
         foreach (var p in t.GetType().GetProperties(System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Instance).OrderBy(p => p.Name, StringComparer.Ordinal))
         {
             if (p.GetIndexParameters().Length > 0 || !p.CanRead || TextIdentity.Contains(p.Name)) continue;
-            object? v;
+            object? v = null;
+            bool read = true;
             try { v = p.GetValue(t); }
-            catch (System.Reflection.TargetInvocationException) { v = "?"; }
-            look[p.Name] = Value(v);
+            catch (System.Reflection.TargetInvocationException) { read = false; }
+            // A value this can't read or compare exactly is unverifiable: it never equals anything, so it is a loss.
+            look[p.Name] = (read ? Exact(v) : null) ?? new ExactHash("unverifiable").Add(Guid.NewGuid()).Finish();
         }
         if (parent is null) look["style"] = new ExactHash("style").Add("none").Finish();
         else
@@ -272,6 +274,49 @@ public static class ModelFingerprint
             look["style"] = new ExactHash("style").Add(Normalised(aligned)).Finish();
         }
         return look;
+    }
+
+    /// <summary>A value's exact hash for <see cref="TextLook"/>, or null when it can't be compared exactly (<see cref="Strict"/>).</summary>
+    internal static UInt128? Exact(object? v)
+    {
+        var h = new ExactHash("text");
+        return Strict(h, v, 0) ? h.Finish() : null;
+    }
+
+    /// <summary>
+    /// Adds a value for <see cref="TextLook"/> exactly, or says it can't: scalars, text, ids, colours and serialisable
+    /// objects as themselves; a struct (a plane, a point) or a font by every public property, each as strictly (a font's
+    /// face, family, weight, bold, italic, underline and the rest; never just its type). Anything else, or a getter that
+    /// throws, can't be compared: false.
+    /// </summary>
+    private static bool Strict(ExactHash h, object? v, int depth)
+    {
+        switch (v)
+        {
+            case null: h.Add((string?)null); return true;
+            case double d: h.Add(d); return true;
+            case float d: h.Add(d); return true;
+            case bool b: h.Add(b); return true;
+            case string s: h.Add(s); return true;
+            case Guid g: h.Add(g); return true;
+            case Enum e: h.Add(e.GetType().FullName).Add(e.ToString("D")); return true;
+            case System.Drawing.Color c: h.Add((long)c.ToArgb()); return true;
+            case ulong u: h.Add(unchecked((long)u)); return true;
+            case IConvertible c when v.GetType().IsPrimitive: h.Add(Convert.ToInt64(c, System.Globalization.CultureInfo.InvariantCulture)); return true;
+            case global::Rhino.Runtime.CommonObject co: h.Add(Normalised(co)); return true;
+        }
+        if (depth >= 3 || !(v.GetType().IsValueType || v is global::Rhino.DocObjects.Font)) return false;
+        h.Add(v.GetType().FullName);
+        foreach (var p in v.GetType().GetProperties(System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Instance).OrderBy(p => p.Name, StringComparer.Ordinal))
+        {
+            if (p.GetIndexParameters().Length > 0 || !p.CanRead) continue;
+            object? x;
+            try { x = p.GetValue(v); }
+            catch (System.Reflection.TargetInvocationException) { return false; }
+            h.Add(p.Name);
+            if (!Strict(h, x, depth + 1)) return false;
+        }
+        return true;
     }
 
     private static readonly HashSet<string> TextIdentity = new(StringComparer.Ordinal)

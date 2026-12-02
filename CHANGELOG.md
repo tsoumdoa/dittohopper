@@ -444,3 +444,12 @@
     5. a mesh's manifold flag and solid orientation are cached and serialised too: settled with its closed flag;
     6. a text's user data and attributes skipped the audit: compared as any object's are;
     7. a merge's tally turned every event round, a document user text too: only renames and moves.
+  - Fixed after Sol's second review of PR #16 (at 5df5447), each with its repro as a test that fails with the fix undone:
+    - reading a Model changed its shared geometry (a tally set an open mesh's closed flag, and Breps, SubD and point
+      clouds moved too): a Model's snapshot, and so the diff, the tally and the drawing, work on a private copy per
+      entry, block members included (a snapshot of 2,985 objects: about 140 ms against 110 ms, about 10 MB more);
+    - a text's fonts were compared by their type alone (Arial and Times New Roman alike): by every field now, and a value
+      that can't be compared exactly is unverifiable, a loss (a text in a font the Model has no style for, which the
+      writer writes in Arial, is now listed);
+    - a text's user data was taken from its serialization leniently (two different suffixes compared alike): only the
+      exact layout opennurbs writes is taken apart, anything else is compared whole.

@@ -144,13 +144,64 @@ public sealed class ModelTests(RhinoHost host, ITestOutputHelper output)
             ("rotated", s => TextEntity.Create("Rotated", Plane.WorldXY, s, false, 0, 0.3)),
             ("in view", s => Make(s, "Faces the view", t => t.TextOrientation = TextOrientation.InView)),
             ("scaled", s => Make(s, "Scaled", t => t.DimensionScale = 5)),
-            ("user data", s => Make(s, "Data", t => t.UserDictionary.Set("weight", 5))));
+            ("user data", s => Make(s, "Data", t => t.UserDictionary.Set("weight", 5))),
+            // A font the Model has no style for: the writer's AddText makes one, the clean-up drops it, and Arial comes back.
+            ("times", s => Make(s, "Serif", t => t.Font = global::Rhino.DocObjects.Font.FromQuartetProperties("Times New Roman", false, false))));
         output.WriteLine("formatted: " + string.Join(" | ", formatted.Losses));
-        Assert.Equal("9 text objects lose their formatting (bold or underlined words, a mask or frame, orientation, scale, wrapping or rotation, say): RhinoCommon's file writer writes text as plain text",
+        Assert.Equal("10 text objects lose their formatting (bold or underlined words, a mask or frame, orientation, scale, wrapping or rotation, say): RhinoCommon's file writer writes text as plain text",
             Assert.Single(formatted.Losses, l => l.Contains("text object")));
         Assert.Equal("1 TextEntity object can't be written exactly: RhinoCommon's file writer drops some of its data (user data, say)",
             Assert.Single(formatted.Losses, l => l.Contains("TextEntity")));
     });
+
+    /// <summary>
+    /// Sol's second review of PR #16, item 1: a text's fonts were compared by their type alone, so Arial and Times New Roman
+    /// looked alike. They are compared by every field now (face, family, weight, bold, italic…); the same font still alike.
+    /// (A text's Font reports a font set on the text itself; a style's font is in its effective style, compared whole.)
+    /// </summary>
+    [RhinoFact]
+    public void ATextsFontIsComparedByItsFields() => host.Run(() =>
+    {
+        string folder = Folder("text-fonts-" + Guid.NewGuid().ToString("N")[..6]);
+        // As the audit sees text: read from a file, the font set on the text (a style's font is in the effective style, compared whole).
+        IReadOnlyDictionary<string, UInt128> Look(string font)
+        {
+            using var doc = RhinoDoc.CreateHeadless(null);
+            var t = TextEntity.Create("Level 03", Plane.WorldXY, doc.DimStyles.Current, false, 0, 0);
+            t.Font = global::Rhino.DocObjects.Font.FromQuartetProperties(font, false, false);
+            doc.Objects.AddText(t);
+            string path = Path.Combine(folder, font + ".3dm");
+            Assert.True(doc.Write3dmFile(path, new FileWriteOptions()));
+            var m = ModelReader.FromFile(path);
+            var text = (TextEntity)m.Objects.Single().Shared;
+            return ModelFingerprint.TextLook(text, m.DimStyles.First(d => d.Id == text.DimensionStyleId));
+        }
+        var arial = Look("Arial");
+        var times = Look("Times New Roman");
+        Assert.NotEqual(arial["Font"], times["Font"]);
+        Assert.Equal(arial, Look("Arial"));
+        // The first character's font, as a text made in memory reports it.
+        using var style = new DimensionStyle();
+        IReadOnlyDictionary<string, UInt128> First(string font)
+        {
+            using var t = TextEntity.Create("Level 03", Plane.WorldXY, style, false, 0, 0);
+            t.Font = global::Rhino.DocObjects.Font.FromQuartetProperties(font, false, false);
+            return ModelFingerprint.TextLook(t, style);
+        }
+        Assert.NotEqual(First("Arial")["FirstCharFont"], First("Times New Roman")["FirstCharFont"]);
+        Assert.Equal(First("Arial")["FirstCharFont"], First("Arial")["FirstCharFont"]);
+        // What can't be compared exactly (a type it doesn't know, a getter that throws) is unverifiable, never "alike".
+        Assert.Null(ModelFingerprint.Exact(new List<int> { 1 }));
+        Assert.Null(ModelFingerprint.Exact(new Throws()));
+        Assert.NotNull(ModelFingerprint.Exact(Plane.WorldXY));
+        Assert.NotEqual(ModelFingerprint.Exact(global::Rhino.DocObjects.Font.FromQuartetProperties("Arial", false, false)),
+            ModelFingerprint.Exact(global::Rhino.DocObjects.Font.FromQuartetProperties("Arial", true, false)));
+    });
+
+    private readonly struct Throws
+    {
+        public int Value => throw new InvalidOperationException("can't be read");
+    }
 
     /// <summary>write-roundtrip: Open → Write to a new path → Open again gives 0 changes and the same fingerprint, in version 8 and 7.</summary>
     [RhinoFact]

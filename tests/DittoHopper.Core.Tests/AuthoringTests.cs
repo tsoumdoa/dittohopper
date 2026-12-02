@@ -174,6 +174,35 @@ public sealed class AuthoringTests
         return Chunk(ArchiveNormaliser.ClassChunk, [.. Chunk(ArchiveNormaliser.ClassId, Crc(new byte[16], 7)), .. Chunk(ArchiveNormaliser.ClassData, Crc(data ?? [1, 2, 3], 9)), .. userData]);
     }
 
+    /// <summary>
+    /// Sol's second review of PR #16, item 2: the user data of an object, for text (whose own data a write rewrites), is
+    /// taken apart only in the layout opennurbs writes (class id, data, user data, end). Two objects with the same user data
+    /// and other own data give the same; any suffix, unknown chunk or missing end gives the bytes back unchanged, so two
+    /// different suffixes never compare alike.
+    /// </summary>
+    [Fact]
+    public void UserDataIsTakenOnlyFromTheKnownLayout()
+    {
+        byte[] Whole(byte[] data, byte[] inside, byte[] after)
+        {
+            var userData = Chunk(ArchiveNormaliser.UserData, [0x22, .. Chunk(0x40008000, Crc(Encoding.UTF8.GetBytes("status=issued"), 5))]);
+            byte[] end = [.. BitConverter.GetBytes(ArchiveNormaliser.ClassEnd), .. new byte[8]];
+            return [.. Chunk(ArchiveNormaliser.ClassChunk, [.. Chunk(ArchiveNormaliser.ClassId, Crc(new byte[16], 7)), .. Chunk(ArchiveNormaliser.ClassData, Crc(data, 9)),
+                .. userData, .. end, .. inside]), .. after];
+        }
+        byte[] One(byte[] data, byte[]? inside = null, byte[]? after = null) => ArchiveNormaliser.UserDataOnly(Whole(data, inside ?? [], after ?? []));
+        // Own data aside: the same user data.
+        Assert.Equal(One([1, 2, 3]), One([4, 5, 6, 7]));
+        Assert.NotEmpty(One([1, 2, 3]));
+        // Unrecognised bytes after the end chunk, or after the class chunk: the whole bytes, so the suffixes tell apart.
+        Assert.NotEqual(One([1, 2, 3], inside: [0xAA]), One([1, 2, 3], inside: [0xBB]));
+        Assert.Equal(Whole([1, 2, 3], [0xAA], []), One([1, 2, 3], inside: [0xAA]));
+        Assert.NotEqual(One([1, 2, 3], after: [0xAA]), One([1, 2, 3], after: [0xBB]));
+        // An unknown chunk where user data goes, or no end chunk: the bytes as they are.
+        var unknown = Chunk(ArchiveNormaliser.ClassChunk, [.. Chunk(ArchiveNormaliser.ClassId, Crc(new byte[16], 7)), .. Chunk(ArchiveNormaliser.ClassData, Crc([1], 9)), .. Chunk(0x00027FF0, [9])]);
+        Assert.Equal(unknown, ArchiveNormaliser.UserDataOnly(unknown));
+    }
+
     /// <summary>Sol's review, item 7: only the copy count (positive or zero) and the header CRC derived from it are normalised.</summary>
     [Fact]
     public void TheNormaliserTouchesOnlyCopyCountsKeepingZeroApart()
