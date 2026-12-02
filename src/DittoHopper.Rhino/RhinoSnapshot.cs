@@ -282,15 +282,32 @@ public sealed class RhinoSnapshot : IDisposable
     }
 }
 
-/// <summary>Diffs two Rhino snapshots with the geometry ladder enabled.</summary>
+/// <summary>
+/// Diffs two Rhino snapshots with the geometry ladder enabled. One diff or tally runs at a time, process-wide
+/// (<see cref="OneAtATime{T}"/>): the ladder reads the snapshots' cached geometry, which Models share, from several
+/// threads within one call (one pair per object, so one thread per piece), and two calls at once could reach the same
+/// piece from two of them (Sol's fifth review of PR #16). A call made while another runs fails at once, never waits: a
+/// lock could deadlock (a plug-in's callback during the ladder that starts a diff on another thread and waits for it,
+/// Sol's sixth review). Grasshopper and Rhino call these from their UI thread, one at a time, so it never fails there.
+/// </summary>
 public static class RhinoDiff
 {
+    private static int running;
+
+    /// <summary>Runs a diff or a tally alone, or throws at once when another is running.</summary>
+    internal static T OneAtATime<T>(Func<T> call)
+    {
+        if (Interlocked.CompareExchange(ref running, 1, 0) != 0) throw new InvalidOperationException("DittoHopper diffs run one at a time");
+        try { return call(); }
+        finally { Volatile.Write(ref running, 0); }
+    }
+
     public static DiffResult Diff(RhinoSnapshot a, RhinoSnapshot b, DiffSettings? settings = null) =>
-        ModelDiff.Diff(a.Model, b.Model, settings, new RhinoGeometryService(a, b));
+        OneAtATime(() => ModelDiff.Diff(a.Model, b.Model, settings, new RhinoGeometryService(a, b)));
 
     /// <summary>The scope-free part of the diff (<see cref="ModelDiff.Match"/>), with Rhino answering the geometry ladder.</summary>
     public static MatchedDiff Match(RhinoSnapshot a, RhinoSnapshot b, DiffSettings? settings = null) =>
-        ModelDiff.Match(a.Model, b.Model, settings, new RhinoGeometryService(a, b));
+        OneAtATime(() => ModelDiff.Match(a.Model, b.Model, settings, new RhinoGeometryService(a, b)));
 }
 
 /// <summary>A live document a snapshot was copied from, and its <see cref="DocumentChanges.Count"/> then.</summary>

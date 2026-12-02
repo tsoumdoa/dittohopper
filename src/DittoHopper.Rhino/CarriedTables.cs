@@ -34,6 +34,9 @@ public sealed class CarriedTables
         Lights = lights;
     }
 
+    /// <summary>The carried tables as kept (a small .3dm archive), read-only: for tests that nothing changes them.</summary>
+    internal ReadOnlyMemory<byte> Archive => archive;
+
     /// <summary>The source's page (layout) unit system, from the carried settings.</summary>
     public global::Rhino.UnitSystem PageUnits => pageUnits.Value;
 

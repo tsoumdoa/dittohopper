@@ -91,11 +91,122 @@ public sealed class ModelTests(RhinoHost host, ITestOutputHelper output)
         Assert.NotNull(origin.Version);
         Assert.Null(origin.Document);
         output.WriteLine("Losses: " + string.Join(" | ", m.Losses));
-        Assert.Contains(m.Losses, l => l.Contains("plain text"));
+        Assert.DoesNotContain(m.Losses, l => l.Contains("text object")); // its text is plain: written as it is
         // The snapshot is derived once and is the diff core's model.
         Assert.Same(m.Snapshot, m.Snapshot);
         Assert.Equal(m.Objects.Count, m.Snapshot.Model.Objects.Count);
     });
+
+    /// <summary>
+    /// Fix pack (0.3.0-beta.4), item 2: text is written as plain text, so a warning is due only when a text has formatting
+    /// the plain text drops. Plain text (made plain, or as rich text with nothing but its font) and a field are written as
+    /// they are: no warning. Bold or underlined words, a second font, a mask, a frame, wrapping and rotation are lost: each
+    /// counted, once. Sol's review of PR #16: an InView text came back InPlane and a dimension scale of 5 came back 1, with
+    /// no warning (a list of fields missed them): what a text shows is compared whole now (<see cref="ModelFingerprint.TextLook"/>).
+    /// Item 6: a text's user data and attributes are audited too; user text it keeps isn't a loss.
+    /// </summary>
+    [RhinoFact]
+    public void OnlyTextWithFormattingTheWriterDropsIsWarned() => host.Run(() =>
+    {
+        string folder = Folder("text-formatting-" + Guid.NewGuid().ToString("N")[..6]);
+        DModel Texts(string name, params (string Name, Func<DimensionStyle, TextEntity> Make)[] texts)
+        {
+            using var doc = RhinoDoc.CreateHeadless(null);
+            doc.ModelUnitSystem = global::Rhino.UnitSystem.Millimeters;
+            foreach (var (label, make) in texts) doc.Objects.AddText(make(doc.DimStyles.Current), new ObjectAttributes { Name = label });
+            string path = Path.Combine(folder, name + ".3dm");
+            Assert.True(doc.Write3dmFile(path, new FileWriteOptions()));
+            return ModelReader.FromFile(path);
+        }
+        TextEntity Make(DimensionStyle s, string words, Action<TextEntity>? set = null)
+        {
+            var t = TextEntity.Create(words, Plane.WorldXY, s, false, 0, 0);
+            set?.Invoke(t);
+            return t;
+        }
+        var plain = Texts("plain",
+            ("plain", s => Make(s, "Level 03")),
+            ("rich but plain", s => TextEntity.CreateWithRichText(@"{\rtf1\deff0{\fonttbl{\f0 Arial;}}\f0\fs20 Level 04\par}", Plane.WorldXY, s, false, 0, 0)),
+            ("field", s => Make(s, "%<FileName()>%")),
+            ("centred", s => Make(s, "Core", t => t.Justification = TextJustification.MiddleCenter)),
+            ("taller", s => Make(s, "Tall", t => t.TextHeight = 7)),
+            ("user text", s => Make(s, "Tagged", t => t.SetUserString("status", "issued"))));
+        output.WriteLine("plain: " + string.Join(" | ", plain.Losses));
+        Assert.DoesNotContain(plain.Losses, l => l.Contains("text object") || l.Contains("TextEntity") || l.Contains("attributes"));
+        var formatted = Texts("formatted",
+            ("plain", s => Make(s, "Level 03")),
+            ("bold word", s => TextEntity.CreateWithRichText(@"{\rtf1\deff0{\fonttbl{\f0 Arial;}}\f0 Level {\b 03}}", Plane.WorldXY, s, false, 0, 0)),
+            ("second font", s => TextEntity.CreateWithRichText(@"{\rtf1\deff0{\fonttbl{\f0 Arial;}{\f1 Courier New;}}\f0 Level {\f1 03}}", Plane.WorldXY, s, false, 0, 0)),
+            ("underlined", s => Make(s, "Note", t => t.SetUnderline(true))),
+            ("masked", s => Make(s, "Masked", t => t.MaskEnabled = true)),
+            ("framed", s => Make(s, "Framed", t => { t.MaskEnabled = true; t.MaskFrame = DimensionStyle.MaskFrame.RectFrame; })),
+            ("wrapped", s => TextEntity.Create("A long note that wraps", Plane.WorldXY, s, true, 300, 0)),
+            ("rotated", s => TextEntity.Create("Rotated", Plane.WorldXY, s, false, 0, 0.3)),
+            ("in view", s => Make(s, "Faces the view", t => t.TextOrientation = TextOrientation.InView)),
+            ("scaled", s => Make(s, "Scaled", t => t.DimensionScale = 5)),
+            ("user data", s => Make(s, "Data", t => t.UserDictionary.Set("weight", 5))),
+            // A font the Model has no style for: the writer's AddText makes one, the clean-up drops it, and Arial comes back.
+            ("times", s => Make(s, "Serif", t => t.Font = global::Rhino.DocObjects.Font.FromQuartetProperties("Times New Roman", false, false))));
+        output.WriteLine("formatted: " + string.Join(" | ", formatted.Losses));
+        Assert.Equal("10 text objects lose their formatting (bold or underlined words, a mask or frame, orientation, scale, wrapping or rotation, say): RhinoCommon's file writer writes text as plain text",
+            Assert.Single(formatted.Losses, l => l.Contains("text object")));
+        Assert.Equal("1 TextEntity object can't be written exactly: RhinoCommon's file writer drops some of its data (user data, say)",
+            Assert.Single(formatted.Losses, l => l.Contains("TextEntity")));
+    });
+
+    /// <summary>
+    /// Sol's second review of PR #16, item 1: a text's fonts were compared by their type alone, so Arial and Times New Roman
+    /// looked alike. They are compared by every field now (face, family, weight, bold, italic…); the same font still alike.
+    /// (A text's Font reports a font set on the text itself; a style's font is in its effective style, compared whole.)
+    /// </summary>
+    [RhinoFact]
+    public void ATextsFontIsComparedByItsFields() => host.Run(() =>
+    {
+        string folder = Folder("text-fonts-" + Guid.NewGuid().ToString("N")[..6]);
+        // As the audit sees text: read from a file, the font set on the text (a style's font is in the effective style, compared whole).
+        IReadOnlyDictionary<string, UInt128> Look(string font)
+        {
+            using var doc = RhinoDoc.CreateHeadless(null);
+            var t = TextEntity.Create("Level 03", Plane.WorldXY, doc.DimStyles.Current, false, 0, 0);
+            t.Font = global::Rhino.DocObjects.Font.FromQuartetProperties(font, false, false);
+            doc.Objects.AddText(t);
+            string path = Path.Combine(folder, font + ".3dm");
+            Assert.True(doc.Write3dmFile(path, new FileWriteOptions()));
+            var m = ModelReader.FromFile(path);
+            var text = (TextEntity)m.Objects.Single().Shared;
+            return ModelFingerprint.TextLook(text, m.DimStyles.First(d => d.Id == text.DimensionStyleId));
+        }
+        var arial = Look("Arial");
+        var times = Look("Times New Roman");
+        Assert.NotEqual(arial["Font"], times["Font"]);
+        Assert.Equal(arial, Look("Arial"));
+        // The first character's font, as a text made in memory reports it.
+        using var style = new DimensionStyle();
+        IReadOnlyDictionary<string, UInt128> First(string font)
+        {
+            using var t = TextEntity.Create("Level 03", Plane.WorldXY, style, false, 0, 0);
+            t.Font = global::Rhino.DocObjects.Font.FromQuartetProperties(font, false, false);
+            return ModelFingerprint.TextLook(t, style);
+        }
+        Assert.NotEqual(First("Arial")["FirstCharFont"], First("Times New Roman")["FirstCharFont"]);
+        Assert.Equal(First("Arial")["FirstCharFont"], First("Arial")["FirstCharFont"]);
+        // What can't be compared exactly (a type it doesn't know, a getter that throws) is unverifiable, never "alike".
+        Assert.Null(ModelFingerprint.Exact(new List<int> { 1 }));
+        Assert.Null(ModelFingerprint.Exact(new Throws()));
+        Assert.NotNull(ModelFingerprint.Exact(Plane.WorldXY));
+        Assert.NotEqual(ModelFingerprint.Exact(Plane.WorldXY), ModelFingerprint.Exact(Plane.WorldYZ));
+        // Sol's third review, item 6: a struct that keeps its values in fields (two different Vector2 hashed alike by their
+        // properties) can't be compared: unverifiable.
+        Assert.Null(ModelFingerprint.Exact(new System.Numerics.Vector2(1, 2)));
+        Assert.Null(ModelFingerprint.Exact(new System.Numerics.Vector2(3, 4)));
+        Assert.NotEqual(ModelFingerprint.Exact(global::Rhino.DocObjects.Font.FromQuartetProperties("Arial", false, false)),
+            ModelFingerprint.Exact(global::Rhino.DocObjects.Font.FromQuartetProperties("Arial", true, false)));
+    });
+
+    private readonly struct Throws
+    {
+        public int Value => throw new InvalidOperationException("can't be read");
+    }
 
     /// <summary>write-roundtrip: Open → Write to a new path → Open again gives 0 changes and the same fingerprint, in version 8 and 7.</summary>
     [RhinoFact]

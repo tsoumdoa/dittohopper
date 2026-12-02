@@ -445,7 +445,9 @@ public sealed class ModelDiffComponent : DittoComponent, IReviewHost
             AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, "A tally doesn't use Scope: it checks that every object is in exactly one part. Gate limits it to layers.");
         TallyRun run;
         Review review;
-        string names = string.Join('\u001f', parts.Select(p => p.Name));
+        // The input kind is part of the key: a path and a wired Model can give the same snapshot and name, and only the Model
+        // carries provenance (Sol's review of PR #16, item 3).
+        string names = string.Join('\u001f', parts.Select(p => (p.Model is null ? "path:" : "model:") + p.Name));
         var key = settings with { ScopeGlob = null, ScopeGlobs = null };
         if (tallied is { } c && ReferenceEquals(c.Whole, whole) && c.Parts.Count == parts.Count && c.Parts.Zip(parts).All(z => ReferenceEquals(z.First, z.Second.Part))
             && c.Names == names && c.Settings == key && c.Gate.SequenceEqual(gate.Text, StringComparer.Ordinal))

@@ -168,28 +168,37 @@ public static class ModelFingerprint
     /// Checks the file a write builds, as read back, against what it was meant to hold: each object's geometry and
     /// attributes (block members included) and each block definition must serialise as the Model's, normalised as for the
     /// fingerprint. What differs is listed as a loss by kind, so Write never says "no change" for data it would drop.
-    /// Text (its own loss) and SubD (whose data holds a runtime serial) aren't compared.
+    /// Text is written as plain text, so it is compared by what it shows (<see cref="TextLook"/>) and its user data, not byte
+    /// for byte; SubD (whose data holds a runtime serial) isn't compared.
     /// </summary>
     private static void Audit(Model m, File3dm back, IReadOnlyDictionary<Guid, (GeometryBase Geometry, ObjectAttributes Attributes)> written, List<string> losses, byte[] bytes)
     {
         var kinds = new SortedDictionary<string, int>(StringComparer.Ordinal);
-        int attributes = 0, texts = 0;
+        int attributes = 0, texts = 0, formatted = 0;
         foreach (var (id, (g, a)) in written)
         {
             if (back.Objects.FindId(id) is not { } o) continue; // left out: the build said so
             if (g is TextEntity meantText)
             {
-                // Text is written as plain text (its own loss), but its words, height, plane and style must come back as meant.
+                // Text is written as plain text: its words, height, plane and style must come back as meant, and what it shows
+                // (TextLook) must too, or its formatting is lost (a plain text written as plain text loses nothing). Its own data
+                // isn't the same bytes, so its user data is compared by itself, as the rest of an object's is below.
                 if (o.Geometry is not TextEntity got || got.PlainText != meantText.PlainText || got.TextHeight != meantText.TextHeight
                     || got.Plane != meantText.Plane || got.DimensionStyleId != meantText.DimensionStyleId && back.AllDimStyles.Any(d => d.Id == meantText.DimensionStyleId))
                     texts++;
-                continue;
+                else if (!TextLook(got, back.AllDimStyles.FirstOrDefault(d => d.Id == got.DimensionStyleId)).SequenceEqual(TextLook(meantText, m.DimStyles.FirstOrDefault(d => d.Id == meantText.DimensionStyleId))))
+                    formatted++;
+                if (!Verified(meantText, o.Geometry))
+                    kinds[g.GetType().Name] = kinds.GetValueOrDefault(g.GetType().Name) + 1;
             }
-            var meant = g.Duplicate();
-            Settle(meant);
-            Settle(o.Geometry);
-            if (!Normalised(meant).AsSpan().SequenceEqual(Normalised(o.Geometry)))
-                kinds[g.GetType().Name] = kinds.GetValueOrDefault(g.GetType().Name) + 1;
+            else
+            {
+                var meant = g.Duplicate();
+                Settle(meant);
+                Settle(o.Geometry);
+                if (!Normalised(meant).AsSpan().SequenceEqual(Normalised(o.Geometry)))
+                    kinds[g.GetType().Name] = kinds.GetValueOrDefault(g.GetType().Name) + 1;
+            }
             // A block member's own id is reassigned by the write: its attributes are compared without it.
             bool member = o.Attributes.IsInstanceDefinitionObject;
             if (!Normalised(member ? Anonymous(a) : a).AsSpan().SequenceEqual(Normalised(member ? Anonymous(o.Attributes) : o.Attributes))) attributes++;
@@ -198,6 +207,8 @@ public static class ModelFingerprint
             losses.Add($"{Describe.Plural(n, kind + " object")} can't be written exactly: RhinoCommon's file writer drops some of {(n == 1 ? "its" : "their")} data (user data, say)");
         if (texts > 0)
             losses.Add($"{Describe.Plural(texts, "text object")} can't be written with {(texts == 1 ? "its" : "their")} words, height, plane or style as {(texts == 1 ? "it is" : "they are")}");
+        if (formatted > 0)
+            losses.Add($"{Describe.Plural(formatted, "text object")} {(formatted == 1 ? "loses its" : "lose their")} formatting (bold or underlined words, a mask or frame, orientation, scale, wrapping or rotation, say): RhinoCommon's file writer writes text as plain text");
         if (attributes > 0)
             losses.Add($"{Describe.Plural(attributes, "object")} can't keep all {(attributes == 1 ? "its" : "their")} attributes: RhinoCommon's file writer drops some (user data, say)");
         var blocks = new List<string>();
@@ -217,13 +228,107 @@ public static class ModelFingerprint
                     d.Name = meant.Name;
                     d.Id = meant.Id;
                 }
-                if (!Normalised(meant, meant.GetObjectIds()).AsSpan().SequenceEqual(Normalised(d, ids))) blocks.Add($"'{b.Name}'");
+                // RhinoCommon leaves a definition's managed user data out of its serialization, so it is compared item by
+                // item too: another plug-in's data the writer can't carry is listed (Sol's fourth review of PR #16).
+                if (!Normalised(meant, meant.GetObjectIds()).AsSpan().SequenceEqual(Normalised(d, ids)) || !Verified(meant, d)) blocks.Add($"'{b.Name}'");
             }
         }
         finally { renamed?.Dispose(); }
         if (blocks.Count > 0)
             losses.Add($"block definition{(blocks.Count == 1 ? "" : "s")} {string.Join(", ", blocks)} can't be written exactly: RhinoCommon's file writer drops some of {(blocks.Count == 1 ? "its" : "their")} data (its units or user data, say)");
     }
+
+    /// <summary>
+    /// What a text shows, value by value (a key per value, for the audit to compare and a test to name): every public
+    /// property of the text itself (orientation, dimension scale, rich text, justification, mask, wrapping, rotation,
+    /// DrawForward and whatever a later RhinoCommon adds), and its effective dimension style (its parent with its overrides
+    /// applied) whole, as the tally compares a member annotation's style. Only identity is set aside: which style entry it
+    /// points to and how (the style id, the parent and override objects, the font's table index), checked on its own, and
+    /// the effective style's id, index, name and parent. User data is the audit's own check (reading a text's
+    /// <c>UserDictionary</c> attaches one), and whether a file holds it isn't what it shows. Taken from a copy, its rich
+    /// text settled first: a text just read from a file reports its rich text in another form until it is first asked for.
+    /// When in doubt, it differs.
+    /// </summary>
+    internal static IReadOnlyDictionary<string, UInt128> TextLook(TextEntity text, global::Rhino.DocObjects.DimensionStyle? parent)
+    {
+        var look = new SortedDictionary<string, UInt128>(StringComparer.Ordinal);
+        using var t = (TextEntity)text.Duplicate();
+        _ = t.RichText;
+        foreach (var p in t.GetType().GetProperties(System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Instance).OrderBy(p => p.Name, StringComparer.Ordinal))
+        {
+            if (p.GetIndexParameters().Length > 0 || !p.CanRead || TextIdentity.Contains(p.Name)) continue;
+            object? v = null;
+            bool read = true;
+            try { v = p.GetValue(t); }
+            catch (System.Reflection.TargetInvocationException) { read = false; }
+            // A value this can't read or compare exactly is unverifiable: it never equals anything, so it is a loss.
+            look[p.Name] = (read ? Exact(v) : null) ?? new ExactHash("unverifiable").Add(Guid.NewGuid()).Finish();
+        }
+        if (parent is null) look["style"] = new ExactHash("style").Add("none").Finish();
+        else
+        {
+            using var effective = t.GetDimensionStyle(parent);
+            using var aligned = effective.Duplicate();
+            aligned.Id = Guid.Empty;
+            aligned.Index = 0;
+            aligned.Name = "";
+            aligned.ParentId = Guid.Empty;
+            look["style"] = new ExactHash("style").Add(Normalised(aligned)).Finish();
+        }
+        return look;
+    }
+
+    /// <summary>A value's exact hash for <see cref="TextLook"/>, or null when it can't be compared exactly (<see cref="Strict"/>).</summary>
+    internal static UInt128? Exact(object? v)
+    {
+        var h = new ExactHash("text");
+        return Strict(h, v, 0) ? h.Finish() : null;
+    }
+
+    /// <summary>
+    /// Adds a value for <see cref="TextLook"/> exactly, or says it can't: scalars, text, ids, colours and serialisable
+    /// objects as themselves; a struct (a plane, a point) or a font by every public property, each as strictly (a font's
+    /// face, family, weight, bold, italic, underline and the rest; never just its type). Anything else, or a getter that
+    /// throws, can't be compared: false.
+    /// </summary>
+    private static bool Strict(ExactHash h, object? v, int depth)
+    {
+        switch (v)
+        {
+            case null: h.Add((string?)null); return true;
+            case double d: h.Add(d); return true;
+            case float d: h.Add(d); return true;
+            case bool b: h.Add(b); return true;
+            case string s: h.Add(s); return true;
+            case Guid g: h.Add(g); return true;
+            case Enum e: h.Add(e.GetType().FullName).Add(e.ToString("D")); return true;
+            case System.Drawing.Color c: h.Add((long)c.ToArgb()); return true;
+            case ulong u: h.Add(unchecked((long)u)); return true;
+            case IConvertible c when v.GetType().IsPrimitive: h.Add(Convert.ToInt64(c, System.Globalization.CultureInfo.InvariantCulture)); return true;
+            case global::Rhino.Runtime.CommonObject co: h.Add(Normalised(co)); return true;
+        }
+        // By properties only where the properties are the whole value: RhinoCommon's planes, points, vectors and intervals,
+        // and a font. Any other struct (a System.Numerics.Vector2 keeps its values in fields) or type can't be compared.
+        if (depth >= 3 || v is not (Plane or Point3d or Vector3d or Point2d or Vector2d or Interval or global::Rhino.DocObjects.Font)) return false;
+        h.Add(v.GetType().FullName);
+        foreach (var p in v.GetType().GetProperties(System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Instance).OrderBy(p => p.Name, StringComparer.Ordinal))
+        {
+            if (p.GetIndexParameters().Length > 0 || !p.CanRead) continue;
+            object? x;
+            try { x = p.GetValue(v); }
+            catch (System.Reflection.TargetInvocationException) { return false; }
+            h.Add(p.Name);
+            if (!Strict(h, x, depth + 1)) return false;
+        }
+        return true;
+    }
+
+    private static readonly HashSet<string> TextIdentity = new(StringComparer.Ordinal)
+    {
+        nameof(TextEntity.DimensionStyleId), nameof(TextEntity.DimensionStyle), nameof(TextEntity.ParentDimensionStyle),
+        nameof(TextEntity.HasPropertyOverrides), "FontIndex",
+        nameof(TextEntity.IsDocumentControlled), nameof(TextEntity.HasUserData), nameof(TextEntity.UserDictionary), nameof(TextEntity.UserData),
+    };
 
     /// <summary>The fingerprint of a file as read (from disk, or from bytes), without its .3dm version.</summary>
     public static Fingerprint Of(File3dm f) => Entries(f).Build();
@@ -345,13 +450,104 @@ public static class ModelFingerprint
 
     private sealed record Box(object? Value);
 
-    /// <summary>An object's opennurbs serialization, normalised (<see cref="ArchiveNormaliser"/>), with volatile ids zeroed.</summary>
+    /// <summary>
+    /// An object's opennurbs serialization, normalised (<see cref="ArchiveNormaliser"/>), with volatile ids zeroed. It never
+    /// changes the object: a SubD's cached boxes are serialised, so a settled copy is serialised instead, as its copies below.
+    /// </summary>
     internal static byte[] Normalised(global::Rhino.Runtime.CommonObject o, IReadOnlyList<Guid>? members = null)
     {
-        if (o is SubD settled) Settle(settled); // its cached boxes are serialised: always the same state, as its copies below
-        var bytes = ArchiveNormaliser.Normalise(Data(o.ToJSON(Options)), members);
-        return o is SubD s ? WithoutSerial(s, bytes) : bytes;
+        if (o is not SubD subd) return ArchiveNormaliser.CanonicalUserData(ArchiveNormaliser.Normalise(Data(o.ToJSON(Options)), members));
+        using var settled = (SubD)subd.Duplicate();
+        Settle(settled);
+        return ArchiveNormaliser.CanonicalUserData(WithoutSerial(settled, ArchiveNormaliser.Normalise(Data(settled.ToJSON(Options)), members)));
     }
+
+    /// <summary>
+    /// An object's user data as serialised, one chunk per piece in a canonical order, when each piece attached to it is
+    /// accounted for by a chunk of its own in its own bytes: as many chunks as pieces, each chunk's user data id distinct
+    /// and one the object holds (<c>UserDataList.Contains</c>), and no managed piece that declines to be written
+    /// (ShouldWrite false). Null otherwise: a piece another plug-in's data RhinoCommon leaves out of a definition's
+    /// serialization, a piece never written, two chunks of one id (an unbalanced writer can make them stand in for a
+    /// missing piece), or bytes that can't be taken apart. Sol's fifth and sixth reviews of PR #16.
+    /// </summary>
+    internal static IReadOnlyList<byte[]>? CoveredUserData(global::Rhino.Runtime.CommonObject o) => CoveredUserData(o, Normalised(o));
+
+    /// <summary><see cref="CoveredUserData(global::Rhino.Runtime.CommonObject)"/> of <paramref name="o"/> given its normalised bytes (a test hook).</summary>
+    internal static IReadOnlyList<byte[]>? CoveredUserData(global::Rhino.Runtime.CommonObject o, byte[] normalised)
+    {
+        if (ArchiveNormaliser.UserDataPieces(normalised) is not { } pieces || pieces.Count != o.UserData.Count) return null;
+        var ids = new HashSet<Guid>();
+        foreach (var piece in pieces)
+            if (!ids.Add(piece.Id) || !o.UserData.Contains(piece.Id)) return null;
+        foreach (var data in o.UserData)
+            if (data is { ShouldWrite: false }) return null; // (native pieces enumerate as null)
+        return [.. pieces.Select(p => p.Chunk)];
+    }
+
+    /// <summary>
+    /// The one rule for user data (Sol's fifth and sixth reviews of PR #16): <paramref name="copy"/> (what is compared,
+    /// kept or written in <paramref name="original"/>'s place: a remapped member, an aligned table entry, a rebuilt instance,
+    /// a definition or object read back; or the original itself) holds the same user data only when every piece on the
+    /// ORIGINAL is covered by its own bytes (<see cref="CoveredUserData(global::Rhino.Runtime.CommonObject)"/>, checked before any copy, which may
+    /// reset a piece), and the copy's chunks are exactly those. Anything else is unverifiable, so never "the same".
+    /// </summary>
+    internal static bool Verified(global::Rhino.Runtime.CommonObject original, global::Rhino.Runtime.CommonObject copy) =>
+        CoveredUserData(original) is { } mine
+        && (ReferenceEquals(original, copy) || ArchiveNormaliser.UserDataPieces(Normalised(copy)) is { } theirs
+            && theirs.Count == mine.Count && theirs.Zip(mine).All(z => z.First.Chunk.AsSpan().SequenceEqual(z.Second)));
+
+    /// <summary>
+    /// The kinds of <paramref name="original"/>'s user data that fail <see cref="Verified"/> against <paramref name="copy"/>:
+    /// a managed piece by its type's name (not written, not in the bytes, or not the same in the copy), a native piece (user
+    /// text, say) as "native user data", and "unreadable user data" when the original's bytes can't be taken apart.
+    /// </summary>
+    internal static IReadOnlyList<string> Unverified(global::Rhino.Runtime.CommonObject original, global::Rhino.Runtime.CommonObject copy)
+    {
+        var failed = new SortedSet<string>(StringComparer.Ordinal);
+        var mine = ArchiveNormaliser.UserDataPieces(Normalised(original));
+        var theirs = ArchiveNormaliser.UserDataPieces(Normalised(copy));
+        if (mine is null) return ["unreadable user data"];
+        static Dictionary<Guid, List<byte[]>> ById(IReadOnlyList<ArchiveNormaliser.UserDataPiece>? pieces) =>
+            (pieces ?? []).GroupBy(p => p.Id).ToDictionary(g => g.Key, g => g.Select(p => p.Chunk).ToList());
+        var before = ById(mine);
+        var after = ById(theirs);
+        bool Same(Guid id) => before.TryGetValue(id, out var a) && a.Count == 1 && after.TryGetValue(id, out var b) && b.Count == 1 && a[0].AsSpan().SequenceEqual(b[0]);
+        var managed = new HashSet<Guid>();
+        foreach (var data in original.UserData)
+        {
+            if (data is null) continue;
+            var id = data.GetType().GUID;
+            managed.Add(id);
+            if (!data.ShouldWrite || !Same(id)) failed.Add(data.GetType().Name);
+        }
+        foreach (var id in before.Keys.Where(id => !managed.Contains(id)))
+            if (!Same(id)) failed.Add("native user data");
+        if (failed.Count == 0 && !Verified(original, copy)) failed.Add("unverifiable user data");
+        return [.. failed];
+    }
+
+    /// <summary>
+    /// An object's own Rhino user dictionary (what <c>UserDictionary</c> returns), read without adding one: that getter
+    /// attaches an empty dictionary to an object that has none, which would change a Model's shared data (Sol's third
+    /// review of PR #16). Rhino's type exactly: another plug-in's subclass of the user dictionary is its own user data,
+    /// carried whole or listed by the audit, never mistaken for this one (fourth review).
+    /// </summary>
+    internal static global::Rhino.Collections.ArchivableDictionary? DictionaryOf(global::Rhino.Runtime.CommonObject o)
+    {
+        foreach (var data in o.UserData)
+            if (data is global::Rhino.DocObjects.Custom.UserDictionary dictionary && data.GetType() == RhinoDictionary) return dictionary.Dictionary; // (native-only items enumerate as null)
+        return null;
+    }
+
+    /// <summary>The type of Rhino's own user dictionary (internal to RhinoCommon), as its <c>UserDictionary</c> getter makes it.</summary>
+    private static readonly Lazy<Type> rhinoDictionary = new(() =>
+    {
+        using var probe = new Point(Point3d.Origin);
+        _ = probe.UserDictionary;
+        return probe.UserData[0].GetType();
+    });
+
+    private static Type RhinoDictionary => rhinoDictionary.Value;
 
     /// <summary>
     /// A SubD's data holds a runtime counter, and CRCs that follow from it, which every read and copy changes, at a place
@@ -391,9 +587,12 @@ public static class ModelFingerprint
         Normalised(a).AsSpan().SequenceEqual(Normalised(b));
 
     /// <summary>
-    /// Geometry caches some derived values (bounding boxes, whether a Brep is solid) the first time they are asked for,
-    /// and serializes them; writing a file asks for them. Settle them first, so geometry as read, as written and as read
-    /// back prints alike. The values are derived, so this changes nothing the geometry means.
+    /// Geometry caches some derived values (bounding boxes, whether a Brep is solid, whether a mesh is closed) the first
+    /// time they are asked for, and serializes them; writing a file, a snapshot or a review asks for them. Settle them
+    /// first, so geometry as read, as written and as read back prints alike, whatever was asked of it before. The values
+    /// are derived, so this changes nothing the geometry means. (A mesh's closed flag: a snapshot's topology summary sets
+    /// it on the Model's shared mesh after its fingerprint was taken, so a write of an open mesh never settled. Its manifold
+    /// and solid orientation flags are cached and serialised alike, so they are settled too.)
     /// </summary>
     internal static void Settle(GeometryBase g)
     {
@@ -404,6 +603,12 @@ public static class ModelFingerprint
             _ = b.IsSolid;
             foreach (var f in b.Faces) f.GetBoundingBox(false);
             foreach (var e in b.Edges) e.GetBoundingBox(false);
+        }
+        else if (g is Mesh m)
+        {
+            _ = m.IsClosed;
+            _ = m.IsManifold();
+            _ = m.SolidOrientation();
         }
     }
 

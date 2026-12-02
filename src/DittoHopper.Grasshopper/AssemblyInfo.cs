@@ -13,7 +13,7 @@ public sealed class AssemblyInfo : GH_AssemblyInfo
     public override string AuthorContact => "https://github.com/tsoumdoa/dittohopper";
     public override GH_LibraryLicense License => GH_LibraryLicense.opensource;
     public override Bitmap Icon => Icons.Logo(24);
-    /// <summary>The release version with its pre-release tag (0.3.0-beta.3), as the Yak manifest and package name have it.</summary>
+    /// <summary>The release version with its pre-release tag (0.3.0-beta.4), as the Yak manifest and package name have it.</summary>
     public override string Version =>
         typeof(AssemblyInfo).Assembly.GetCustomAttributes(typeof(System.Reflection.AssemblyInformationalVersionAttribute), false)
             is [System.Reflection.AssemblyInformationalVersionAttribute { InformationalVersion: { Length: > 0 } v }, ..]

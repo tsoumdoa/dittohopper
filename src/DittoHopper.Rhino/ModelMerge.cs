@@ -60,6 +60,7 @@ public static class ModelMerge
     public static string? FileOf(Model m) =>
         m.SourceFiles.FirstOrDefault() is { } path ? Path.GetFileNameWithoutExtension(path) : null;
 
+
     private sealed class Merger(IReadOnlyList<Model> models, IReadOnlyList<string> prefixes)
     {
         private readonly List<string> report = [], warnings = [], lost = [];
@@ -77,10 +78,14 @@ public static class ModelMerge
         private readonly Dictionary<string, int> hatchByName = new(StringComparer.OrdinalIgnoreCase); // name → place in b.HatchPatterns
         private readonly HashSet<string> groupNames = new(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<string, BlockEntry> blockByName = new(StringComparer.OrdinalIgnoreCase);
+        /// <summary>The members each registered definition had in its own model, before any remap: what the rule checks.</summary>
+        private readonly Dictionary<string, IReadOnlyList<ObjectEntry>> membersAsRead = new(StringComparer.OrdinalIgnoreCase);
         private readonly HashSet<Guid> objectIds = [];
         private readonly Dictionary<string, (int Model, string Value)> text = new(StringComparer.Ordinal);
         private int nextLayer, nextMaterial, nextLinetype, nextStyle, nextGroup, nextHatch;
-        private int mergedLayers, mergedTables, layerState, reassigned, keyClashes;
+        private int mergedLayers, mergedTables, layerState, reassigned, keyClashes, prefixedLayerIds;
+        /// <summary>Each layer id the models brought, with every path it had in its own model (before any prefix).</summary>
+        private readonly Dictionary<Guid, HashSet<string>> layerPathsById = [];
         private readonly List<string> stateLayers = [];
         private readonly Dictionary<string, Guid> stableKeys = new(StringComparer.Ordinal);
 
@@ -108,6 +113,8 @@ public static class ModelMerge
             if (mergedTables > 0) report.Add($"{Describe.Plural(mergedTables, "block definition, material, linetype, dimension style or hatch pattern", "block definitions, materials, linetypes, dimension styles or hatch patterns")} in more than one model {(mergedTables == 1 ? "is" : "are")} identical: merged.");
             if (layerState > 0)
                 report.Add($"{Describe.Plural(layerState, "merged layer")} differ{(layerState == 1 ? "s" : "")} only in visible, locked or expanded ({string.Join(", ", stateLayers.Take(Review.Names))}{(stateLayers.Count > Review.Names ? $" and {Describe.Count(stateLayers.Count - Review.Names)} more" : "")}): working state, so the earlier model's is kept.");
+            if (prefixedLayerIds > 0)
+                report.Add($"{Describe.Plural(prefixedLayerIds, "layer")} under the prefix {(prefixedLayerIds == 1 ? "has" : "have")} the same path and id as an earlier model's layer (files from one template): {(prefixedLayerIds == 1 ? "it is a layer of its own, with a new id" : "each is a layer of its own, with a new id")} derived from the old one.");
             if (reassigned > 0) Warn($"{Describe.Plural(reassigned, "object id")} {(reassigned == 1 ? "was" : "were")} in more than one model (two files from one template, say): the later object{(reassigned == 1 ? " gets" : "s get")} a new id, derived from the old one, its model's position and file, so a rerun gives the same ids.");
             if (keyClashes > 0) Warn($"{Describe.Plural(keyClashes, "object")} share{(keyClashes == 1 ? "s" : "")} a stable key ({DiffSettings.DefaultStableKey}) with an object of another model: both keep their user text, and Model Diff will pair only one of each.");
 
@@ -174,7 +181,7 @@ public static class ModelMerge
             foreach (var lt in model.Linetypes)
             {
                 if (scale != 1 && lt.SegmentCount > 0) patterned++;
-                if (linetypeByName.TryGetValue(lt.Name ?? "", out int existing) && Same(Aligned(new Linetype(lt)), Aligned(new Linetype(b.Linetypes.First(t => t.Index == existing)))))
+                if (linetypeByName.TryGetValue(lt.Name ?? "", out int existing) && b.Linetypes.First(t => t.Index == existing) is var other && Same(Aligned(new Linetype(lt)), Aligned(new Linetype(other)), lt, other))
                 {
                     linetypes[lt.Index] = existing;
                     mergedTables++;
@@ -195,7 +202,7 @@ public static class ModelMerge
             var materials = new Dictionary<int, int>();
             foreach (var mat in model.Materials)
             {
-                if (materialByName.TryGetValue(mat.Name ?? "", out int existing) && Same(Aligned(new Material(mat)), Aligned(new Material(b.Materials.First(t => t.Index == existing)))))
+                if (materialByName.TryGetValue(mat.Name ?? "", out int existing) && b.Materials.First(t => t.Index == existing) is var other && Same(Aligned(new Material(mat)), Aligned(new Material(other)), mat, other))
                 {
                     materials[mat.Index] = existing;
                     mergedTables++;
@@ -219,7 +226,7 @@ public static class ModelMerge
                 var p = model.HatchPatterns[k];
                 int index = model.HatchPatternIndices[k];
                 string pname = p.Name ?? "";
-                if (hatchByName.TryGetValue(pname, out int at) && Same(Aligned(new HatchPattern(p)), Aligned(new HatchPattern(b.HatchPatterns[at]))))
+                if (hatchByName.TryGetValue(pname, out int at) && Same(Aligned(new HatchPattern(p)), Aligned(new HatchPattern(b.HatchPatterns[at])), p, b.HatchPatterns[at]))
                 {
                     hatches[index] = b.HatchIndices[at];
                     mergedTables++;
@@ -364,10 +371,11 @@ public static class ModelMerge
             bool isBase = i == 0;
             var map = new Dictionary<int, int>();
             var byId = model.Layers.GroupBy(l => l.Id).ToDictionary(g => g.Key, g => g.First());
+            var originals = ModelFilter.Paths(model); // once per model: a path looked up per layer made a merge quadratic
             var values = new TemplateValues(file, model.Name, i);
             string prefix = Prefix(i);
             var done = new HashSet<Guid>();
-            int clashes = 0;
+            int clashes = 0, prefixed = 0;
             var moved = new List<string>();
             void Visit(Layer l, int depth)
             {
@@ -375,6 +383,13 @@ public static class ModelMerge
                 Layer? parent = l.ParentLayerId != Guid.Empty && byId.TryGetValue(l.ParentLayerId, out var p) ? p : null;
                 if (parent is not null) Visit(parent, depth + 1);
                 string name = l.Name ?? "";
+                string original = originals.GetValueOrDefault(l.Index) ?? name;
+                // Under a prefix, a layer whose id an earlier model's layer had at the same path, and only there (one
+                // template), is expected to be another layer now: said once in the Report. An id an earlier model had at any
+                // other path is a real conflict, warned.
+                bool template = layerPathsById.TryGetValue(l.Id, out var seen) && seen.Count == 1 && seen.Contains(original);
+                if (seen is null) layerPathsById[l.Id] = seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                seen.Add(original);
                 int? parentIndex = parent is not null && map.TryGetValue(parent.Index, out int pi) ? pi : null;
                 if (parent is null && prefix.Length > 0)
                 {
@@ -404,7 +419,8 @@ public static class ModelMerge
                     name = renamed;
                 }
                 Guid id = Own("layer", l.Id, i, ref clashes);
-                if (id != l.Id) moved.Add($"'{PathIn(model, l)}' → '{parentPath + name}'");
+                if (id != l.Id && prefix.Length > 0 && template) prefixed++;
+                else if (id != l.Id) moved.Add($"'{original}' → '{parentPath + name}'");
                 Guid parentId = parentIndex is int q ? layerAt[q].Id : Guid.Empty;
                 Layer entry = l;
                 bool same = isBase && id == l.Id && name == l.Name && parentId == l.ParentLayerId && linetype == l.LinetypeIndex && material == l.RenderMaterialIndex;
@@ -423,9 +439,10 @@ public static class ModelMerge
             }
             foreach (var l in model.Layers) Visit(l, 0);
             if (moved.Count > 0)
-                Warn($"{Tag(i)}: {Describe.Plural(moved.Count, "layer")} {(moved.Count == 1 ? "has" : "have")} the id of an earlier model's layer at another path (one template, or a layer two parts share, such as the one their block definitions' members sit on): " +
+                Warn($"{Tag(i)}: {Describe.Plural(moved.Count, "layer")} {(moved.Count == 1 ? "has" : "have")} the id of an earlier model's layer at another path (one template, with a layer renamed in one of them, say): " +
                     $"a layer of {(moved.Count == 1 ? "its" : "their")} own with a new id ({string.Join(", ", moved.Take(Review.Names))}{(moved.Count > Review.Names ? $" and {Describe.Count(moved.Count - Review.Names)} more" : "")}). A diff against the original shows what moved to {(moved.Count == 1 ? "it" : "them")}; a tally of the merge decides by its provenance.");
-            idClashes += clashes - moved.Count;
+            idClashes += clashes - moved.Count - prefixed;
+            prefixedLayerIds += prefixed;
             return map;
         }
 
@@ -448,20 +465,16 @@ public static class ModelMerge
             }
             a.LinetypeIndex = linetype;
             a.RenderMaterialIndex = material;
+            // The earlier layer's own references, from its own entry (Sol's sixth review: a copy through its serialization
+            // comes back with no material, so a layer with one never matched an exact copy of itself).
+            e.LinetypeIndex = earlier.LinetypeIndex;
+            e.RenderMaterialIndex = earlier.RenderMaterialIndex;
             a.IsVisible = earlier.IsVisible;
             a.IsLocked = earlier.IsLocked;
             a.IsExpanded = earlier.IsExpanded;
             a.SetPersistentVisibility(earlier.GetPersistentVisibility());
             a.SetPersistentLocking(earlier.GetPersistentLocking());
-            return Same(a, e);
-        }
-
-        private static string PathIn(Model model, Layer l)
-        {
-            var byId = model.Layers.GroupBy(x => x.Id).ToDictionary(g => g.Key, g => g.First());
-            var names = new List<string> { l.Name ?? "" };
-            for (var p = l; p.ParentLayerId != Guid.Empty && byId.TryGetValue(p.ParentLayerId, out var parent) && names.Count < 100; p = parent) names.Insert(0, parent.Name ?? "");
-            return string.Join("::", names);
+            return Same(a, e, later, earlier);
         }
 
         /// <summary>A parent layer a prefix asks for under <paramref name="parent"/>: the one already there, or a new one with an id from its path.</summary>
@@ -499,7 +512,7 @@ public static class ModelMerge
             foreach (var blk in Ordered(model.Blocks))
             {
                 var members = blk.Members.Select(e => remap.Entry(e, e.Id)).ToList();
-                if (blockByName.TryGetValue(blk.Name, out var existing) && SameBlock(blk, members, existing))
+                if (blockByName.TryGetValue(blk.Name, out var existing) && SameBlock(blk, members, existing, membersAsRead[blk.Name]))
                 {
                     map[blk.Id] = existing.Id;
                     mergedTables++;
@@ -516,6 +529,7 @@ public static class ModelMerge
                 var entry = same ? blk : blk with { Id = id, Name = name, Members = members };
                 b.Blocks.Add(entry);
                 blockByName[name] = entry;
+                membersAsRead[name] = blk.Members;
                 map[blk.Id] = id;
             }
             remap.DeferAnnotations = false;
@@ -532,17 +546,29 @@ public static class ModelMerge
         /// definition holding an annotation is compared before the styles are merged, so it differs ("when in doubt"); so
         /// does one read from a file beside one made in code, whose definition data can't be compared.
         /// </summary>
-        private static bool SameBlock(BlockEntry blk, List<ObjectEntry> members, BlockEntry existing)
+        private static bool SameBlock(BlockEntry blk, List<ObjectEntry> members, BlockEntry existing, IReadOnlyList<ObjectEntry> existingAsRead)
         {
             if (blk.Description != existing.Description || blk.Url != existing.Url || blk.UrlDescription != existing.UrlDescription
                 || blk.SourceArchive != existing.SourceArchive || !blk.UserText.SequenceEqual(existing.UserText) || members.Count != existing.Members.Count
                 || members.Any(e => e.Shared is AnnotationBase) || existing.Members.Any(e => e.Shared is AnnotationBase))
                 return false;
             if ((blk.Definition is null) != (existing.Definition is null)) return false;
+            // The rule for user data (Sol's fifth and sixth reviews, ModelFingerprint.Verified): each definition, and each
+            // member as its model holds it (before the merge's remap, whose copy can reset a piece), every piece covered by
+            // its own bytes; and what is compared (the remapped member, its attributes without their id) carrying exactly
+            // those. A definition or member that isn't is kept apart: renamed and reported.
+            if (blk.Definition is { } d1 && !ModelFingerprint.Verified(d1, d1) || existing.Definition is { } d2 && !ModelFingerprint.Verified(d2, d2)) return false;
             if (blk.Definition is { } mine && existing.Definition is { } theirs && !SameDefinitionData(mine, theirs)) return false;
-            static string Key(ObjectEntry e) =>
-                Convert.ToHexString(ModelFingerprint.Normalised(e.Shared)) + "|" + Convert.ToHexString(ModelFingerprint.Normalised(ModelFingerprint.Anonymous(e.SharedAttributes)));
-            return members.Select(Key).Order(StringComparer.Ordinal).SequenceEqual(existing.Members.Select(Key).Order(StringComparer.Ordinal), StringComparer.Ordinal);
+            static string? Key(ObjectEntry asRead, ObjectEntry compared)
+            {
+                using var attributes = ModelFingerprint.Anonymous(compared.SharedAttributes);
+                if (!ModelFingerprint.Verified(asRead.Shared, compared.Shared) || !ModelFingerprint.Verified(asRead.SharedAttributes, attributes)) return null;
+                return Convert.ToHexString(ModelFingerprint.Normalised(compared.Shared)) + "|" + Convert.ToHexString(ModelFingerprint.Normalised(attributes));
+            }
+            var mineKeys = blk.Members.Zip(members, Key).ToList();
+            var theirKeys = existingAsRead.Zip(existing.Members, Key).ToList();
+            if (mineKeys.Concat(theirKeys).Any(k => k is null)) return false;
+            return mineKeys.Order(StringComparer.Ordinal).SequenceEqual(theirKeys.Order(StringComparer.Ordinal), StringComparer.Ordinal);
         }
 
         /// <summary>
@@ -557,7 +583,8 @@ public static class ModelMerge
             && Own(d) is { } mine && Own(like) is { } theirs && mine.AsSpan().SequenceEqual(theirs);
 
         private static byte[]? Own(InstanceDefinitionGeometry d) =>
-            ArchiveNormaliser.NormaliseDefinition(ModelFingerprint.Data(d.ToJSON(new SerializationOptions { WriteUserData = true, WriteRenderMeshes = false, WriteAnalysisMeshes = false })), d.GetObjectIds(), d.Id);
+            ArchiveNormaliser.NormaliseDefinition(ModelFingerprint.Data(d.ToJSON(new SerializationOptions { WriteUserData = true, WriteRenderMeshes = false, WriteAnalysisMeshes = false })), d.GetObjectIds(), d.Id)
+                is { } own ? ArchiveNormaliser.CanonicalUserData(own) : null; // user data is a set: its order isn't the definition's
 
         /// <summary>
         /// The model's dimension styles, parents first, scaled when the model is, their arrow blocks and parent mapped into
@@ -588,7 +615,7 @@ public static class ModelMerge
                 if (Block(d.ArrowBlockId2) is var a2 && a2 != d.ArrowBlockId2) candidate.ArrowBlockId2 = a2;
                 if (Block(d.LeaderArrowBlockId) is var la && la != d.LeaderArrowBlockId) candidate.LeaderArrowBlockId = la;
                 if (d.ParentId != Guid.Empty && map.TryGetValue(d.ParentId, out var parent) && parent != d.ParentId) candidate.ParentId = parent;
-                if (styleByName.TryGetValue(d.Name ?? "", out var existing) && Same(Aligned(candidate.Duplicate()), Aligned(existing.Duplicate())))
+                if (styleByName.TryGetValue(d.Name ?? "", out var existing) && Same(Aligned(candidate.Duplicate()), Aligned(existing.Duplicate()), d, existing))
                 {
                     map[d.Id] = existing.Id;
                     mergedTables++;
@@ -596,7 +623,7 @@ public static class ModelMerge
                 }
                 string name = styleByName.ContainsKey(d.Name ?? "") ? Renamed("Dimension style", d.Name ?? "", file, styleByName.ContainsKey, i) : d.Name ?? "";
                 Guid id = Own("dimstyle", d.Id, i, ref idClashes);
-                bool unchanged = isBase && id == d.Id && name == d.Name && Same(Aligned(candidate.Duplicate()), Aligned(d.Duplicate()));
+                bool unchanged = isBase && id == d.Id && name == d.Name && Same(Aligned(candidate.Duplicate()), Aligned(d.Duplicate()), d, d);
                 var entry = unchanged ? d : candidate;
                 if (!unchanged)
                 {
@@ -665,7 +692,14 @@ public static class ModelMerge
             return g;
         }
 
-        private static bool Same(global::Rhino.Runtime.CommonObject a, global::Rhino.Runtime.CommonObject c) => ModelFingerprint.Same(a, c);
+        /// <summary>
+        /// Two table entries are the same when their aligned copies serialise alike, and each original's user data passes the
+        /// rule against its copy (<see cref="ModelFingerprint.Verified"/>: checked on the originals, since a copy can reset a
+        /// piece and make it look covered).
+        /// </summary>
+        private static bool Same(global::Rhino.Runtime.CommonObject a, global::Rhino.Runtime.CommonObject c,
+            global::Rhino.Runtime.CommonObject originalA, global::Rhino.Runtime.CommonObject originalC) =>
+            ModelFingerprint.Verified(originalA, a) && ModelFingerprint.Verified(originalC, c) && ModelFingerprint.Same(a, c);
 
         private static T Aligned<T>(T component) where T : ModelComponent
         {
@@ -690,6 +724,7 @@ public static class ModelMerge
         public Func<Guid, DimensionStyle?> MergedStyles { get; set; } = _ => null;
 
         private int unrestored, fields, userData, scaledAnnotations;
+        private readonly SortedSet<string> userDataKinds = new(StringComparer.Ordinal);
 
         /// <summary>While definitions are added: annotations are left as they are, for <see cref="Annotation"/> once the maps are whole.</summary>
         public bool DeferAnnotations { get; set; }
@@ -712,7 +747,7 @@ public static class ModelMerge
             if (fields > 0)
                 lose($"{tag}: {Describe.Plural(fields, "text")} {(fields == 1 ? "has a field" : "have fields")} naming an object the merge gave a new id: the field{S(fields)} still name{(fields == 1 ? "s" : "")} the old one");
             if (userData > 0)
-                lose($"{tag}: {Describe.Plural(userData, "block instance")} pointed at a merged or renamed definition had plug-in user data that can't be kept on the new instance (user text and the user dictionary are): left out");
+                lose($"{tag}: {Describe.Plural(userData, "block instance")} pointed at a merged or renamed definition had plug-in user data that can't be verified as kept ({string.Join(", ", userDataKinds)}): RhinoCommon's copy of it isn't, piece by piece, the original as serialised, so it may be changed or left out");
             _ = scaledAnnotations;
         }
 
@@ -832,13 +867,17 @@ public static class ModelMerge
                         if (r.Xform.TryGetInverse(out var inverse)) placed.Transform(t * inverse);
                         return placed;
                     }
-                    // Another definition: a new instance (its definition can't be changed in place), with the user text and
-                    // the user dictionary copied; any other user data is counted as lost.
+                    // Another definition: a new instance (its definition can't be changed in place), its user data copied by
+                    // RhinoCommon itself, every piece with its type and payload (never by hand: another plug-in's subclass of
+                    // the user dictionary carries more than its entries; Sol's fourth review of PR #16). Then verified: the
+                    // new instance's user data must serialise as the original's, or the instance is listed as losing it.
                     var made = new InstanceReferenceGeometry(def, t);
-                    var strings = r.GetUserStrings();
-                    foreach (string? k in strings.AllKeys) if (k is not null) made.SetUserString(k, strings[k]);
-                    if (r.UserDictionary.Count > 0) made.UserDictionary.ReplaceContentsWith(r.UserDictionary);
-                    if (made.UserData.Count < r.UserData.Count) userData++;
+                    global::Rhino.DocObjects.Custom.UserData.Copy(r, made);
+                    if (!ModelFingerprint.Verified(r, made))
+                    {
+                        userData++;
+                        userDataKinds.UnionWith(ModelFingerprint.Unverified(r, made));
+                    }
                     return made;
                 }
                 case AnnotationBase ann:

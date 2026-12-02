@@ -414,3 +414,88 @@
     away and back forgets a pending double-click.
   - Fixed after Sol's next confirmation (at a76b7e0): the document switch is judged by the event's new document, so a
     switch made inside another (a solution end switching back) still forgets the gesture.
+- Fix pack, version 0.3.0-beta.4 (the owner's four fixes after trying the 0.3.0-beta.3 samples), each with a test that
+  fails with the fix undone:
+  - **Write settles.** After a merge with an open mesh (the sample kit's site.3dm terrain), every click on Write rewrote
+    the file ("read back it differs from the Model (a round-trip loss): no reviewable change; 1 object differs").
+    Cause: Write Model took the merged Model's fingerprint, then the tally's snapshot asked the shared mesh whether it is
+    closed, a derived flag opennurbs caches and serialises, so each write carried a flag the fingerprint didn't. The
+    fingerprint now settles a mesh's closed flag as it does bounding boxes and a Brep's solid flag; every geometry kind was
+    checked, and only this flag moved. Merge → Write → Write again skips the file: its bytes and modified time stay.
+  - **Text is warned only when it loses formatting.** "N text objects are written as plain text" was on every file with
+    text. The write's audit now compares each text as read back by what it shows (rich text, justification, mask and
+    frame, wrapping, rotation) and lists only those that lose something; plain text written as plain text isn't listed.
+  - **A `{File}::` prefix no longer warns about layer ids.** A template's layer (the same path and id in each file)
+    under a prefix is a layer of its own with a new id, as expected: one Report line for the merge says how many. An id
+    an earlier model has at another path is still a warning naming each layer.
+  - **The tally's renames read old → new.** A part a merge was made from is the older side, so its events read part →
+    whole ("Layer renamed: Annotation → Annotation (facade)"); before, a merge's rows read backwards. Split parts and
+    parts without provenance read whole → part, as before.
+  - Fixed after Sol's review of PR #16 (at 2bbf7b0), each with its repro as a test that fails with the fix undone:
+    1. text could lose what it shows unlisted (an InView text written InPlane, a dimension scale of 5 written as 1): the
+       audit compares every public property of the text and its effective dimension style whole, identity aside; any
+       difference is a formatting loss;
+    2. one layer id on Walls, then Slabs, then Walls again under a prefix counted the third as a template match: every
+       path an id was seen at is kept, and only an id seen at one path is expected;
+    3. a .3dm path on a tally's B could inherit a merge's provenance through the file cache (its events read part →
+       whole, and a template id passed that a fresh read fails as ambiguous): only a wired Model carries provenance,
+       repeated Models count among wired ones, and the tally cache is keyed by each input's kind;
+    4. a merge was quadratic in layers (two files of 4,000: 5.1 s): each model's layer paths are built once (79 ms);
+    5. a mesh's manifold flag and solid orientation are cached and serialised too: settled with its closed flag;
+    6. a text's user data and attributes skipped the audit: compared as any object's are;
+    7. a merge's tally turned every event round, a document user text too: only renames and moves.
+  - Fixed after Sol's second review of PR #16 (at 5df5447), each with its repro as a test that fails with the fix undone:
+    - reading a Model changed its shared geometry (a tally set an open mesh's closed flag, and Breps, SubD and point
+      clouds moved too): a Model's snapshot, and so the diff, the tally and the drawing, work on a private copy per
+      entry, block members included (a snapshot of 2,985 objects: about 140 ms against 110 ms, about 10 MB more);
+    - a text's fonts were compared by their type alone (Arial and Times New Roman alike): by every field now, and a value
+      that can't be compared exactly is unverifiable, a loss (a text in a font the Model has no style for, which the
+      writer writes in Arial, is now listed);
+    - a text's user data was taken from its serialization leniently (two different suffixes compared alike): only the
+      exact layout opennurbs writes is taken apart, anything else is compared whole.
+  - Fixed after Sol's third review of PR #16 (at fe42e24), each with a test that fails with the fix undone. One test now
+    holds the invariant that nothing changes an input Model (fingerprints, losses, Write Model's review, Merge, Split,
+    Filter, tallies, a review and its drawing, over every geometry kind and blocks of SubD, mesh, Brep and text):
+    - Merge's block comparison settled the inputs' SubD members: a SubD is serialised from a settled copy;
+    - the writer and Merge attached empty user dictionaries to clean definitions and instances (a clean instance
+      pointed at a deduplicated definition then reported lost plug-in data): dictionaries are read without attaching;
+    - a block member was copied per snapshot: each entry keeps one private copy, shared by every snapshot;
+    - a tally's provenance built snapshots of merge inputs nobody wired: inputs are matched by reference;
+    - the user data extractor accepted any end-chunk value and class-id length: only 0 and 20 bytes;
+    - a text value in a struct other than RhinoCommon's planes, points, vectors and intervals was compared by its
+      properties (two Vector2 alike): unverifiable now.
+  - Fixed after Sol's fourth review of PR #16 (at c6838e2), each with a test that fails with the fix undone:
+    - Merge could lose another plug-in's user data silently: an instance it rebuilt had its user dictionary's entries
+      copied into Rhino's own (a subclass with an extra field lost it and its type, and with both kinds attached Rhino's
+      keys went), and nothing was listed. RhinoCommon's own copy (`UserData.Copy`) is used, and the copy is verified
+      piece by piece as serialised, or the instance is listed. The writer carries Rhino's own dictionary type exactly,
+      and a definition's other user data, which RhinoCommon leaves out of its serialization, is audited item by item.
+      The test's plug-in user data lives in a test-only assembly (DittoHopper.TestUserData), registered as Rhino
+      registers a plug-in's types;
+    - two snapshots built at once could measure the same entry's copy together: measured under the entry's lock;
+    - the read-only test checks every Model an operation is given after each operation, results included, with
+      materials, linetypes, named views, document user text and definitions' user text in its fixture;
+    - the user data extractor accepted class data too short for its CRC: at least 4 bytes.
+  - Fixed after Sol's fifth review of PR #16 (at cbfae0d), each with a test that fails with the fix undone, by one rule:
+    Merge treats user data as the same only when every piece on each side is covered by serialised bytes that match.
+    - two otherwise identical definitions, the later holding another plug-in's data its serialization leaves out, were
+      merged into one with nothing listed: they stay apart, renamed and reported, and the tally lists the rename;
+    - an instance Merge rebuilt holding a piece never written (its copy forgot its stamp) was certified kept: listed,
+      naming the piece's type; table entries follow the rule too;
+    - Rhino's own user text and dictionary on an instance or definition were listed as "can't be written exactly" (a copy
+      reversed their order): only the order of top-level user data is made canonical, the class data compared as is;
+    - two diffs or tallies called at once could read the same shared geometry together: one runs at a time;
+    - the read-only test compares the union of keys before and after each operation.
+  - Fixed after Sol's sixth review of PR #16 (at e0b670e), each with a test that fails with the fix undone, with the rule in
+    one helper (`ModelFingerprint.Verified`): each piece of the original's user data accounted for by a chunk of its own
+    in the original's bytes, checked before any copy, and the copy carrying exactly those chunks.
+    - a count of chunks could be fooled (one piece's chunk twice standing in for another's): each chunk's header gives
+      its user data id; the ids must be distinct and held by the object, and a piece that declines to be written is
+      never covered;
+    - a block member and a table entry were checked on the merge's copy, which had reset an unwritten piece: checked as
+      their model holds them;
+    - the one-at-a-time lock could deadlock: a call made while another runs fails at once instead;
+    - a layer with a material was renamed when a file was merged with itself: the earlier layer's references come from
+      its own entry;
+    - definitions differing only in the order their user data was attached were renamed: compared in a canonical order;
+    - a rebuilt instance's loss named every kind of its user data: only the kinds that failed.

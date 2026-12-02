@@ -24,8 +24,12 @@ namespace DittoHopper.Core;
 /// </summary>
 public static class ArchiveNormaliser
 {
-    public const uint ClassChunk = 0x00027FFA, ClassId = 0x0002FFFB, ClassData = 0x0002FFFC, UserData = 0x00027FFD, UserDataHeader = 0x0002FFF9;
+    public const uint ClassChunk = 0x00027FFA, ClassId = 0x0002FFFB, ClassData = 0x0002FFFC, UserData = 0x00027FFD, UserDataHeader = 0x0002FFF9,
+        ClassEnd = 0x80027FFF;
     private const uint ShortBit = 0x80000000, CrcBit = 0x00008000;
+
+    /// <summary>A class id chunk's content: the class uuid and its CRC.</summary>
+    public const int ClassIdLength = 20;
 
     /// <summary>The offset of the copy count in a user data header: after the class id and the user data id.</summary>
     public const int CopyCountOffset = 32;
@@ -48,6 +52,69 @@ public static class ArchiveNormaliser
         }
         Append(output, data[pos..]);
         return [.. output];
+    }
+
+    /// <summary>One piece of an object's user data as serialised: its user data id (from its header) and its whole chunk.</summary>
+    public sealed record UserDataPiece(Guid Id, byte[] Chunk);
+
+    /// <summary>
+    /// An object's (normalised) serialization taken apart, only in the layout opennurbs writes: exactly one class chunk,
+    /// holding its class id (a 16-byte uuid and its CRC), its data (at least its 4-byte CRC), its user data chunks (each a
+    /// version byte, then a header chunk holding its class id and its user data id, then its own chunks) and its end chunk
+    /// (a short chunk whose value is 0), with nothing before, between or after them. Null for anything else (a suffix, an
+    /// unknown chunk, a user data chunk without its header, a truncation): when in doubt, it isn't taken apart.
+    /// </summary>
+    private static (int Own, List<UserDataPiece> UserData, int End)? Layout(ReadOnlySpan<byte> data)
+    {
+        if (!Header(data, 0, out uint tcode, out int length) || tcode != ClassChunk || 12 + length != data.Length) return null;
+        var span = data.Slice(12, length);
+        var pieces = new List<UserDataPiece>();
+        int pos = 0, step = 0, own = 0, end = 0; // step 0: the class id is next, 1: its data, 2: user data or the end, 3: ended
+        while (pos < span.Length)
+        {
+            if (step == 3 || !Header(span, pos, out uint inner, out int size)) return null;
+            int chunk = 12 + size;
+            switch (step)
+            {
+                case 0 when inner == ClassId && size == ClassIdLength: step = 1; break;
+                case 1 when inner == ClassData && size >= 4: step = 2; own = 12 + pos + chunk; break; // its data, then its CRC
+                case 2 when inner == UserData:
+                    if (UserDataId(span.Slice(pos + 12, size)) is not { } id) return null;
+                    pieces.Add(new UserDataPiece(id, span.Slice(pos, chunk).ToArray()));
+                    break;
+                case 2 when inner == ClassEnd && BinaryPrimitives.ReadInt64LittleEndian(span[(pos + 4)..]) == 0: step = 3; end = 12 + pos; break;
+                default: return null;
+            }
+            pos += chunk;
+        }
+        if (step != 3) return null;
+        pieces.Sort((x, y) => x.Chunk.AsSpan().SequenceCompareTo(y.Chunk));
+        return (own, pieces, end);
+    }
+
+    /// <summary>A user data chunk's user data id: its version byte, then a whole header chunk holding the class id and then it.</summary>
+    private static Guid? UserDataId(ReadOnlySpan<byte> content) =>
+        Header(content, 1, out uint tcode, out int length) && tcode == UserDataHeader && length >= 32 && 13 + length <= content.Length
+            ? new Guid(content.Slice(13 + 16, 16))
+            : null;
+
+    /// <summary>
+    /// The user data of an object's (normalised) serialization, one piece per chunk, each with its user data id, in a
+    /// canonical order (an object's user data is a set: RhinoCommon's own copy of it attaches the pieces in another order);
+    /// null when the bytes aren't the layout opennurbs writes (<see cref="Layout"/>).
+    /// </summary>
+    public static IReadOnlyList<UserDataPiece>? UserDataPieces(ReadOnlySpan<byte> data) => Layout(data)?.UserData;
+
+    /// <summary>
+    /// An object's serialization with only the order of its top-level user data chunks made canonical: its class id and data
+    /// exactly as they are, then its user data sorted, then its end. A copy or a write may attach the same pieces in another
+    /// order (Sol's fifth review of PR #16: user text and a dictionary read back reversed). Unchanged when the bytes aren't
+    /// the layout opennurbs writes.
+    /// </summary>
+    public static byte[] CanonicalUserData(byte[] data)
+    {
+        if (Layout(data) is not { } layout || layout.UserData.Count < 2) return data;
+        return [.. data.AsSpan(0, layout.Own), .. layout.UserData.SelectMany(p => p.Chunk), .. data.AsSpan(layout.End)];
     }
 
     /// <summary>
