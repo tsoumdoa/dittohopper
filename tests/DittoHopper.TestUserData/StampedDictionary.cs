@@ -37,3 +37,17 @@ public sealed class StampedDictionary : UserDictionary
     }
 }
 
+/// <summary>
+/// User data a plug-in keeps in memory only: it is never written (<see cref="ShouldWrite"/> false), and its copy forgets
+/// its stamp. Nothing serialised covers it, so no comparison can verify it (Sol's fifth review of PR #16). A dictionary,
+/// since a bare UserData subclass needs a loaded plug-in to own it.
+/// </summary>
+[Guid("8E3A1D62-7C4B-4F19-B5A0-2D6E9C13F7A8")]
+public sealed class UnsavedStamp : UserDictionary
+{
+    public int Stamp { get; set; }
+
+    public override string Description => "DittoHopper test: an unsaved stamp";
+
+    public override bool ShouldWrite => false;
+}

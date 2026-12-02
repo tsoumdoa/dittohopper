@@ -706,7 +706,8 @@ public sealed class SplitMergeTests(RhinoHost host, ITestOutputHelper output)
             foreach (var (name, m, baseline) in watched)
             {
                 var now = Snapshot(m);
-                var changed = baseline.Keys.Where(k => !now.TryGetValue(k, out var v) || v != baseline[k]).ToList();
+                // Both ways: an entry an operation added to a Model is a change too.
+                var changed = baseline.Keys.Union(now.Keys).Where(k => !now.TryGetValue(k, out var v) || !baseline.TryGetValue(k, out var w) || v != w).ToList();
                 Assert.True(changed.Count == 0, $"{operation} changed {name}: {string.Join(", ", changed)}");
             }
         }
@@ -1480,6 +1481,110 @@ public sealed class SplitMergeTests(RhinoHost host, ITestOutputHelper output)
         var at = Point3d.Origin;
         at.Transform(three.Xform);
         Assert.Equal(new Point3d(100000, 0, 0), at);
+    });
+
+    /// <summary>
+    /// Sol's fifth review of PR #16: user data is "the same" only where every piece is in the bytes on both sides and they
+    /// match. Blocker 1: two otherwise identical Kit definitions, the later with another plug-in's stamped dictionary
+    /// (which RhinoCommon leaves out of a definition's serialization), were merged into one, nothing listed, and the tally
+    /// passed. Now they stay apart (renamed and reported), the tally lists the rename, and the writer's audit lists what it
+    /// can't carry. Blocker 2: an instance Merge rebuilds, holding a piece that is never written (whose copy forgot its
+    /// stamp), was certified kept; now it is listed, naming the piece's type.
+    /// </summary>
+    [RhinoFact]
+    public void UserDataNotCoveredByBytesIsNeverTheSame() => host.Run(() =>
+    {
+        var register = typeof(UserData).GetMethod("RegisterType", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!;
+        register.Invoke(null, [typeof(StampedDictionary)]);
+        register.Invoke(null, [typeof(UnsavedStamp)]);
+        string folder = Folder("covered");
+        void Kits(File3dm f, string who)
+        {
+            int blocks = Model.Layer(f, "Blocks");
+            Model.Block(f, "Kit", [new LineCurve(Point3d.Origin, new Point3d(0, 500, 0))], [new ObjectAttributes { LayerIndex = blocks }]);
+            int kit = f.AllInstanceDefinitions.Count - 1;
+            f.Objects.AddInstanceObject(kit, Transform.Translation(who == "one" ? 0 : 5000, 0, 0), Model.Attr(blocks, "kit-" + who));
+            Model.Block(f, "Door", [new LineCurve(Point3d.Origin, new Point3d(who == "one" ? 900 : 1000, 0, 0))], [new ObjectAttributes { LayerIndex = blocks }]);
+            var door = f.AllInstanceDefinitions.FindName("Door")!;
+            door.Id = Model.NameGuid("template-door"); // other content in two: renamed, so its instance is rebuilt
+            f.Objects.Add(new InstanceReferenceGeometry(door.Id, Transform.Translation(100, 0, 0)), Model.Attr(blocks, "door-" + who));
+        }
+        var (one, two) = Template(folder, Kits);
+        Assert.Single(ModelMerge.Merge([one, two], []).Model.Blocks, x => x.Name.StartsWith("Kit", StringComparison.Ordinal)); // identical: merged
+        // Blocker 1: the later Kit carries another plug-in's data its definition's bytes don't hold.
+        Assert.True(two.Blocks.Single(x => x.Name == "Kit").Definition!.UserData.Add(new StampedDictionary { Stamp = 42 }));
+        // Blocker 2: the later door, rebuilt by the merge, carries a piece that is never written.
+        var door = two.Objects.Single(o => o.SharedAttributes.GetUserString(Model.TruthKey) == "door-two").Shared;
+        Assert.True(door.UserData.Add(new UnsavedStamp { Stamp = 42 }));
+        // The rule holds for table entries too: the later Walls layer, otherwise identical, holds a piece never written.
+        Assert.True(two.Layers.Single(l => l.Name == "Walls").UserData.Add(new UnsavedStamp { Stamp = 7 }));
+        var merged = ModelMerge.Merge([one, two], []);
+        foreach (var line in merged.Report) output.WriteLine(line);
+        Assert.Equal(["Kit", "Kit (two)"], merged.Model.Blocks.Where(x => x.Name.StartsWith("Kit", StringComparison.Ordinal)).Select(x => x.Name).Order(StringComparer.Ordinal));
+        Assert.Contains(merged.Report, l => l.Contains("'Kit (two)'", StringComparison.Ordinal));
+        var tally = Tally(merged.Model, [one, two]).Result;
+        Assert.Contains(tally.Events, e => e.Event.Kind == TableEventKind.Renamed && e.Event.To == "Kit (two)"); // listed, never silent
+        Assert.Contains(merged.Model.LossesFor(8), l => l.Contains("block definition 'Kit (two)'", StringComparison.Ordinal));
+        Assert.Contains(merged.Report, l => l.Contains("two.3dm: 1 block instance", StringComparison.Ordinal) && l.Contains("(UnsavedStamp)", StringComparison.Ordinal));
+        Assert.False(ModelMerge.SameUserData(door, door)); // a piece no bytes cover can't be verified, even against itself
+        Assert.Contains("Walls (two)", merged.Model.LayerPaths);
+    });
+
+    /// <summary>
+    /// Sol's fifth review of PR #16, should-fix 3: Rhino's own user text and dictionary on an instance and on its definition
+    /// are written exactly (a copy reversed their order, and the audit said "can't be written exactly"): only the order of
+    /// the top-level user data is made canonical, the class data compared as it is.
+    /// </summary>
+    [RhinoFact]
+    public void OrdinaryUserTextAndADictionaryAreWrittenWithoutAWarning() => host.Run(() =>
+    {
+        string folder = Folder("ordinary-user-data");
+        var m = Read(folder, "tagged.3dm", f =>
+        {
+            Model.Setup(f);
+            int blocks = Model.Layer(f, "Blocks");
+            Model.Block(f, "Bay", [new LineCurve(Point3d.Origin, new Point3d(600, 0, 0))], [new ObjectAttributes { LayerIndex = blocks }]);
+            var bay = f.AllInstanceDefinitions.FindName("Bay")!;
+            bay.SetUserString("fire", "R60");
+            bay.UserDictionary.Set("cost", 12.5);
+            var instance = new InstanceReferenceGeometry(bay.Id, Transform.Translation(100, 0, 0));
+            instance.SetUserString("mark", "B-1");
+            instance.UserDictionary.Set("zone", "north");
+            f.Objects.Add(instance, Model.Attr(blocks, "bay"));
+        });
+        var instanceData = m.Objects.Single().Shared.UserData;
+        Assert.Equal(2, instanceData.Count);
+        foreach (var loss in m.LossesFor(8)) output.WriteLine("loss: " + loss);
+        Assert.DoesNotContain(m.LossesFor(8), l => l.Contains("can't be written exactly", StringComparison.Ordinal));
+        Assert.DoesNotContain(m.LossesFor(7), l => l.Contains("can't be written exactly", StringComparison.Ordinal));
+    });
+
+    /// <summary>
+    /// Sol's fifth review of PR #16, should-fix 4: two diffs or tallies called at once run one after the other (the ladder
+    /// reads cached geometry Models share from several threads within one call). Two diffs of a building against a moved
+    /// copy, started together on two threads.
+    /// </summary>
+    [RhinoFact]
+    public void TwoDiffsCalledAtOnceRunOneAtATime() => host.Run(() =>
+    {
+        string folder = Folder("one-at-a-time");
+        var whole = Building(folder, levels: 3);
+        var moved = Read(folder, "moved.3dm", f => BuildingModel.Build(f, 3));
+        var part = ModelFilter.Layers(whole, new LayerPatterns(["L*", "L*::*"]));
+        RhinoDiff.ResetConcurrency();
+        using var start = new Barrier(3);
+        var calls = new Action[]
+        {
+            () => RhinoDiff.Diff(whole.Snapshot, moved.Snapshot),
+            () => RhinoDiff.Match(part.Snapshot, moved.Snapshot),
+            () => Tally(whole, [part]),
+        }.Select(call => Task.Run(() =>
+        {
+            start.SignalAndWait();
+            call();
+        })).ToArray();
+        Task.WaitAll(calls);
+        Assert.Equal(1, RhinoDiff.MostAtOnce);
     });
 
     /// <summary>

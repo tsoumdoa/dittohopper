@@ -476,3 +476,13 @@
     - the read-only test checks every Model an operation is given after each operation, results included, with
       materials, linetypes, named views, document user text and definitions' user text in its fixture;
     - the user data extractor accepted class data too short for its CRC: at least 4 bytes.
+  - Fixed after Sol's fifth review of PR #16 (at cbfae0d), each with a test that fails with the fix undone, by one rule:
+    Merge treats user data as the same only when every piece on each side is covered by serialised bytes that match.
+    - two otherwise identical definitions, the later holding another plug-in's data its serialization leaves out, were
+      merged into one with nothing listed: they stay apart, renamed and reported, and the tally lists the rename;
+    - an instance Merge rebuilt holding a piece never written (its copy forgot its stamp) was certified kept: listed,
+      naming the piece's type; table entries follow the rule too;
+    - Rhino's own user text and dictionary on an instance or definition were listed as "can't be written exactly" (a copy
+      reversed their order): only the order of top-level user data is made canonical, the class data compared as is;
+    - two diffs or tallies called at once could read the same shared geometry together: one runs at a time;
+    - the read-only test compares the union of keys before and after each operation.

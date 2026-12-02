@@ -55,36 +55,61 @@ public static class ArchiveNormaliser
     }
 
     /// <summary>
-    /// Only the user data chunks of an object's (normalised) serialization, in a canonical order (an object's user data is
-    /// a set: RhinoCommon's own copy of it attaches the pieces in another order): what an object carries besides its own
-    /// data, for comparing objects whose own data a write changes (text, written as plain text). Only the layout opennurbs
-    /// writes is taken apart: exactly one class chunk, holding its class id (a 16-byte uuid and its CRC), its data (at least
-    /// its 4-byte CRC), its user data chunks and its end chunk (a short chunk whose value is 0), with nothing before, between or after them. Anything else (a suffix, an unknown chunk, a truncation) returns
-    /// the bytes unchanged, so the comparison is conservative: when in doubt, it differs.
+    /// An object's (normalised) serialization taken apart, only in the layout opennurbs writes: exactly one class chunk,
+    /// holding its class id (a 16-byte uuid and its CRC), its data (at least its 4-byte CRC), its user data chunks and its
+    /// end chunk (a short chunk whose value is 0), with nothing before, between or after them. Null for anything else (a
+    /// suffix, an unknown chunk, a truncation): when in doubt, it isn't taken apart.
     /// </summary>
-    public static byte[] UserDataOnly(ReadOnlySpan<byte> data)
+    private static (int Own, List<byte[]> UserData, int End)? Layout(ReadOnlySpan<byte> data)
     {
-        if (!Header(data, 0, out uint tcode, out int length) || tcode != ClassChunk || 12 + length != data.Length) return data.ToArray();
+        if (!Header(data, 0, out uint tcode, out int length) || tcode != ClassChunk || 12 + length != data.Length) return null;
         var span = data.Slice(12, length);
         var chunks = new List<byte[]>();
-        int pos = 0, step = 0; // 0: the class id is next, 1: its data, 2: user data or the end, 3: ended
+        int pos = 0, step = 0, own = 0, end = 0; // step 0: the class id is next, 1: its data, 2: user data or the end, 3: ended
         while (pos < span.Length)
         {
-            if (step == 3 || !Header(span, pos, out uint inner, out int size)) return data.ToArray();
+            if (step == 3 || !Header(span, pos, out uint inner, out int size)) return null;
             int chunk = 12 + size;
             switch (step)
             {
                 case 0 when inner == ClassId && size == ClassIdLength: step = 1; break;
-                case 1 when inner == ClassData && size >= 4: step = 2; break; // its data, then its CRC
+                case 1 when inner == ClassData && size >= 4: step = 2; own = 12 + pos + chunk; break; // its data, then its CRC
                 case 2 when inner == UserData: chunks.Add(span.Slice(pos, chunk).ToArray()); break;
-                case 2 when inner == ClassEnd && BinaryPrimitives.ReadInt64LittleEndian(span[(pos + 4)..]) == 0: step = 3; break;
-                default: return data.ToArray();
+                case 2 when inner == ClassEnd && BinaryPrimitives.ReadInt64LittleEndian(span[(pos + 4)..]) == 0: step = 3; end = 12 + pos; break;
+                default: return null;
             }
             pos += chunk;
         }
-        if (step != 3) return data.ToArray();
+        if (step != 3) return null;
         chunks.Sort((x, y) => x.AsSpan().SequenceCompareTo(y));
-        return [.. chunks.SelectMany(c => c)];
+        return (own, chunks, end);
+    }
+
+    /// <summary>
+    /// The user data chunks of an object's (normalised) serialization, one per piece, in a canonical order (an object's
+    /// user data is a set: RhinoCommon's own copy of it attaches the pieces in another order); null when the bytes aren't
+    /// the layout opennurbs writes (<see cref="Layout"/>).
+    /// </summary>
+    public static IReadOnlyList<byte[]>? UserDataChunks(ReadOnlySpan<byte> data) => Layout(data)?.UserData;
+
+    /// <summary>
+    /// Only the user data of an object's (normalised) serialization (<see cref="UserDataChunks"/>), for comparing objects
+    /// whose own data a write changes (text, written as plain text); the bytes unchanged when they can't be taken apart, so
+    /// the comparison is conservative.
+    /// </summary>
+    public static byte[] UserDataOnly(ReadOnlySpan<byte> data) =>
+        UserDataChunks(data) is { } chunks ? [.. chunks.SelectMany(c => c)] : data.ToArray();
+
+    /// <summary>
+    /// An object's serialization with only the order of its top-level user data chunks made canonical: its class id and data
+    /// exactly as they are, then its user data sorted, then its end. A copy or a write may attach the same pieces in another
+    /// order (Sol's fifth review of PR #16: user text and a dictionary read back reversed). Unchanged when the bytes aren't
+    /// the layout opennurbs writes.
+    /// </summary>
+    public static byte[] CanonicalUserData(byte[] data)
+    {
+        if (Layout(data) is not { } layout || layout.UserData.Count < 2) return data;
+        return [.. data.AsSpan(0, layout.Own), .. layout.UserData.SelectMany(c => c), .. data.AsSpan(layout.End)];
     }
 
     /// <summary>

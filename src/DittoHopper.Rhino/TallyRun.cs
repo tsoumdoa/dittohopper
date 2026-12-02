@@ -52,8 +52,9 @@ public sealed class TallyRun
             int occurrence = p.Model is null ? 0 : parts.Take(k).Count(q => ReferenceEquals(q.Model, p.Model));
             return new TallyInput(names[k], p.Part.Model) { Provenance = ProvenanceOf(whole, wholeModel, p.Part, p.Model, occurrence) };
         }).ToList();
-        var result = Tally.Run(whole.Model, inputs, settings, k => new RhinoGeometryService(whole, parts[k].Part), gate,
-            (k, id) => (k is int part ? parts[part].Part : whole).DefinitionKey(id));
+        // One diff or tally at a time, process-wide (RhinoDiff.OneAtATime): the ladder reads cached geometry Models share.
+        var result = RhinoDiff.OneAtATime(() => Tally.Run(whole.Model, inputs, settings, k => new RhinoGeometryService(whole, parts[k].Part), gate,
+            (k, id) => (k is int part ? parts[part].Part : whole).DefinitionKey(id)));
         return new TallyRun(result, whole, [.. parts.Select(p => p.Part)], names);
     }
 

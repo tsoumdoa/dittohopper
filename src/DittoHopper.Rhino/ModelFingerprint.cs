@@ -456,11 +456,23 @@ public static class ModelFingerprint
     /// </summary>
     internal static byte[] Normalised(global::Rhino.Runtime.CommonObject o, IReadOnlyList<Guid>? members = null)
     {
-        if (o is not SubD subd) return ArchiveNormaliser.Normalise(Data(o.ToJSON(Options)), members);
+        if (o is not SubD subd) return ArchiveNormaliser.CanonicalUserData(ArchiveNormaliser.Normalise(Data(o.ToJSON(Options)), members));
         using var settled = (SubD)subd.Duplicate();
         Settle(settled);
-        return WithoutSerial(settled, ArchiveNormaliser.Normalise(Data(settled.ToJSON(Options)), members));
+        return ArchiveNormaliser.CanonicalUserData(WithoutSerial(settled, ArchiveNormaliser.Normalise(Data(settled.ToJSON(Options)), members)));
     }
+
+    /// <summary>
+    /// An object's user data as serialised, one chunk per piece in a canonical order, when every piece attached to it is
+    /// in its serialization; null otherwise: a piece that isn't written (ShouldWrite false), another plug-in's piece
+    /// RhinoCommon leaves out of a definition's serialization, or bytes that can't be taken apart. The rule (Sol's fifth
+    /// review of PR #16): user data is "the same" only where every piece is covered by bytes on both sides that match.
+    /// </summary>
+    internal static IReadOnlyList<byte[]>? CoveredUserData(global::Rhino.Runtime.CommonObject o) =>
+        ArchiveNormaliser.UserDataChunks(Normalised(o)) is { } chunks && chunks.Count == o.UserData.Count ? chunks : null;
+
+    /// <summary>Every piece of user data on <paramref name="o"/> is in its serialization (<see cref="CoveredUserData"/>).</summary>
+    internal static bool Covered(global::Rhino.Runtime.CommonObject o) => CoveredUserData(o) is not null;
 
     /// <summary>
     /// An object's own Rhino user dictionary (what <c>UserDictionary</c> returns), read without adding one: that getter

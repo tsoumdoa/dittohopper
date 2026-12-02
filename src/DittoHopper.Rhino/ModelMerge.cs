@@ -61,11 +61,21 @@ public static class ModelMerge
         m.SourceFiles.FirstOrDefault() is { } path ? Path.GetFileNameWithoutExtension(path) : null;
 
     /// <summary>
-    /// Whether <paramref name="made"/> holds exactly <paramref name="original"/>'s user data: every piece serialised alike
-    /// (<see cref="ArchiveNormaliser.UserDataOnly"/>). Anything it can't take apart compares whole, so it differs.
+    /// Whether <paramref name="made"/> holds exactly <paramref name="original"/>'s user data: every piece on each is in its
+    /// serialization (<see cref="ModelFingerprint.CoveredUserData"/>) and the pieces' bytes match. A piece that isn't
+    /// serialised can't be verified, so then it is never "the same".
     /// </summary>
     internal static bool SameUserData(GeometryBase original, GeometryBase made) =>
-        ArchiveNormaliser.UserDataOnly(ModelFingerprint.Normalised(made)).AsSpan().SequenceEqual(ArchiveNormaliser.UserDataOnly(ModelFingerprint.Normalised(original)));
+        ModelFingerprint.CoveredUserData(original) is { } before && ModelFingerprint.CoveredUserData(made) is { } after
+        && before.Count == after.Count && before.Zip(after).All(z => z.First.AsSpan().SequenceEqual(z.Second));
+
+    /// <summary>The kinds of an object's user data, for a loss that names them (native pieces, such as user text, as "native").</summary>
+    private static IEnumerable<string> UserDataKinds(global::Rhino.Runtime.CommonObject o)
+    {
+        var kinds = new List<string>();
+        foreach (var data in o.UserData) kinds.Add(data?.GetType().Name ?? "native");
+        return kinds;
+    }
 
     private sealed class Merger(IReadOnlyList<Model> models, IReadOnlyList<string> prefixes)
     {
@@ -185,7 +195,7 @@ public static class ModelMerge
             foreach (var lt in model.Linetypes)
             {
                 if (scale != 1 && lt.SegmentCount > 0) patterned++;
-                if (linetypeByName.TryGetValue(lt.Name ?? "", out int existing) && Same(Aligned(new Linetype(lt)), Aligned(new Linetype(b.Linetypes.First(t => t.Index == existing)))))
+                if (linetypeByName.TryGetValue(lt.Name ?? "", out int existing) && b.Linetypes.First(t => t.Index == existing) is var other && Same(Aligned(new Linetype(lt)), Aligned(new Linetype(other)), lt, other))
                 {
                     linetypes[lt.Index] = existing;
                     mergedTables++;
@@ -206,7 +216,7 @@ public static class ModelMerge
             var materials = new Dictionary<int, int>();
             foreach (var mat in model.Materials)
             {
-                if (materialByName.TryGetValue(mat.Name ?? "", out int existing) && Same(Aligned(new Material(mat)), Aligned(new Material(b.Materials.First(t => t.Index == existing)))))
+                if (materialByName.TryGetValue(mat.Name ?? "", out int existing) && b.Materials.First(t => t.Index == existing) is var other && Same(Aligned(new Material(mat)), Aligned(new Material(other)), mat, other))
                 {
                     materials[mat.Index] = existing;
                     mergedTables++;
@@ -230,7 +240,7 @@ public static class ModelMerge
                 var p = model.HatchPatterns[k];
                 int index = model.HatchPatternIndices[k];
                 string pname = p.Name ?? "";
-                if (hatchByName.TryGetValue(pname, out int at) && Same(Aligned(new HatchPattern(p)), Aligned(new HatchPattern(b.HatchPatterns[at]))))
+                if (hatchByName.TryGetValue(pname, out int at) && Same(Aligned(new HatchPattern(p)), Aligned(new HatchPattern(b.HatchPatterns[at])), p, b.HatchPatterns[at]))
                 {
                     hatches[index] = b.HatchIndices[at];
                     mergedTables++;
@@ -474,7 +484,7 @@ public static class ModelMerge
             a.IsExpanded = earlier.IsExpanded;
             a.SetPersistentVisibility(earlier.GetPersistentVisibility());
             a.SetPersistentLocking(earlier.GetPersistentLocking());
-            return Same(a, e);
+            return Same(a, e, later, earlier);
         }
 
         /// <summary>A parent layer a prefix asks for under <paramref name="parent"/>: the one already there, or a new one with an id from its path.</summary>
@@ -552,6 +562,11 @@ public static class ModelMerge
                 || members.Any(e => e.Shared is AnnotationBase) || existing.Members.Any(e => e.Shared is AnnotationBase))
                 return false;
             if ((blk.Definition is null) != (existing.Definition is null)) return false;
+            // User data is the same only where every piece is in the bytes on both sides (Sol's fifth review): a definition
+            // or member holding a piece that isn't (another plug-in's on a definition, one that isn't written) is kept apart.
+            if (blk.Definition is { } d1 && !ModelFingerprint.Covered(d1) || existing.Definition is { } d2 && !ModelFingerprint.Covered(d2)
+                || members.Concat(existing.Members).Any(e => !ModelFingerprint.Covered(e.Shared) || !ModelFingerprint.Covered(e.SharedAttributes)))
+                return false;
             if (blk.Definition is { } mine && existing.Definition is { } theirs && !SameDefinitionData(mine, theirs)) return false;
             static string Key(ObjectEntry e) =>
                 Convert.ToHexString(ModelFingerprint.Normalised(e.Shared)) + "|" + Convert.ToHexString(ModelFingerprint.Normalised(ModelFingerprint.Anonymous(e.SharedAttributes)));
@@ -601,7 +616,7 @@ public static class ModelMerge
                 if (Block(d.ArrowBlockId2) is var a2 && a2 != d.ArrowBlockId2) candidate.ArrowBlockId2 = a2;
                 if (Block(d.LeaderArrowBlockId) is var la && la != d.LeaderArrowBlockId) candidate.LeaderArrowBlockId = la;
                 if (d.ParentId != Guid.Empty && map.TryGetValue(d.ParentId, out var parent) && parent != d.ParentId) candidate.ParentId = parent;
-                if (styleByName.TryGetValue(d.Name ?? "", out var existing) && Same(Aligned(candidate.Duplicate()), Aligned(existing.Duplicate())))
+                if (styleByName.TryGetValue(d.Name ?? "", out var existing) && Same(Aligned(candidate.Duplicate()), Aligned(existing.Duplicate()), d, existing))
                 {
                     map[d.Id] = existing.Id;
                     mergedTables++;
@@ -609,7 +624,7 @@ public static class ModelMerge
                 }
                 string name = styleByName.ContainsKey(d.Name ?? "") ? Renamed("Dimension style", d.Name ?? "", file, styleByName.ContainsKey, i) : d.Name ?? "";
                 Guid id = Own("dimstyle", d.Id, i, ref idClashes);
-                bool unchanged = isBase && id == d.Id && name == d.Name && Same(Aligned(candidate.Duplicate()), Aligned(d.Duplicate()));
+                bool unchanged = isBase && id == d.Id && name == d.Name && Same(Aligned(candidate.Duplicate()), Aligned(d.Duplicate()), d, d);
                 var entry = unchanged ? d : candidate;
                 if (!unchanged)
                 {
@@ -678,7 +693,16 @@ public static class ModelMerge
             return g;
         }
 
-        private static bool Same(global::Rhino.Runtime.CommonObject a, global::Rhino.Runtime.CommonObject c) => ModelFingerprint.Same(a, c);
+        /// <summary>
+        /// Two table entries are the same when their aligned copies serialise alike, and every piece of user data on each
+        /// original is in its copy's bytes (the rule of Sol's fifth review: never "the same" over a piece that isn't covered).
+        /// </summary>
+        private static bool Same(global::Rhino.Runtime.CommonObject a, global::Rhino.Runtime.CommonObject c,
+            global::Rhino.Runtime.CommonObject originalA, global::Rhino.Runtime.CommonObject originalC) =>
+            Kept(a, originalA) && Kept(c, originalC) && ModelFingerprint.Same(a, c);
+
+        private static bool Kept(global::Rhino.Runtime.CommonObject copy, global::Rhino.Runtime.CommonObject original) =>
+            copy.UserData.Count == original.UserData.Count && ModelFingerprint.Covered(copy);
 
         private static T Aligned<T>(T component) where T : ModelComponent
         {
@@ -703,6 +727,7 @@ public static class ModelMerge
         public Func<Guid, DimensionStyle?> MergedStyles { get; set; } = _ => null;
 
         private int unrestored, fields, userData, scaledAnnotations;
+        private readonly SortedSet<string> userDataKinds = new(StringComparer.Ordinal);
 
         /// <summary>While definitions are added: annotations are left as they are, for <see cref="Annotation"/> once the maps are whole.</summary>
         public bool DeferAnnotations { get; set; }
@@ -725,7 +750,7 @@ public static class ModelMerge
             if (fields > 0)
                 lose($"{tag}: {Describe.Plural(fields, "text")} {(fields == 1 ? "has a field" : "have fields")} naming an object the merge gave a new id: the field{S(fields)} still name{(fields == 1 ? "s" : "")} the old one");
             if (userData > 0)
-                lose($"{tag}: {Describe.Plural(userData, "block instance")} pointed at a merged or renamed definition had plug-in user data that RhinoCommon's copy doesn't reproduce exactly (compared as serialised): it may be changed or left out");
+                lose($"{tag}: {Describe.Plural(userData, "block instance")} pointed at a merged or renamed definition had plug-in user data that can't be verified as kept ({string.Join(", ", userDataKinds)}): RhinoCommon's copy of it isn't, piece by piece, the original as serialised, so it may be changed or left out");
             _ = scaledAnnotations;
         }
 
@@ -851,7 +876,11 @@ public static class ModelMerge
                     // new instance's user data must serialise as the original's, or the instance is listed as losing it.
                     var made = new InstanceReferenceGeometry(def, t);
                     global::Rhino.DocObjects.Custom.UserData.Copy(r, made);
-                    if (!SameUserData(r, made)) userData++;
+                    if (!SameUserData(r, made))
+                    {
+                        userData++;
+                        userDataKinds.UnionWith(UserDataKinds(r));
+                    }
                     return made;
                 }
                 case AnnotationBase ann:

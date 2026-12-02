@@ -282,15 +282,40 @@ public sealed class RhinoSnapshot : IDisposable
     }
 }
 
-/// <summary>Diffs two Rhino snapshots with the geometry ladder enabled.</summary>
+/// <summary>
+/// Diffs two Rhino snapshots with the geometry ladder enabled. One diff or tally runs at a time, process-wide
+/// (<see cref="OneAtATime{T}"/>): the ladder reads the snapshots' cached geometry, which Models share, from several
+/// threads within one call (one pair per object, so one thread per piece), and two calls at once could reach the same
+/// piece from two of them (Sol's fifth review of PR #16). Grasshopper and Rhino call these from their UI thread, one at a
+/// time, so the lock never waits in practice.
+/// </summary>
 public static class RhinoDiff
 {
+    private static readonly object gate = new();
+    private static int running;
+
+    /// <summary>The most calls that ran at once since <see cref="ResetConcurrency"/>: for a test that they never overlap.</summary>
+    internal static int MostAtOnce { get; private set; }
+
+    internal static void ResetConcurrency() => MostAtOnce = 0;
+
+    /// <summary>Runs a diff or a tally alone: no other diff or tally runs until it returns.</summary>
+    internal static T OneAtATime<T>(Func<T> call)
+    {
+        lock (gate)
+        {
+            MostAtOnce = Math.Max(MostAtOnce, Interlocked.Increment(ref running));
+            try { return call(); }
+            finally { Interlocked.Decrement(ref running); }
+        }
+    }
+
     public static DiffResult Diff(RhinoSnapshot a, RhinoSnapshot b, DiffSettings? settings = null) =>
-        ModelDiff.Diff(a.Model, b.Model, settings, new RhinoGeometryService(a, b));
+        OneAtATime(() => ModelDiff.Diff(a.Model, b.Model, settings, new RhinoGeometryService(a, b)));
 
     /// <summary>The scope-free part of the diff (<see cref="ModelDiff.Match"/>), with Rhino answering the geometry ladder.</summary>
     public static MatchedDiff Match(RhinoSnapshot a, RhinoSnapshot b, DiffSettings? settings = null) =>
-        ModelDiff.Match(a.Model, b.Model, settings, new RhinoGeometryService(a, b));
+        OneAtATime(() => ModelDiff.Match(a.Model, b.Model, settings, new RhinoGeometryService(a, b)));
 }
 
 /// <summary>A live document a snapshot was copied from, and its <see cref="DocumentChanges.Count"/> then.</summary>
