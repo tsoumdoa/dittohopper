@@ -75,6 +75,9 @@ public static class ModelMerge
         string resolved = PathTemplate.Resolve(text, new TemplateValues(FileOf(model), model.Name, index), safe: false);
         if (resolved.Split("::").Any(s => s.Trim().Length == 0))
             throw new TemplateException($"Parent '{text}' gives the layer path '{resolved}', which has an empty level: a layer name can't be empty.");
+        // Rhino cuts a name at a control character: Issue:\0x would be stored as Issue:, past the colon check below.
+        if (resolved.Any(char.IsControl))
+            throw new TemplateException($"Parent '{text}' gives a layer path with a control character (a tab, line break or NUL): a layer name can't hold one.");
         if (resolved.Split("::").FirstOrDefault(s => !ModelComponent.IsValidComponentName(s)) is { } bad)
             throw new TemplateException($"Parent '{text}' gives the layer name '{bad}', which Rhino doesn't take as a layer name: rename it.");
         // A level starting or ending with ':' reads two ways in a path (Issue: ▸ Walls and Issue ▸ :Walls are both

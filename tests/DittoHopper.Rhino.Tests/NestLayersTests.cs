@@ -369,6 +369,8 @@ public sealed class NestLayersTests(RhinoHost host, ITestOutputHelper output)
         Assert.Equal("Parent 'Issue:' gives the layer name 'Issue:', which starts or ends with ':' and would read ambiguously in a layer path such as Issue:::Walls: rename it.", error.Message);
         Assert.Throws<TemplateException>(() => ModelMerge.Nest(model, "A:::B", All)); // levels A and :B
         Assert.Throws<TemplateException>(() => ModelMerge.Nest(model, ":Issue", All));
+        Assert.Throws<TemplateException>(() => ModelMerge.Nest(model, "Issue:\0x", All)); // Rhino would store Issue:
+        Assert.Throws<TemplateException>(() => ModelMerge.Nest(model, "Issue\tA", All));
         Assert.Contains("Issue-A::Facade", ModelMerge.Nest(model, "Issue-A", All).Model.LayerPaths); // a ':' inside a name never reaches here
     });
 
