@@ -77,17 +77,18 @@ public static class ModelMerge
             throw new TemplateException($"Parent '{text}' gives the layer path '{resolved}', which has an empty level: a layer name can't be empty.");
         if (resolved.Split("::").FirstOrDefault(s => !ModelComponent.IsValidComponentName(s)) is { } bad)
             throw new TemplateException($"Parent '{text}' gives the layer name '{bad}', which Rhino doesn't take as a layer name: rename it.");
+        // A level starting or ending with ':' reads two ways in a path (Issue: ▸ Walls and Issue ▸ :Walls are both
+        // Issue:::Walls): rejected, so every path Nest Layers compares means one thing.
+        if (resolved.Split("::").FirstOrDefault(s => s.StartsWith(':') || s.EndsWith(':')) is { } colon)
+            throw new TemplateException($"Parent '{text}' gives the layer name '{colon}', which starts or ends with ':' and would read ambiguously in a layer path such as {resolved}::Walls: rename it.");
         return new Merger([model], [text + "::"]) { Nest = new NestRule(layers, resolved, index) }.Run();
     }
 
     /// <summary>Nest Layers' options for the merge's layer pass: which top-level layers move, under which path.</summary>
     private sealed record NestRule(LayerPatterns Layers, string Parent, int Index)
     {
-        /// <summary>The parent path's levels, as given (a name may end in ':', which Rhino allows).</summary>
-        public IReadOnlyList<string> Segments => Parent.Split("::");
-
         /// <summary>The parent path's own top-level layer, which stays where it is.</summary>
-        public string Top => Segments[0];
+        public string Top => Parent.Split("::")[0];
 
         public bool Moves(Layer topLevel) =>
             !string.Equals(topLevel.Name, Top, StringComparison.OrdinalIgnoreCase) && Layers.Matches(topLevel.Name ?? "");
@@ -439,9 +440,7 @@ public static class ModelMerge
                 bool moves = parent is null && prefix.Length > 0 && (Nest is null || Nest.Moves(l));
                 if (moves)
                 {
-                    // Nest Layers: the validated parent levels, then the layer's own name exactly (prefix text + name, split
-                    // at '::', would move a trailing ':' of the parent into the layer's name).
-                    IReadOnlyList<string> segments = Nest is null ? MergeNames.Prefixed(prefix, values, name) : [.. Nest.Segments, name];
+                    var segments = MergeNames.Prefixed(prefix, values, name);
                     for (int k = 0; k < segments.Count - 1; k++) parentIndex = Chain(parentIndex, segments[k]);
                     name = segments[^1];
                 }

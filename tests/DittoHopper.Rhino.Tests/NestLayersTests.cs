@@ -357,21 +357,19 @@ public sealed class NestLayersTests(RhinoHost host, ITestOutputHelper output)
     });
 
     /// <summary>
-    /// Review of 4a632c7, item 1: a Parent whose name ends in ':' (Rhino allows it) is that name exactly, and the moved
-    /// layers keep theirs (the trailing ':' moved into the child's name before).
+    /// Review of 9cff806: a Parent level starting or ending with ':' (which Rhino allows) reads two ways in a layer path
+    /// (Issue: ▸ Walls and Issue ▸ :Walls are both Issue:::Walls), so it is an error that says why, never a rename.
     /// </summary>
     [RhinoFact]
-    public void AParentEndingInAColonKeepsEveryName() => host.Run(() =>
+    public void AParentLevelEdgedWithAColonIsAnError() => host.Run(() =>
     {
         var model = ModelReader.FromFile(Tower(Folder("colon")));
         Assert.True(ModelComponent.IsValidComponentName("Issue:"));
-        var nested = ModelMerge.Nest(model, "Issue:", All).Model;
-        var parent = nested.Layers.Single(l => l.ParentLayerId == Guid.Empty);
-        Assert.Equal("Issue:", parent.Name);
-        var facade = nested.Layers.Single(l => l.Id == LayerAt(model, "Facade").Id);
-        Assert.Equal("Facade", facade.Name);
-        Assert.Equal(parent.Id, facade.ParentLayerId);
-        Assert.Equal(["Facade", "Fixings", "Structure"], nested.Layers.Where(l => l.ParentLayerId == parent.Id).Select(l => l.Name).Order());
+        var error = Assert.Throws<TemplateException>(() => ModelMerge.Nest(model, "Issue:", All));
+        Assert.Equal("Parent 'Issue:' gives the layer name 'Issue:', which starts or ends with ':' and would read ambiguously in a layer path such as Issue:::Walls: rename it.", error.Message);
+        Assert.Throws<TemplateException>(() => ModelMerge.Nest(model, "A:::B", All)); // levels A and :B
+        Assert.Throws<TemplateException>(() => ModelMerge.Nest(model, ":Issue", All));
+        Assert.Contains("Issue-A::Facade", ModelMerge.Nest(model, "Issue-A", All).Model.LayerPaths); // a ':' inside a name never reaches here
     });
 
     /// <summary>
