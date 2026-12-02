@@ -486,3 +486,16 @@
       reversed their order): only the order of top-level user data is made canonical, the class data compared as is;
     - two diffs or tallies called at once could read the same shared geometry together: one runs at a time;
     - the read-only test compares the union of keys before and after each operation.
+  - Fixed after Sol's sixth review of PR #16 (at e0b670e), each with a test that fails with the fix undone, with the rule in
+    one helper (`ModelFingerprint.Verified`): each piece of the original's user data accounted for by a chunk of its own
+    in the original's bytes, checked before any copy, and the copy carrying exactly those chunks.
+    - a count of chunks could be fooled (one piece's chunk twice standing in for another's): each chunk's header gives
+      its user data id; the ids must be distinct and held by the object, and a piece that declines to be written is
+      never covered;
+    - a block member and a table entry were checked on the merge's copy, which had reset an unwritten piece: checked as
+      their model holds them;
+    - the one-at-a-time lock could deadlock: a call made while another runs fails at once instead;
+    - a layer with a material was renamed when a file was merged with itself: the earlier layer's references come from
+      its own entry;
+    - definitions differing only in the order their user data was attached were renamed: compared in a canonical order;
+    - a rebuilt instance's loss named every kind of its user data: only the kinds that failed.

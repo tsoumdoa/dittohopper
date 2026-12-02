@@ -175,45 +175,48 @@ public sealed class AuthoringTests
     }
 
     /// <summary>
-    /// Sol's second review of PR #16, item 2: the user data of an object, for text (whose own data a write rewrites), is
-    /// taken apart only in the layout opennurbs writes (class id, data, user data, end). Two objects with the same user data
-    /// and other own data give the same; any suffix, unknown chunk or missing end gives the bytes back unchanged, so two
-    /// different suffixes never compare alike.
+    /// Sol's reviews of PR #16 (rounds 2 to 6): an object's user data is taken apart only in the layout opennurbs writes:
+    /// class id, data, user data chunks (each a version byte and a header chunk holding its class id and its user data id),
+    /// end. Two objects with the same user data and other own data give the same pieces, each with its id; any suffix,
+    /// unknown chunk, user data chunk without its header, end value other than 0, class id of another length or class data
+    /// too short for its CRC isn't the layout: no pieces (null), so nothing is claimed about them.
     /// </summary>
     [Fact]
     public void UserDataIsTakenOnlyFromTheKnownLayout()
     {
-        byte[] Whole(byte[] data, byte[] inside, byte[] after, long endValue = 0, int idLength = 16)
+        var id = Guid.Parse("22222222-2222-2222-2222-222222222222");
+        byte[] Piece(Guid userDataId, bool header = true)
         {
-            var userData = Chunk(ArchiveNormaliser.UserData, [0x22, .. Chunk(0x40008000, Crc(Encoding.UTF8.GetBytes("status=issued"), 5))]);
+            byte[] head = Crc([.. Guid.Parse("11111111-1111-1111-1111-111111111111").ToByteArray(), .. userDataId.ToByteArray(), .. BitConverter.GetBytes(1), .. new byte[128]], 5);
+            return Chunk(ArchiveNormaliser.UserData, [0x22, .. Chunk(header ? ArchiveNormaliser.UserDataHeader : 0x40008000u, head), .. Chunk(0x40008000, Crc(Encoding.UTF8.GetBytes("status=issued"), 5))]);
+        }
+        byte[] Whole(byte[] data, byte[] inside, byte[] after, long endValue = 0, int idLength = 16, bool header = true)
+        {
             byte[] end = [.. BitConverter.GetBytes(ArchiveNormaliser.ClassEnd), .. BitConverter.GetBytes(endValue)];
             return [.. Chunk(ArchiveNormaliser.ClassChunk, [.. Chunk(ArchiveNormaliser.ClassId, Crc(new byte[idLength], 7)), .. Chunk(ArchiveNormaliser.ClassData, Crc(data, 9)),
-                .. userData, .. end, .. inside]), .. after];
+                .. Piece(id, header), .. end, .. inside]), .. after];
         }
-        byte[] One(byte[] data, byte[]? inside = null, byte[]? after = null) => ArchiveNormaliser.UserDataOnly(Whole(data, inside ?? [], after ?? []));
-        // Sol's third review, item 5: the end chunk's value must be 0 and the class id exactly its uuid and CRC, or the
-        // bytes come back whole (so other data with the same user data still differs).
-        foreach (long value in new long[] { 1, 2 })
-            Assert.Equal(Whole([1, 2, 3], [], [], endValue: value), ArchiveNormaliser.UserDataOnly(Whole([1, 2, 3], [], [], endValue: value)));
-        foreach (int length in new[] { 15, 17 })
-            Assert.Equal(Whole([1, 2, 3], [], [], idLength: length), ArchiveNormaliser.UserDataOnly(Whole([1, 2, 3], [], [], idLength: length)));
-        // Sol's fourth review, nit: class data too short to hold its CRC isn't the layout either.
-        byte[] end = [.. BitConverter.GetBytes(ArchiveNormaliser.ClassEnd), .. new byte[8]];
+        IReadOnlyList<ArchiveNormaliser.UserDataPiece>? Pieces(byte[] bytes) => ArchiveNormaliser.UserDataPieces(bytes);
+        // Own data aside: the same user data, each piece with its user data id from its header.
+        var pieces = Assert.Single(Pieces(Whole([1, 2, 3], [], []))!);
+        Assert.Equal(id, pieces.Id);
+        Assert.Equal(pieces.Chunk, Assert.Single(Pieces(Whole([4, 5, 6, 7], [], []))!).Chunk);
+        // Not the layout: no pieces.
+        Assert.Null(Pieces(Whole([1, 2, 3], [0xAA], [])));                 // a suffix inside the class chunk
+        Assert.Null(Pieces(Whole([1, 2, 3], [], [0xAA])));                 // a suffix after it
+        Assert.Null(Pieces(Whole([1, 2, 3], [], [], header: false)));      // a user data chunk without its header (round 6)
+        foreach (long value in new long[] { 1, 2 }) Assert.Null(Pieces(Whole([1, 2, 3], [], [], endValue: value)));
+        foreach (int length in new[] { 15, 17 }) Assert.Null(Pieces(Whole([1, 2, 3], [], [], idLength: length)));
+        byte[] end0 = [.. BitConverter.GetBytes(ArchiveNormaliser.ClassEnd), .. new byte[8]];
         foreach (byte[] data in new byte[][] { [], [1, 2, 3] })
-        {
-            var tooShort = Chunk(ArchiveNormaliser.ClassChunk, [.. Chunk(ArchiveNormaliser.ClassId, Crc(new byte[16], 7)), .. Chunk(ArchiveNormaliser.ClassData, data), .. end]);
-            Assert.Equal(tooShort, ArchiveNormaliser.UserDataOnly(tooShort));
-        }
-        // Own data aside: the same user data.
-        Assert.Equal(One([1, 2, 3]), One([4, 5, 6, 7]));
-        Assert.NotEmpty(One([1, 2, 3]));
-        // Unrecognised bytes after the end chunk, or after the class chunk: the whole bytes, so the suffixes tell apart.
-        Assert.NotEqual(One([1, 2, 3], inside: [0xAA]), One([1, 2, 3], inside: [0xBB]));
-        Assert.Equal(Whole([1, 2, 3], [0xAA], []), One([1, 2, 3], inside: [0xAA]));
-        Assert.NotEqual(One([1, 2, 3], after: [0xAA]), One([1, 2, 3], after: [0xBB]));
-        // An unknown chunk where user data goes, or no end chunk: the bytes as they are.
-        var unknown = Chunk(ArchiveNormaliser.ClassChunk, [.. Chunk(ArchiveNormaliser.ClassId, Crc(new byte[16], 7)), .. Chunk(ArchiveNormaliser.ClassData, Crc([1], 9)), .. Chunk(0x00027FF0, [9])]);
-        Assert.Equal(unknown, ArchiveNormaliser.UserDataOnly(unknown));
+            Assert.Null(Pieces(Chunk(ArchiveNormaliser.ClassChunk, [.. Chunk(ArchiveNormaliser.ClassId, Crc(new byte[16], 7)), .. Chunk(ArchiveNormaliser.ClassData, data), .. end0])));
+        Assert.Null(Pieces(Chunk(ArchiveNormaliser.ClassChunk, [.. Chunk(ArchiveNormaliser.ClassId, Crc(new byte[16], 7)), .. Chunk(ArchiveNormaliser.ClassData, Crc([1], 9)), .. Chunk(0x00027FF0, [9])])));
+        // Two pieces in either order: one canonical serialization.
+        var other = Guid.Parse("33333333-3333-3333-3333-333333333333");
+        byte[] Two(bool reversed) => Chunk(ArchiveNormaliser.ClassChunk, [.. Chunk(ArchiveNormaliser.ClassId, Crc(new byte[16], 7)), .. Chunk(ArchiveNormaliser.ClassData, Crc([1], 9)),
+            .. (reversed ? Piece(other) : Piece(id)), .. (reversed ? Piece(id) : Piece(other)), .. end0]);
+        Assert.NotEqual(Two(false), Two(true));
+        Assert.Equal(ArchiveNormaliser.CanonicalUserData(Two(false)), ArchiveNormaliser.CanonicalUserData(Two(true)));
     }
 
     /// <summary>Sol's review, item 7: only the copy count (positive or zero) and the header CRC derived from it are normalised.</summary>

@@ -188,7 +188,7 @@ public static class ModelFingerprint
                     texts++;
                 else if (!TextLook(got, back.AllDimStyles.FirstOrDefault(d => d.Id == got.DimensionStyleId)).SequenceEqual(TextLook(meantText, m.DimStyles.FirstOrDefault(d => d.Id == meantText.DimensionStyleId))))
                     formatted++;
-                if (!ArchiveNormaliser.UserDataOnly(Normalised(meantText)).AsSpan().SequenceEqual(ArchiveNormaliser.UserDataOnly(Normalised(o.Geometry))))
+                if (!Verified(meantText, o.Geometry))
                     kinds[g.GetType().Name] = kinds.GetValueOrDefault(g.GetType().Name) + 1;
             }
             else
@@ -230,7 +230,7 @@ public static class ModelFingerprint
                 }
                 // RhinoCommon leaves a definition's managed user data out of its serialization, so it is compared item by
                 // item too: another plug-in's data the writer can't carry is listed (Sol's fourth review of PR #16).
-                if (!Normalised(meant, meant.GetObjectIds()).AsSpan().SequenceEqual(Normalised(d, ids)) || !SameUserDataItems(meant, d)) blocks.Add($"'{b.Name}'");
+                if (!Normalised(meant, meant.GetObjectIds()).AsSpan().SequenceEqual(Normalised(d, ids)) || !Verified(meant, d)) blocks.Add($"'{b.Name}'");
             }
         }
         finally { renamed?.Dispose(); }
@@ -463,16 +463,68 @@ public static class ModelFingerprint
     }
 
     /// <summary>
-    /// An object's user data as serialised, one chunk per piece in a canonical order, when every piece attached to it is
-    /// in its serialization; null otherwise: a piece that isn't written (ShouldWrite false), another plug-in's piece
-    /// RhinoCommon leaves out of a definition's serialization, or bytes that can't be taken apart. The rule (Sol's fifth
-    /// review of PR #16): user data is "the same" only where every piece is covered by bytes on both sides that match.
+    /// An object's user data as serialised, one chunk per piece in a canonical order, when each piece attached to it is
+    /// accounted for by a chunk of its own in its own bytes: as many chunks as pieces, each chunk's user data id distinct
+    /// and one the object holds (<c>UserDataList.Contains</c>), and no managed piece that declines to be written
+    /// (ShouldWrite false). Null otherwise: a piece another plug-in's data RhinoCommon leaves out of a definition's
+    /// serialization, a piece never written, two chunks of one id (an unbalanced writer can make them stand in for a
+    /// missing piece), or bytes that can't be taken apart. Sol's fifth and sixth reviews of PR #16.
     /// </summary>
-    internal static IReadOnlyList<byte[]>? CoveredUserData(global::Rhino.Runtime.CommonObject o) =>
-        ArchiveNormaliser.UserDataChunks(Normalised(o)) is { } chunks && chunks.Count == o.UserData.Count ? chunks : null;
+    internal static IReadOnlyList<byte[]>? CoveredUserData(global::Rhino.Runtime.CommonObject o) => CoveredUserData(o, Normalised(o));
 
-    /// <summary>Every piece of user data on <paramref name="o"/> is in its serialization (<see cref="CoveredUserData"/>).</summary>
-    internal static bool Covered(global::Rhino.Runtime.CommonObject o) => CoveredUserData(o) is not null;
+    /// <summary><see cref="CoveredUserData(global::Rhino.Runtime.CommonObject)"/> of <paramref name="o"/> given its normalised bytes (a test hook).</summary>
+    internal static IReadOnlyList<byte[]>? CoveredUserData(global::Rhino.Runtime.CommonObject o, byte[] normalised)
+    {
+        if (ArchiveNormaliser.UserDataPieces(normalised) is not { } pieces || pieces.Count != o.UserData.Count) return null;
+        var ids = new HashSet<Guid>();
+        foreach (var piece in pieces)
+            if (!ids.Add(piece.Id) || !o.UserData.Contains(piece.Id)) return null;
+        foreach (var data in o.UserData)
+            if (data is { ShouldWrite: false }) return null; // (native pieces enumerate as null)
+        return [.. pieces.Select(p => p.Chunk)];
+    }
+
+    /// <summary>
+    /// The one rule for user data (Sol's fifth and sixth reviews of PR #16): <paramref name="copy"/> (what is compared,
+    /// kept or written in <paramref name="original"/>'s place: a remapped member, an aligned table entry, a rebuilt instance,
+    /// a definition or object read back; or the original itself) holds the same user data only when every piece on the
+    /// ORIGINAL is covered by its own bytes (<see cref="CoveredUserData(global::Rhino.Runtime.CommonObject)"/>, checked before any copy, which may
+    /// reset a piece), and the copy's chunks are exactly those. Anything else is unverifiable, so never "the same".
+    /// </summary>
+    internal static bool Verified(global::Rhino.Runtime.CommonObject original, global::Rhino.Runtime.CommonObject copy) =>
+        CoveredUserData(original) is { } mine
+        && (ReferenceEquals(original, copy) || ArchiveNormaliser.UserDataPieces(Normalised(copy)) is { } theirs
+            && theirs.Count == mine.Count && theirs.Zip(mine).All(z => z.First.Chunk.AsSpan().SequenceEqual(z.Second)));
+
+    /// <summary>
+    /// The kinds of <paramref name="original"/>'s user data that fail <see cref="Verified"/> against <paramref name="copy"/>:
+    /// a managed piece by its type's name (not written, not in the bytes, or not the same in the copy), a native piece (user
+    /// text, say) as "native user data", and "unreadable user data" when the original's bytes can't be taken apart.
+    /// </summary>
+    internal static IReadOnlyList<string> Unverified(global::Rhino.Runtime.CommonObject original, global::Rhino.Runtime.CommonObject copy)
+    {
+        var failed = new SortedSet<string>(StringComparer.Ordinal);
+        var mine = ArchiveNormaliser.UserDataPieces(Normalised(original));
+        var theirs = ArchiveNormaliser.UserDataPieces(Normalised(copy));
+        if (mine is null) return ["unreadable user data"];
+        static Dictionary<Guid, List<byte[]>> ById(IReadOnlyList<ArchiveNormaliser.UserDataPiece>? pieces) =>
+            (pieces ?? []).GroupBy(p => p.Id).ToDictionary(g => g.Key, g => g.Select(p => p.Chunk).ToList());
+        var before = ById(mine);
+        var after = ById(theirs);
+        bool Same(Guid id) => before.TryGetValue(id, out var a) && a.Count == 1 && after.TryGetValue(id, out var b) && b.Count == 1 && a[0].AsSpan().SequenceEqual(b[0]);
+        var managed = new HashSet<Guid>();
+        foreach (var data in original.UserData)
+        {
+            if (data is null) continue;
+            var id = data.GetType().GUID;
+            managed.Add(id);
+            if (!data.ShouldWrite || !Same(id)) failed.Add(data.GetType().Name);
+        }
+        foreach (var id in before.Keys.Where(id => !managed.Contains(id)))
+            if (!Same(id)) failed.Add("native user data");
+        if (failed.Count == 0 && !Verified(original, copy)) failed.Add("unverifiable user data");
+        return [.. failed];
+    }
 
     /// <summary>
     /// An object's own Rhino user dictionary (what <c>UserDictionary</c> returns), read without adding one: that getter
@@ -485,23 +537,6 @@ public static class ModelFingerprint
         foreach (var data in o.UserData)
             if (data is global::Rhino.DocObjects.Custom.UserDictionary dictionary && data.GetType() == RhinoDictionary) return dictionary.Dictionary; // (native-only items enumerate as null)
         return null;
-    }
-
-    /// <summary>
-    /// Two objects hold the same pieces of user data by kind: as many, each managed piece of the same type (native-only
-    /// pieces, such as user text, enumerate as null and count as "native"). A check beside the serialization, for what
-    /// RhinoCommon doesn't serialise.
-    /// </summary>
-    private static bool SameUserDataItems(global::Rhino.Runtime.CommonObject a, global::Rhino.Runtime.CommonObject b)
-    {
-        static List<string> Kinds(global::Rhino.Runtime.CommonObject o)
-        {
-            var kinds = new List<string>();
-            foreach (var data in o.UserData) kinds.Add(data?.GetType().FullName ?? "native");
-            kinds.Sort(StringComparer.Ordinal);
-            return kinds;
-        }
-        return a.UserData.Count == b.UserData.Count && Kinds(a).SequenceEqual(Kinds(b));
     }
 
     /// <summary>The type of Rhino's own user dictionary (internal to RhinoCommon), as its <c>UserDictionary</c> getter makes it.</summary>

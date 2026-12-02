@@ -60,22 +60,6 @@ public static class ModelMerge
     public static string? FileOf(Model m) =>
         m.SourceFiles.FirstOrDefault() is { } path ? Path.GetFileNameWithoutExtension(path) : null;
 
-    /// <summary>
-    /// Whether <paramref name="made"/> holds exactly <paramref name="original"/>'s user data: every piece on each is in its
-    /// serialization (<see cref="ModelFingerprint.CoveredUserData"/>) and the pieces' bytes match. A piece that isn't
-    /// serialised can't be verified, so then it is never "the same".
-    /// </summary>
-    internal static bool SameUserData(GeometryBase original, GeometryBase made) =>
-        ModelFingerprint.CoveredUserData(original) is { } before && ModelFingerprint.CoveredUserData(made) is { } after
-        && before.Count == after.Count && before.Zip(after).All(z => z.First.AsSpan().SequenceEqual(z.Second));
-
-    /// <summary>The kinds of an object's user data, for a loss that names them (native pieces, such as user text, as "native").</summary>
-    private static IEnumerable<string> UserDataKinds(global::Rhino.Runtime.CommonObject o)
-    {
-        var kinds = new List<string>();
-        foreach (var data in o.UserData) kinds.Add(data?.GetType().Name ?? "native");
-        return kinds;
-    }
 
     private sealed class Merger(IReadOnlyList<Model> models, IReadOnlyList<string> prefixes)
     {
@@ -94,6 +78,8 @@ public static class ModelMerge
         private readonly Dictionary<string, int> hatchByName = new(StringComparer.OrdinalIgnoreCase); // name → place in b.HatchPatterns
         private readonly HashSet<string> groupNames = new(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<string, BlockEntry> blockByName = new(StringComparer.OrdinalIgnoreCase);
+        /// <summary>The members each registered definition had in its own model, before any remap: what the rule checks.</summary>
+        private readonly Dictionary<string, IReadOnlyList<ObjectEntry>> membersAsRead = new(StringComparer.OrdinalIgnoreCase);
         private readonly HashSet<Guid> objectIds = [];
         private readonly Dictionary<string, (int Model, string Value)> text = new(StringComparer.Ordinal);
         private int nextLayer, nextMaterial, nextLinetype, nextStyle, nextGroup, nextHatch;
@@ -479,6 +465,10 @@ public static class ModelMerge
             }
             a.LinetypeIndex = linetype;
             a.RenderMaterialIndex = material;
+            // The earlier layer's own references, from its own entry (Sol's sixth review: a copy through its serialization
+            // comes back with no material, so a layer with one never matched an exact copy of itself).
+            e.LinetypeIndex = earlier.LinetypeIndex;
+            e.RenderMaterialIndex = earlier.RenderMaterialIndex;
             a.IsVisible = earlier.IsVisible;
             a.IsLocked = earlier.IsLocked;
             a.IsExpanded = earlier.IsExpanded;
@@ -522,7 +512,7 @@ public static class ModelMerge
             foreach (var blk in Ordered(model.Blocks))
             {
                 var members = blk.Members.Select(e => remap.Entry(e, e.Id)).ToList();
-                if (blockByName.TryGetValue(blk.Name, out var existing) && SameBlock(blk, members, existing))
+                if (blockByName.TryGetValue(blk.Name, out var existing) && SameBlock(blk, members, existing, membersAsRead[blk.Name]))
                 {
                     map[blk.Id] = existing.Id;
                     mergedTables++;
@@ -539,6 +529,7 @@ public static class ModelMerge
                 var entry = same ? blk : blk with { Id = id, Name = name, Members = members };
                 b.Blocks.Add(entry);
                 blockByName[name] = entry;
+                membersAsRead[name] = blk.Members;
                 map[blk.Id] = id;
             }
             remap.DeferAnnotations = false;
@@ -555,22 +546,29 @@ public static class ModelMerge
         /// definition holding an annotation is compared before the styles are merged, so it differs ("when in doubt"); so
         /// does one read from a file beside one made in code, whose definition data can't be compared.
         /// </summary>
-        private static bool SameBlock(BlockEntry blk, List<ObjectEntry> members, BlockEntry existing)
+        private static bool SameBlock(BlockEntry blk, List<ObjectEntry> members, BlockEntry existing, IReadOnlyList<ObjectEntry> existingAsRead)
         {
             if (blk.Description != existing.Description || blk.Url != existing.Url || blk.UrlDescription != existing.UrlDescription
                 || blk.SourceArchive != existing.SourceArchive || !blk.UserText.SequenceEqual(existing.UserText) || members.Count != existing.Members.Count
                 || members.Any(e => e.Shared is AnnotationBase) || existing.Members.Any(e => e.Shared is AnnotationBase))
                 return false;
             if ((blk.Definition is null) != (existing.Definition is null)) return false;
-            // User data is the same only where every piece is in the bytes on both sides (Sol's fifth review): a definition
-            // or member holding a piece that isn't (another plug-in's on a definition, one that isn't written) is kept apart.
-            if (blk.Definition is { } d1 && !ModelFingerprint.Covered(d1) || existing.Definition is { } d2 && !ModelFingerprint.Covered(d2)
-                || members.Concat(existing.Members).Any(e => !ModelFingerprint.Covered(e.Shared) || !ModelFingerprint.Covered(e.SharedAttributes)))
-                return false;
+            // The rule for user data (Sol's fifth and sixth reviews, ModelFingerprint.Verified): each definition, and each
+            // member as its model holds it (before the merge's remap, whose copy can reset a piece), every piece covered by
+            // its own bytes; and what is compared (the remapped member, its attributes without their id) carrying exactly
+            // those. A definition or member that isn't is kept apart: renamed and reported.
+            if (blk.Definition is { } d1 && !ModelFingerprint.Verified(d1, d1) || existing.Definition is { } d2 && !ModelFingerprint.Verified(d2, d2)) return false;
             if (blk.Definition is { } mine && existing.Definition is { } theirs && !SameDefinitionData(mine, theirs)) return false;
-            static string Key(ObjectEntry e) =>
-                Convert.ToHexString(ModelFingerprint.Normalised(e.Shared)) + "|" + Convert.ToHexString(ModelFingerprint.Normalised(ModelFingerprint.Anonymous(e.SharedAttributes)));
-            return members.Select(Key).Order(StringComparer.Ordinal).SequenceEqual(existing.Members.Select(Key).Order(StringComparer.Ordinal), StringComparer.Ordinal);
+            static string? Key(ObjectEntry asRead, ObjectEntry compared)
+            {
+                using var attributes = ModelFingerprint.Anonymous(compared.SharedAttributes);
+                if (!ModelFingerprint.Verified(asRead.Shared, compared.Shared) || !ModelFingerprint.Verified(asRead.SharedAttributes, attributes)) return null;
+                return Convert.ToHexString(ModelFingerprint.Normalised(compared.Shared)) + "|" + Convert.ToHexString(ModelFingerprint.Normalised(attributes));
+            }
+            var mineKeys = blk.Members.Zip(members, Key).ToList();
+            var theirKeys = existingAsRead.Zip(existing.Members, Key).ToList();
+            if (mineKeys.Concat(theirKeys).Any(k => k is null)) return false;
+            return mineKeys.Order(StringComparer.Ordinal).SequenceEqual(theirKeys.Order(StringComparer.Ordinal), StringComparer.Ordinal);
         }
 
         /// <summary>
@@ -585,7 +583,8 @@ public static class ModelMerge
             && Own(d) is { } mine && Own(like) is { } theirs && mine.AsSpan().SequenceEqual(theirs);
 
         private static byte[]? Own(InstanceDefinitionGeometry d) =>
-            ArchiveNormaliser.NormaliseDefinition(ModelFingerprint.Data(d.ToJSON(new SerializationOptions { WriteUserData = true, WriteRenderMeshes = false, WriteAnalysisMeshes = false })), d.GetObjectIds(), d.Id);
+            ArchiveNormaliser.NormaliseDefinition(ModelFingerprint.Data(d.ToJSON(new SerializationOptions { WriteUserData = true, WriteRenderMeshes = false, WriteAnalysisMeshes = false })), d.GetObjectIds(), d.Id)
+                is { } own ? ArchiveNormaliser.CanonicalUserData(own) : null; // user data is a set: its order isn't the definition's
 
         /// <summary>
         /// The model's dimension styles, parents first, scaled when the model is, their arrow blocks and parent mapped into
@@ -694,15 +693,13 @@ public static class ModelMerge
         }
 
         /// <summary>
-        /// Two table entries are the same when their aligned copies serialise alike, and every piece of user data on each
-        /// original is in its copy's bytes (the rule of Sol's fifth review: never "the same" over a piece that isn't covered).
+        /// Two table entries are the same when their aligned copies serialise alike, and each original's user data passes the
+        /// rule against its copy (<see cref="ModelFingerprint.Verified"/>: checked on the originals, since a copy can reset a
+        /// piece and make it look covered).
         /// </summary>
         private static bool Same(global::Rhino.Runtime.CommonObject a, global::Rhino.Runtime.CommonObject c,
             global::Rhino.Runtime.CommonObject originalA, global::Rhino.Runtime.CommonObject originalC) =>
-            Kept(a, originalA) && Kept(c, originalC) && ModelFingerprint.Same(a, c);
-
-        private static bool Kept(global::Rhino.Runtime.CommonObject copy, global::Rhino.Runtime.CommonObject original) =>
-            copy.UserData.Count == original.UserData.Count && ModelFingerprint.Covered(copy);
+            ModelFingerprint.Verified(originalA, a) && ModelFingerprint.Verified(originalC, c) && ModelFingerprint.Same(a, c);
 
         private static T Aligned<T>(T component) where T : ModelComponent
         {
@@ -876,10 +873,10 @@ public static class ModelMerge
                     // new instance's user data must serialise as the original's, or the instance is listed as losing it.
                     var made = new InstanceReferenceGeometry(def, t);
                     global::Rhino.DocObjects.Custom.UserData.Copy(r, made);
-                    if (!SameUserData(r, made))
+                    if (!ModelFingerprint.Verified(r, made))
                     {
                         userData++;
-                        userDataKinds.UnionWith(UserDataKinds(r));
+                        userDataKinds.UnionWith(ModelFingerprint.Unverified(r, made));
                     }
                     return made;
                 }

@@ -1500,17 +1500,26 @@ public sealed class SplitMergeTests(RhinoHost host, ITestOutputHelper output)
         string folder = Folder("covered");
         void Kits(File3dm f, string who)
         {
+            if (who == "two") Model.Layer(f, "Extra"); // so two's Blocks layer has another index: the merge remaps (copies) its members
             int blocks = Model.Layer(f, "Blocks");
             Model.Block(f, "Kit", [new LineCurve(Point3d.Origin, new Point3d(0, 500, 0))], [new ObjectAttributes { LayerIndex = blocks }]);
             int kit = f.AllInstanceDefinitions.Count - 1;
             f.Objects.AddInstanceObject(kit, Transform.Translation(who == "one" ? 0 : 5000, 0, 0), Model.Attr(blocks, "kit-" + who));
+            Model.Block(f, "Bay", [new LineCurve(Point3d.Origin, new Point3d(600, 0, 0))], [new ObjectAttributes { LayerIndex = blocks }]);
+            f.Objects.AddInstanceObject(f.AllInstanceDefinitions.Count - 1, Transform.Translation(who == "one" ? 0 : 5000, 2000, 0), Model.Attr(blocks, "bay-" + who));
             Model.Block(f, "Door", [new LineCurve(Point3d.Origin, new Point3d(who == "one" ? 900 : 1000, 0, 0))], [new ObjectAttributes { LayerIndex = blocks }]);
             var door = f.AllInstanceDefinitions.FindName("Door")!;
             door.Id = Model.NameGuid("template-door"); // other content in two: renamed, so its instance is rebuilt
-            f.Objects.Add(new InstanceReferenceGeometry(door.Id, Transform.Translation(100, 0, 0)), Model.Attr(blocks, "door-" + who));
+            var placed = new InstanceReferenceGeometry(door.Id, Transform.Translation(100, 0, 0));
+            placed.UserDictionary.Set("panel", who); // Rhino's own, which the copy keeps
+            f.Objects.Add(placed, Model.Attr(blocks, "door-" + who));
+            f.AllMaterials.Add(new Material { Name = "Steel", Shine = 0.4 });
         }
         var (one, two) = Template(folder, Kits);
-        Assert.Single(ModelMerge.Merge([one, two], []).Model.Blocks, x => x.Name.StartsWith("Kit", StringComparison.Ordinal)); // identical: merged
+        var plain = ModelMerge.Merge([one, two], []).Model; // identical: merged
+        Assert.Single(plain.Blocks, x => x.Name.StartsWith("Kit", StringComparison.Ordinal));
+        Assert.Single(plain.Blocks, x => x.Name.StartsWith("Bay", StringComparison.Ordinal));
+        Assert.Single(plain.Materials, x => x.Name!.StartsWith("Steel", StringComparison.Ordinal));
         // Blocker 1: the later Kit carries another plug-in's data its definition's bytes don't hold.
         Assert.True(two.Blocks.Single(x => x.Name == "Kit").Definition!.UserData.Add(new StampedDictionary { Stamp = 42 }));
         // Blocker 2: the later door, rebuilt by the merge, carries a piece that is never written.
@@ -1518,6 +1527,13 @@ public sealed class SplitMergeTests(RhinoHost host, ITestOutputHelper output)
         Assert.True(door.UserData.Add(new UnsavedStamp { Stamp = 42 }));
         // The rule holds for table entries too: the later Walls layer, otherwise identical, holds a piece never written.
         Assert.True(two.Layers.Single(l => l.Name == "Walls").UserData.Add(new UnsavedStamp { Stamp = 7 }));
+        // Sol's sixth review, blocker 2: the later Bay's member holds an unwritten piece; the merge's remap copies the member,
+        // and the copy forgets the stamp and is written, so a check on the copy is fooled. Checked on the member as read.
+        Assert.True(two.Blocks.Single(x => x.Name == "Bay").Members.Single().Shared.UserData.Add(new UnsavedStamp { Stamp = 5 }));
+        Assert.True(one.Blocks.Single(x => x.Name == "Bay").Members.Single().Shared.UserData.Add(new UnsavedStamp())); // what the copy becomes
+        // Blocker 3: the later Steel material likewise (its aligned copy forgets the stamp).
+        Assert.True(two.Materials.Single(x => x.Name == "Steel").UserData.Add(new UnsavedStamp { Stamp = 3 }));
+        Assert.True(one.Materials.Single(x => x.Name == "Steel").UserData.Add(new UnsavedStamp()));
         var merged = ModelMerge.Merge([one, two], []);
         foreach (var line in merged.Report) output.WriteLine(line);
         Assert.Equal(["Kit", "Kit (two)"], merged.Model.Blocks.Where(x => x.Name.StartsWith("Kit", StringComparison.Ordinal)).Select(x => x.Name).Order(StringComparer.Ordinal));
@@ -1526,8 +1542,93 @@ public sealed class SplitMergeTests(RhinoHost host, ITestOutputHelper output)
         Assert.Contains(tally.Events, e => e.Event.Kind == TableEventKind.Renamed && e.Event.To == "Kit (two)"); // listed, never silent
         Assert.Contains(merged.Model.LossesFor(8), l => l.Contains("block definition 'Kit (two)'", StringComparison.Ordinal));
         Assert.Contains(merged.Report, l => l.Contains("two.3dm: 1 block instance", StringComparison.Ordinal) && l.Contains("(UnsavedStamp)", StringComparison.Ordinal));
-        Assert.False(ModelMerge.SameUserData(door, door)); // a piece no bytes cover can't be verified, even against itself
+        Assert.False(ModelFingerprint.Verified(door, door)); // a piece no bytes cover can't be verified, even against itself
         Assert.Contains("Walls (two)", merged.Model.LayerPaths);
+        Assert.Equal(["Bay", "Bay (two)"], merged.Model.Blocks.Where(x => x.Name.StartsWith("Bay", StringComparison.Ordinal)).Select(x => x.Name).Order(StringComparer.Ordinal));
+        Assert.Equal(["Steel", "Steel (two)"], merged.Model.Materials.Where(x => x.Name!.StartsWith("Steel", StringComparison.Ordinal)).Select(x => x.Name!).Order(StringComparer.Ordinal));
+        // Nit 7: only the kind that failed is named, not Rhino's own dictionary the copy kept.
+        Assert.Contains(merged.Report, l => l.Contains("pointed at a merged or renamed definition had plug-in user data that can't be verified as kept (UnsavedStamp)", StringComparison.Ordinal));
+    });
+
+    /// <summary>
+    /// Sol's sixth review of PR #16, blocker 1: coverage counts each piece by a chunk of its own, not by how many chunks
+    /// there are. Bytes an unbalanced writer could make (one piece's chunk twice standing in for another's; a chunk of an id
+    /// the object doesn't hold; a chunk claiming a piece that declines to be written) aren't coverage, though the counts
+    /// match. The object's own bytes are covered.
+    /// </summary>
+    [RhinoFact]
+    public void CoverageCountsEachPieceByItsOwnChunk() => host.Run(() =>
+    {
+        typeof(UserData).GetMethod("RegisterType", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!.Invoke(null, [typeof(StampedDictionary)]);
+        var tagged = new global::Rhino.Geometry.Point(Point3d.Origin);
+        var data = new StampedDictionary { Stamp = 42 };
+        data.Dictionary.Set("kind", "stamped"); // (an empty dictionary isn't written)
+        Assert.True(tagged.UserData.Add(data));
+        tagged.UserDictionary.Set("zone", "north");
+        var own = ModelFingerprint.Normalised(tagged);
+        Assert.NotNull(ModelFingerprint.CoveredUserData(tagged, own));
+        var pieces = ArchiveNormaliser.UserDataPieces(own)!;
+        Assert.Equal(2, pieces.Count);
+        var stamped = pieces.Single(p => p.Id == typeof(StampedDictionary).GUID).Chunk;
+        // The class chunk again around other pieces: its class id and data as they are, then the pieces, then its end.
+        byte[] With(params byte[][] chunks)
+        {
+            int content = own.Length - 12, prefix = content - pieces.Sum(p => p.Chunk.Length) - 12;
+            byte[] body = [.. own.AsSpan(12, prefix), .. chunks.SelectMany(c => c), .. own.AsSpan(own.Length - 12)];
+            return [.. BitConverter.GetBytes(ArchiveNormaliser.ClassChunk), .. BitConverter.GetBytes((long)body.Length), .. body];
+        }
+        byte[] Patched(byte[] chunk, Guid id)
+        {
+            var copy = chunk.ToArray();
+            id.TryWriteBytes(copy.AsSpan(12 + 1 + 12 + 16, 16)); // chunk header, version byte, header chunk's header, class id
+            return copy;
+        }
+        Assert.NotNull(ModelFingerprint.CoveredUserData(tagged, With([.. pieces.Select(p => p.Chunk)]))); // the same pieces: covered
+        Assert.Null(ModelFingerprint.CoveredUserData(tagged, With(stamped, stamped)));                    // one piece twice for two
+        Assert.Null(ModelFingerprint.CoveredUserData(tagged, With(stamped, Patched(stamped, Guid.NewGuid())))); // an id it doesn't hold
+        // A piece that declines to be written is never covered, whatever the bytes claim.
+        var unwritten = new global::Rhino.Geometry.Point(Point3d.Origin);
+        var written = new StampedDictionary { Stamp = 42 };
+        written.Dictionary.Set("kind", "stamped");
+        Assert.True(unwritten.UserData.Add(written));
+        Assert.True(unwritten.UserData.Add(new UnsavedStamp { Stamp = 1 }));
+        Assert.Null(ModelFingerprint.CoveredUserData(unwritten, With(stamped, Patched(stamped, typeof(UnsavedStamp).GUID))));
+    });
+
+    /// <summary>
+    /// Sol's sixth review of PR #16, should-fix 5: merging a file with itself renames nothing, a layer with a material
+    /// included (both copies of the earlier layer came back without their material, and only the later one's was set).
+    /// Should-fix 6: definitions whose user data is the same in another attachment order are the same.
+    /// </summary>
+    [RhinoFact]
+    public void AFileMergedWithItselfRenamesNothing() => host.Run(() =>
+    {
+        string folder = Folder("self-merge");
+        void Make(File3dm f, bool reversed)
+        {
+            Model.Setup(f);
+            f.AllMaterials.Add(new Material { Name = "Steel", Shine = 0.4 });
+            int walls = Model.Layer(f, "Walls");
+            f.AllLayers.FindIndex(walls).RenderMaterialIndex = f.AllMaterials.Count - 1;
+            f.Objects.AddCurve(new LineCurve(Point3d.Origin, new Point3d(4000, 0, 0)), Model.Attr(walls, "wall"));
+            Model.Block(f, "Bay", [new LineCurve(Point3d.Origin, new Point3d(600, 0, 0))], [new ObjectAttributes { LayerIndex = walls }]);
+            var bay = f.AllInstanceDefinitions.FindName("Bay")!;
+            if (reversed) bay.UserDictionary.Set("cost", 12.5);
+            bay.SetUserString("fire", "R60");
+            if (!reversed) bay.UserDictionary.Set("cost", 12.5);
+            f.Objects.AddInstanceObject(f.AllInstanceDefinitions.Count - 1, Transform.Identity, Model.Attr(walls, "bay"));
+        }
+        var first = Read(folder, "first.3dm", f => Make(f, false));
+        Assert.NotEqual(-1, first.Layers.Single(l => l.Name == "Walls").RenderMaterialIndex);
+        var self = ModelMerge.Merge([first, ModelReader.FromFile(Path.Combine(folder, "first.3dm"))], []);
+        foreach (var line in self.Report) output.WriteLine("self: " + line);
+        Assert.DoesNotContain(self.Report, l => l.Contains("renamed", StringComparison.Ordinal));
+        Assert.Single(self.Model.Layers, l => l.Name!.StartsWith("Walls", StringComparison.Ordinal));
+        // The same definition, its user data attached in the other order.
+        var reversed = Read(folder, "reversed.3dm", f => Make(f, true));
+        var both = ModelMerge.Merge([first, reversed], []);
+        foreach (var line in both.Report) output.WriteLine("reversed: " + line);
+        Assert.Single(both.Model.Blocks, x => x.Name.StartsWith("Bay", StringComparison.Ordinal));
     });
 
     /// <summary>
@@ -1560,31 +1661,38 @@ public sealed class SplitMergeTests(RhinoHost host, ITestOutputHelper output)
     });
 
     /// <summary>
-    /// Sol's fifth review of PR #16, should-fix 4: two diffs or tallies called at once run one after the other (the ladder
-    /// reads cached geometry Models share from several threads within one call). Two diffs of a building against a moved
-    /// copy, started together on two threads.
+    /// Sol's fifth and sixth reviews of PR #16, should-fix 4: one diff or tally runs at a time, and one called while another
+    /// runs fails at once with a clear error, never waits (a lock could deadlock). One call holds the guard on one thread
+    /// while a diff, a match and a tally are called on another: each throws at once; then the first finishes, and the next
+    /// call runs.
     /// </summary>
     [RhinoFact]
-    public void TwoDiffsCalledAtOnceRunOneAtATime() => host.Run(() =>
+    public void ADiffCalledWhileAnotherRunsFailsAtOnce() => host.Run(() =>
     {
         string folder = Folder("one-at-a-time");
-        var whole = Building(folder, levels: 3);
-        var moved = Read(folder, "moved.3dm", f => BuildingModel.Build(f, 3));
+        var whole = Building(folder, levels: 1);
         var part = ModelFilter.Layers(whole, new LayerPatterns(["L*", "L*::*"]));
-        RhinoDiff.ResetConcurrency();
-        using var start = new Barrier(3);
-        var calls = new Action[]
+        _ = whole.Snapshot;
+        _ = part.Snapshot;
+        using var entered = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        var first = Task.Run(() => RhinoDiff.OneAtATime(() =>
         {
-            () => RhinoDiff.Diff(whole.Snapshot, moved.Snapshot),
-            () => RhinoDiff.Match(part.Snapshot, moved.Snapshot),
-            () => Tally(whole, [part]),
-        }.Select(call => Task.Run(() =>
+            entered.Set();
+            release.Wait();
+            return 1;
+        }));
+        try
         {
-            start.SignalAndWait();
-            call();
-        })).ToArray();
-        Task.WaitAll(calls);
-        Assert.Equal(1, RhinoDiff.MostAtOnce);
+            Assert.True(entered.Wait(TimeSpan.FromSeconds(10)));
+            var clock = System.Diagnostics.Stopwatch.StartNew();
+            foreach (var call in new Action[] { () => RhinoDiff.Diff(whole.Snapshot, part.Snapshot), () => RhinoDiff.Match(part.Snapshot, whole.Snapshot), () => Tally(whole, [part]) })
+                Assert.Equal("DittoHopper diffs run one at a time", Assert.Throws<InvalidOperationException>(call).Message);
+            Assert.True(clock.Elapsed < TimeSpan.FromSeconds(5), "a call waited");
+        }
+        finally { release.Set(); }
+        Assert.Equal(1, first.GetAwaiter().GetResult()); // the first finished
+        Assert.NotNull(Tally(whole, [part]).Result); // free again: it runs
     });
 
     /// <summary>
@@ -1640,12 +1748,12 @@ public sealed class SplitMergeTests(RhinoHost host, ITestOutputHelper output)
         Assert.Equal("two", ModelFingerprint.DictionaryOf(rebuilt)!.GetString("panel")); // Rhino's own, beside it
         Assert.Equal("two", rebuilt.GetUserString("mark"));
         Assert.DoesNotContain(merged.Model.Losses, l => l.Contains("plug-in user data", StringComparison.Ordinal));
-        Assert.True(ModelMerge.SameUserData(original, rebuilt));
+        Assert.True(ModelFingerprint.Verified(original, rebuilt));
         // The copy by hand the merge used to make: the subclass's entries in Rhino's own dictionary. Told apart.
         using var byHand = new InstanceReferenceGeometry(rebuilt.ParentIdefId, rebuilt.Xform);
         byHand.SetUserString("mark", "two");
         byHand.UserDictionary.ReplaceContentsWith(kept.Dictionary);
-        Assert.False(ModelMerge.SameUserData(original, byHand));
+        Assert.False(ModelFingerprint.Verified(original, byHand));
         // The writer carries a definition's Rhino dictionary only: the subclass on Kit is the audit's to list.
         Assert.Contains(merged.Model.LossesFor(8), l => l.Contains("block definition 'Kit'", StringComparison.Ordinal));
     });
