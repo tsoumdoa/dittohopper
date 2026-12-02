@@ -5,7 +5,7 @@ using System.Drawing.Drawing2D;
 namespace DittoHopper.Grasshopper;
 
 /// <summary>Component artwork, one glyph per component.</summary>
-public enum ComponentIcon { Snapshot, DiffSettings, ModelDiff, DiffFilter, DiffPreview, StampIds, OpenModel, FilterModel, WriteModel, MergeModels, SplitModel }
+public enum ComponentIcon { Snapshot, DiffSettings, ModelDiff, DiffFilter, DiffPreview, StampIds, OpenModel, FilterModel, WriteModel, MergeModels, SplitModel, NestLayers }
 
 /// <summary>
 /// Draws every icon in code on a 24-unit grid (the logo on a 64-unit grid), so they stay crisp at any size and no
@@ -135,6 +135,13 @@ public static class Icons
                     if (amber) Fill(g, Modified, 16.1f, y - 2.2f, 4.4f, 4.4f, 1);
                     else Outline(g, Ink, W * 0.8f, 16.1f, y - 2.2f, 4.4f, 4.4f, 1);
                 }
+                break;
+            case ComponentIcon.NestLayers: // Layers moved under a new parent: the amber parent, its two children indented below it.
+                Fill(g, Modified, 3.5f, 3.5f, 12, 4.6f, 1.2f);
+                Lines(g, Unchanged, W * 0.8f, 6.5f, 8.1f, 6.5f, 17.8f, 9.5f, 17.8f);
+                Line(g, Unchanged, W * 0.8f, 6.5f, 12.2f, 9.5f, 12.2f);
+                Outline(g, Ink, W * 0.8f, 10, 10, 10.5f, 4.4f, 1);
+                Outline(g, Ink, W * 0.8f, 10, 15.6f, 10.5f, 4.4f, 1);
                 break;
             default:
                 throw new ArgumentOutOfRangeException(nameof(icon), icon, null);

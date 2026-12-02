@@ -499,3 +499,17 @@
       its own entry;
     - definitions differing only in the order their user data was attached were renamed: compared in a canonical order;
     - a rebuilt instance's loss named every kind of its user data: only the kinds that failed.
+- Nest Layers and picked objects, version 0.3.0-beta.5 (the owner's request: "I grab objects from Rhino and I want to be
+  able to put them under a new parent layer when exported"):
+  - **Filter Model's Objects** (optional): keeps only the objects picked in Rhino (a Model Object parameter), or given
+    as referenced geometry, ids or id text, with the layers they need and their parents, their block definitions,
+    materials, linetypes and groups. With Layers too, an object must match both. Ids not in the Model are one warning
+    (count and the first three); connected but empty is an error with nothing out. The same picks reuse the cached Model.
+  - **Nest Layers** (Model, Parent, Layers → Model, Report): moves top-level layers under a parent layer path
+    (`Issue-A`, `Issue-A::Consultant`, Merge's tokens), in memory. It is Merge Models' prefix pass on one model: moved
+    layers keep their ids, sublayers, colours, materials and print settings, so a diff reads them as moved; a parent
+    that isn't there gets an id from its path (the same on every run), one that is there is used; a clash merges when
+    identical and is renamed `Name (file)` and reported when not. Layers picks which top-level layers move. Merge
+    Models' own behaviour is unchanged.
+  - Write Model's notes lead with Nest Layers' summary ("2 layers nested under Issue-A: Facade → Issue-A::Facade, …");
+    the review's layer rows already read "Layer Facade moved from top level to Issue-A" and are unchanged.

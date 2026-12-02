@@ -90,6 +90,28 @@ public static class ModelFilter
         return Keep(m, objects, matching, out _);
     }
 
+    /// <summary>
+    /// Keeps the objects whose ids are in <paramref name="ids"/> (picked in Rhino, say), and of those only the ones on
+    /// layers matching <paramref name="patterns"/> (empty: any layer), with the tables they need, as <see cref="Layers"/>
+    /// keeps them: the layers they and the block definitions they use sit on, with every parent, and nothing else. Each
+    /// kept object is the Model's own entry, its id and attributes as they are. Ids the Model doesn't hold are left out:
+    /// <see cref="MissingIds"/> lists them.
+    /// </summary>
+    public static Model Objects(Model m, IReadOnlyCollection<Guid> ids, LayerPatterns patterns)
+    {
+        var wanted = ids.ToHashSet();
+        var paths = patterns.MatchesAll ? null : Paths(m);
+        var objects = m.Objects.Where(o => wanted.Contains(o.Id) && (paths is null || patterns.Matches(paths.GetValueOrDefault(o.SharedAttributes.LayerIndex)))).ToList();
+        return Keep(m, objects, [], out _);
+    }
+
+    /// <summary>The ids in <paramref name="ids"/> that are no object of <paramref name="m"/>, each once, in their order.</summary>
+    public static IReadOnlyList<Guid> MissingIds(Model m, IEnumerable<Guid> ids)
+    {
+        var present = m.Objects.Select(o => o.Id).ToHashSet();
+        return [.. ids.Distinct().Where(id => !present.Contains(id))];
+    }
+
     /// <summary>Every layer's full path, by its index in the Model (a cycle in a malformed file is cut).</summary>
     internal static Dictionary<int, string> Paths(Model m)
     {

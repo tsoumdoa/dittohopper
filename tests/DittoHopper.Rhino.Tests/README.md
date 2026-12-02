@@ -277,3 +277,15 @@ models:
 to write; a catch-all split tallied, written and then skipped; a failing tally's rows, focus, Changes, Diff Filter and
 Diff Preview; Merge Models' report, cache and tally, and a rerun merge skipping the file it wrote; and the rule menu,
 undone, saved and read back. `TallyTests` and `SplitMergeRulesTests` (Core) cover the tally and the rules without Rhino.
+
+## 0.3.0-beta.5: Nest Layers and picked objects
+
+`NestLayersTests` (Rhino) builds a tower (Facade::Panels and Facade::Mullions, Structure::Columns, and Fixings, used
+only by a block's member) and checks Filter Model's Objects (exactly the picks, as the Model's own entries, with the
+layers, definition and material they need; Layers and Objects intersecting; unknown ids listed) and Nest Layers (the
+owner's Facade example under Issue-A with the parent's id from its path, equal across runs, and every moved layer's id
+kept; an existing parent used; a clash renamed and an identical layer merged; tokens; the Layers subset; a nested path
+Parent). `NoOperationChangesItsInputModels` covers both. `NestLayersGhTests` (Grasshopper) solves Open Model (the open
+document) → Filter Model (picked Model Objects) → Nest Layers → Write Model: written once, then nothing to write on a
+rerun and in a fresh definition, and two more picks reviewed as two added. A headless document can't be picked from, so
+it sets on each Model Object the reference a pick records.

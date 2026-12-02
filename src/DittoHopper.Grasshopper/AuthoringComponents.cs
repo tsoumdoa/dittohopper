@@ -97,6 +97,98 @@ public sealed class MergeModelsComponent : DittoComponent
 }
 
 /// <summary>
+/// Nest Layers: moves a Model's top-level layers under a new (or existing) parent layer, in memory
+/// (<see cref="ModelMerge.Nest"/>, Merge's prefix pass on one model). Moved layers keep their ids, so a diff against the
+/// un-nested model reads them as moved; the parent gets an id from its path, the same on every run. Nothing is written.
+/// </summary>
+public sealed class NestLayersComponent : DittoComponent
+{
+    /// <summary>The last result per iteration, so a re-solve with the same inputs hands on the same Models.</summary>
+    private readonly Dictionary<int, (Model Model, string Key, MergeResult Result)> last = [];
+
+    public NestLayersComponent()
+        : base("Nest Layers", "Nest",
+            "Moves a Model's top-level layers under a parent layer, such as Issue-A or Issue-A::Consultant: the parent is made " +
+            "(or used, when it is there), and the layers keep their ids, sublayers, colours, materials and print settings, so a " +
+            "diff reads them as moved. A clash with a layer already at the new path merges when identical and is renamed " +
+            "'Name (file)' and reported when not. Nothing is written: connect Write Model.",
+            ModelPanel)
+    { }
+
+    public override Guid ComponentGuid => new("5b0f7e21-3c4a-4f6e-9a51-2d8c1b7e0a10");
+    public override GH_Exposure Exposure => GH_Exposure.secondary;
+    protected override ComponentIcon IconKind => ComponentIcon.NestLayers;
+
+    protected override void RegisterInputParams(GH_InputParamManager p)
+    {
+        p.AddGenericParameter("Model", "Model", "The model whose layers to nest.", GH_ParamAccess.item);
+        p.AddTextParameter("Parent", "Parent",
+            "The parent layer's path: Issue-A, or Issue-A::Consultant for a deeper one. Tokens: {File} (the model's file name), " +
+            "{Name} (its name), {Index} (its place in the list, from 0); {{ and }} are braces.", GH_ParamAccess.item);
+        p.AddTextParameter("Layers", "Layers",
+            "Optional: the top-level layers to move, by name. " + LayerPatterns.Help + " The parent's own top-level layer never moves.",
+            GH_ParamAccess.list);
+        p[2].Optional = true;
+    }
+
+    protected override void RegisterOutputParams(GH_OutputParamManager p)
+    {
+        p.AddGenericParameter("Model", "Model", "The model with its layers nested. Check it with Model Diff, then Write Model.", GH_ParamAccess.item);
+        p.AddTextParameter("Report", "Report", "What moved where, the parent made or used, and every clash and rename. It also travels on the Model, so Write Model shows it.", GH_ParamAccess.list);
+    }
+
+    /// <summary>How many nests ran (not counting cache hits): for tests.</summary>
+    internal int Nests { get; private set; }
+
+    private int iterations;
+
+    protected override void BeforeSolveInstance()
+    {
+        Message = null;
+        iterations = 0;
+        base.BeforeSolveInstance();
+    }
+
+    protected override void AfterSolveInstance()
+    {
+        foreach (int k in last.Keys.Where(k => k >= iterations).ToList()) last.Remove(k);
+        base.AfterSolveInstance();
+    }
+
+    protected override void SolveInstance(IGH_DataAccess da)
+    {
+        iterations = Math.Max(iterations, da.Iteration + 1);
+        if (Input<Model>(da, 0, "a DittoHopper Model") is not { } model) return;
+        string? parent = null;
+        da.GetData(1, ref parent);
+        var layers = new LayerPatterns(Texts(da, 2));
+        string key = $"{parent?.Length}:{parent}|" + string.Join("\n", layers.Text.Select(t => $"{t.Length}:{t}"));
+        MergeResult result;
+        if (last.TryGetValue(da.Iteration, out var c) && ReferenceEquals(c.Model, model) && c.Key == key) result = c.Result;
+        else
+        {
+            try
+            {
+                result = ModelMerge.Nest(model, parent, layers, da.Iteration);
+            }
+            catch (Exception ex) when (ex is MergeException or TemplateException or InvalidDataException)
+            {
+                last.Remove(da.Iteration);
+                AddRuntimeMessage(GH_RuntimeMessageLevel.Error, ex.Message);
+                return;
+            }
+            Nests++;
+            last[da.Iteration] = (model, key, result);
+        }
+        foreach (string line in result.Report)
+            AddRuntimeMessage(result.Warnings.Contains(line) ? GH_RuntimeMessageLevel.Warning : GH_RuntimeMessageLevel.Remark, line);
+        Message = parent?.Trim();
+        da.SetData(0, new ModelGoo(result.Model));
+        da.SetDataList(1, result.Report);
+    }
+}
+
+/// <summary>
 /// Split Model: one Model per part, in memory (<see cref="ModelSplit"/>). The rule is chosen from the right-click menu
 /// (saved in the .gh file), which swaps the inputs: named layer patterns (the default: Names and a Patterns tree, one
 /// branch per name, first match wins), top-level layer, layer depth (Depth) or a user-text key (Key). Objects that match

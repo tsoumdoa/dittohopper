@@ -1,6 +1,7 @@
 using DittoHopper.Core;
 using DittoHopper.Rhino;
 using Grasshopper.Kernel;
+using Grasshopper.Kernel.Types;
 using Model = DittoHopper.Rhino.Model;
 
 namespace DittoHopper.Grasshopper;
@@ -211,7 +212,7 @@ public sealed class SnapshotComponent : ModelReaderComponent
         if (!glob.MatchesAll)
         {
             // v2's projection exactly: objects and layers narrowed, every other table kept, so v2 definitions review as before.
-            model = FilterModelComponent.Cached(ref filtered, model, glob, out _, ModelFilterV2.Layers);
+            model = FilterModelComponent.Cached(ref filtered, model, FilterModelComponent.Key(glob, null), m => ModelFilterV2.Layers(m, glob), out _);
             if (model.Objects.Count == 0)
                 AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, $"No objects on layers matching {glob}.");
         }
@@ -220,9 +221,10 @@ public sealed class SnapshotComponent : ModelReaderComponent
 }
 
 /// <summary>
-/// Filter Model: keeps the objects on matching layers (v2's layer patterns, one per item), with the tables they need
-/// (<see cref="ModelFilter.Layers"/>). Replaces Snapshot's Layers filter. The result is cached for the same input and
-/// patterns, so a re-solve hands Model Diff the same Model and it doesn't diff again.
+/// Filter Model: keeps the objects on matching layers (v2's layer patterns, one per item) and, when Objects is given, only
+/// those objects (picked in Rhino, by id), with the tables they need (<see cref="ModelFilter.Layers"/>,
+/// <see cref="ModelFilter.Objects"/>). Replaces Snapshot's Layers filter. The result is cached for the same input,
+/// patterns and ids, so a re-solve hands Model Diff the same Model and it doesn't diff again.
 /// </summary>
 public sealed class FilterModelComponent : DittoComponent
 {
@@ -230,8 +232,9 @@ public sealed class FilterModelComponent : DittoComponent
 
     public FilterModelComponent()
         : base("Filter Model", "Filter",
-            "Keeps the objects on layers matching Layers, with the layers (and parents), block definitions, materials, linetypes " +
-            "and groups they need. Filter both sides of a diff the same way: an object that left the filtered layers shows as removed.",
+            "Keeps the objects on layers matching Layers, and when Objects is given only those objects (picked in Rhino), with the " +
+            "layers (and parents), block definitions, materials, linetypes and groups they need. Filter both sides of a diff the " +
+            "same way: an object that left the filter shows as removed.",
             ModelPanel)
     {
     }
@@ -245,6 +248,11 @@ public sealed class FilterModelComponent : DittoComponent
         p.AddGenericParameter("Model", "Model", "The model to filter.", GH_ParamAccess.item);
         p.AddTextParameter("Layers", "Layers", "Keep objects on these layers. " + LayerPatterns.Help, GH_ParamAccess.list);
         p[1].Optional = true;
+        p.AddGenericParameter("Objects", "Objects",
+            "Optional: keep only these objects. Rhino objects picked with a Model Object parameter (or referenced geometry), " +
+            "object ids, or id text. With Layers too, an object must match both. Only the layers they need are kept. " +
+            "Connected but empty is an error: nothing goes out.", GH_ParamAccess.list);
+        p[2].Optional = true;
     }
 
     protected override void RegisterOutputParams(GH_OutputParamManager p) =>
@@ -257,22 +265,72 @@ public sealed class FilterModelComponent : DittoComponent
     {
         if (Input<Model>(da, 0, "a DittoHopper Model") is not { } model) return;
         var glob = new LayerPatterns(Texts(da, 1));
-        var result = Cached(ref last, model, glob, out bool computed);
+        List<Guid>? ids = null;
+        if (Params.Input.Count > 2 && (Params.Input[2].SourceCount > 0 || !Params.Input[2].VolatileData.IsEmpty))
+        {
+            var goos = new List<IGH_Goo>();
+            da.GetDataList(2, goos);
+            ids = [];
+            var unread = new List<string>();
+            foreach (var goo in goos)
+            {
+                if (goo is null) continue;
+                if (ObjectId(goo) is Guid id) ids.Add(id);
+                else unread.Add(goo.TypeName);
+            }
+            if (unread.Count > 0)
+                AddRuntimeMessage(GH_RuntimeMessageLevel.Warning,
+                    $"{Describe.Plural(unread.Count, "Objects item")} {(unread.Count == 1 ? "isn't" : "aren't")} a Rhino object or an id ({string.Join(", ", unread.Distinct().Take(Review.Names))}): ignored.");
+            if (ids.Count == 0)
+            {
+                AddRuntimeMessage(GH_RuntimeMessageLevel.Error, "Objects is connected but holds no object: pick some, or disconnect it to keep every object. Nothing goes out.");
+                return;
+            }
+            var missing = ModelFilter.MissingIds(model, ids);
+            if (missing.Count > 0)
+                AddRuntimeMessage(GH_RuntimeMessageLevel.Warning,
+                    $"{Describe.Plural(missing.Count, "object")} in Objects {(missing.Count == 1 ? "isn't" : "aren't")} in the Model (deleted, or from another document): " +
+                    $"{string.Join(", ", missing.Take(Review.Names))}{(missing.Count > Review.Names ? $" and {Describe.Count(missing.Count - Review.Names)} more" : "")}.");
+        }
+        var picked = ids;
+        var result = Cached(ref last, model, Key(glob, ids), m => picked is null ? ModelFilter.Layers(m, glob) : ModelFilter.Objects(m, picked, glob), out bool computed);
         if (computed) Filters++;
-        if (!glob.MatchesAll && result.Objects.Count == 0)
-            AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, $"No objects on layers matching {glob}.");
+        if (result.Objects.Count == 0 && (ids is not null || !glob.MatchesAll))
+            AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, ids is null ? $"No objects on layers matching {glob}." :
+                glob.MatchesAll ? "None of the Objects is in the Model." : $"None of the Objects is in the Model on layers matching {glob}.");
         da.SetData(0, new ModelGoo(result));
     }
 
-    /// <summary>The filter, cached on the input Model and the patterns (item by item: ["A", "B"] and ["A\nB"] differ).</summary>
-    internal static Model Cached(ref (Model Input, string Key, Model Output)? cache, Model model, LayerPatterns glob, out bool computed,
-        Func<Model, LayerPatterns, Model>? filter = null)
+    /// <summary>
+    /// An object's id from an Objects item: a Rhino 8 Model Object (picked in the viewport), referenced geometry, an id,
+    /// or id text. Null for anything else.
+    /// </summary>
+    internal static Guid? ObjectId(IGH_Goo goo) => goo switch
+    {
+        global::Grasshopper.Rhinoceros.ModelContent content => content.Id is Guid id && id != Guid.Empty ? id : null,
+        IGH_GeometricGoo { IsReferencedGeometry: true } geometry => geometry.ReferenceID,
+        GH_Guid guid => guid.Value,
+        GH_String text => Guid.TryParse(text.Value?.Trim(), out var id) ? id : null,
+        _ => goo.ScriptVariable() switch
+        {
+            Guid id => id,
+            string text => Guid.TryParse(text.Trim(), out var id) ? id : null,
+            global::Rhino.DocObjects.RhinoObject o => o.Id,
+            _ => null,
+        },
+    };
+
+    /// <summary>The cache key: the patterns item by item (["A", "B"] and ["A\nB"] differ), and the ids in their order.</summary>
+    internal static string Key(LayerPatterns glob, IReadOnlyList<Guid>? ids) =>
+        string.Join("\n", glob.Text.Select(t => $"{t.Length}:{t}")) + (ids is null ? "" : "|" + string.Join(",", ids.Select(id => id.ToString("N"))));
+
+    /// <summary>The filter, cached on the input Model and the key.</summary>
+    internal static Model Cached(ref (Model Input, string Key, Model Output)? cache, Model model, string key, Func<Model, Model> filter, out bool computed)
     {
         computed = false;
-        string key = string.Join("\n", glob.Text.Select(t => $"{t.Length}:{t}"));
         if (cache is { } c && ReferenceEquals(c.Input, model) && c.Key == key) return c.Output;
         computed = true;
-        var output = (filter ?? ModelFilter.Layers)(model, glob);
+        var output = filter(model);
         cache = (model, key, output);
         return output;
     }
