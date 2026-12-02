@@ -1699,7 +1699,7 @@ public sealed class SplitMergeTests(RhinoHost host, ITestOutputHelper output)
     /// Sol's fourth review of PR #16 (blocker): another plug-in's user data on an instance Merge rebuilds (its definition was
     /// renamed) is kept whole, by RhinoCommon's own copy, with its type and payload: a subclass of the user dictionary that
     /// serialises one more field keeps it, beside Rhino's own dictionary, user text and all, and nothing is listed. The check
-    /// that decides it (<see cref="ModelMerge"/>'s SameUserData) tells the old copy by hand (the subclass's entries in
+    /// that decides it (<see cref="ModelFingerprint"/>'s Verified) tells the old copy by hand (the subclass's entries in
     /// Rhino's own dictionary, its stamp gone) from the original, so such a loss is listed, never claimed kept. A definition holding the
     /// subclass, which the writer carries only Rhino's own dictionary of, is listed by the audit. (The plug-in is
     /// "loaded" by registering its types, as Rhino does for a plug-in's assembly: RhinoCommon reads user data only for
