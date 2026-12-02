@@ -197,6 +197,13 @@ public sealed class AuthoringTests
             Assert.Equal(Whole([1, 2, 3], [], [], endValue: value), ArchiveNormaliser.UserDataOnly(Whole([1, 2, 3], [], [], endValue: value)));
         foreach (int length in new[] { 15, 17 })
             Assert.Equal(Whole([1, 2, 3], [], [], idLength: length), ArchiveNormaliser.UserDataOnly(Whole([1, 2, 3], [], [], idLength: length)));
+        // Sol's fourth review, nit: class data too short to hold its CRC isn't the layout either.
+        byte[] end = [.. BitConverter.GetBytes(ArchiveNormaliser.ClassEnd), .. new byte[8]];
+        foreach (byte[] data in new byte[][] { [], [1, 2, 3] })
+        {
+            var tooShort = Chunk(ArchiveNormaliser.ClassChunk, [.. Chunk(ArchiveNormaliser.ClassId, Crc(new byte[16], 7)), .. Chunk(ArchiveNormaliser.ClassData, data), .. end]);
+            Assert.Equal(tooShort, ArchiveNormaliser.UserDataOnly(tooShort));
+        }
         // Own data aside: the same user data.
         Assert.Equal(One([1, 2, 3]), One([4, 5, 6, 7]));
         Assert.NotEmpty(One([1, 2, 3]));

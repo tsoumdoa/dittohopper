@@ -109,6 +109,15 @@ public sealed class ObjectEntry
     /// most geometry, so a filtered or merged Model reuses the record). Never the entry's own geometry: measuring it (a
     /// mesh's closed flag, a Brep's boxes) caches derived values that a write would carry, and reading a Model must never
     /// change it (Sol's second review of PR #16). The diff, the tally and the drawing all query this copy.
+    /// <para>
+    /// Threads (Sol's fourth review): the copy is measured only under the entry's lock, here and in
+    /// <see cref="MemberHash"/>, so two snapshots built at once (a whole and a filter, say) never measure it together; the
+    /// lock is per entry, so a snapshot's parallel build stays parallel across entries. After that it is only read: by
+    /// the diff's geometry ladder, which runs pairs in parallel but, matching being one to one, reads each object's copy
+    /// from one pair on that pair's thread (a part sharing the whole's entry reads the same copy on both sides of one
+    /// pair, still one thread); and by the diff, the tally and the preview, which run on Grasshopper's and Rhino's UI
+    /// thread, one at a time. So no two threads read one copy at once.
+    /// </para>
     /// </summary>
     internal (GeometryBase Owned, GeometrySignature Signature) Snapshot(double grid, double tolerance, HashNames names)
     {
@@ -116,27 +125,24 @@ public sealed class ObjectEntry
         lock (gate)
         {
             if (snapshot is { } s && s.Grid == grid && s.Tolerance == tolerance && s.Names == namesKey) return (s.Owned, s.Signature);
-        }
-        var owned = Copy;
-        var signature = GeometryHasher.Signature(owned, GeometryHasher.Hash(owned, grid, names), tolerance);
-        lock (gate)
-        {
+            var owned = Copy;
+            var signature = GeometryHasher.Signature(owned, GeometryHasher.Hash(owned, grid, names), tolerance);
             snapshot = (grid, tolerance, namesKey, owned, signature);
             SnapshotRuns++;
+            return (owned, signature);
         }
-        return (owned, signature);
     }
 
-    /// <summary>A block member's geometry hash, cached like <see cref="Snapshot"/>.</summary>
+    /// <summary>A block member's geometry hash, cached like <see cref="Snapshot"/>, and computed under the same lock.</summary>
     internal ulong MemberHash(double grid, string namesKey, Func<ulong> compute)
     {
         lock (gate)
         {
             if (memberHash is { } m && m.Grid == grid && m.Names == namesKey) return m.Hash;
+            ulong h = compute();
+            memberHash = (grid, namesKey, h);
+            return h;
         }
-        ulong h = compute();
-        lock (gate) memberHash = (grid, namesKey, h);
-        return h;
     }
 
 }

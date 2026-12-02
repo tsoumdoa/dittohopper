@@ -228,7 +228,9 @@ public static class ModelFingerprint
                     d.Name = meant.Name;
                     d.Id = meant.Id;
                 }
-                if (!Normalised(meant, meant.GetObjectIds()).AsSpan().SequenceEqual(Normalised(d, ids))) blocks.Add($"'{b.Name}'");
+                // RhinoCommon leaves a definition's managed user data out of its serialization, so it is compared item by
+                // item too: another plug-in's data the writer can't carry is listed (Sol's fourth review of PR #16).
+                if (!Normalised(meant, meant.GetObjectIds()).AsSpan().SequenceEqual(Normalised(d, ids)) || !SameUserDataItems(meant, d)) blocks.Add($"'{b.Name}'");
             }
         }
         finally { renamed?.Dispose(); }
@@ -461,16 +463,44 @@ public static class ModelFingerprint
     }
 
     /// <summary>
-    /// An object's user dictionary, read without adding one: RhinoCommon's <c>UserDictionary</c> getter attaches an empty
-    /// dictionary to an object that has none, which would change a Model's shared data (Sol's third review of PR #16).
+    /// An object's own Rhino user dictionary (what <c>UserDictionary</c> returns), read without adding one: that getter
+    /// attaches an empty dictionary to an object that has none, which would change a Model's shared data (Sol's third
+    /// review of PR #16). Rhino's type exactly: another plug-in's subclass of the user dictionary is its own user data,
+    /// carried whole or listed by the audit, never mistaken for this one (fourth review).
     /// </summary>
     internal static global::Rhino.Collections.ArchivableDictionary? DictionaryOf(global::Rhino.Runtime.CommonObject o)
     {
-        // Any kind of it: one read from a file is a SharedUserDictionary, which a search by exact type misses.
         foreach (var data in o.UserData)
-            if (data is global::Rhino.DocObjects.Custom.UserDictionary dictionary) return dictionary.Dictionary;
+            if (data is global::Rhino.DocObjects.Custom.UserDictionary dictionary && data.GetType() == RhinoDictionary) return dictionary.Dictionary; // (native-only items enumerate as null)
         return null;
     }
+
+    /// <summary>
+    /// Two objects hold the same pieces of user data by kind: as many, each managed piece of the same type (native-only
+    /// pieces, such as user text, enumerate as null and count as "native"). A check beside the serialization, for what
+    /// RhinoCommon doesn't serialise.
+    /// </summary>
+    private static bool SameUserDataItems(global::Rhino.Runtime.CommonObject a, global::Rhino.Runtime.CommonObject b)
+    {
+        static List<string> Kinds(global::Rhino.Runtime.CommonObject o)
+        {
+            var kinds = new List<string>();
+            foreach (var data in o.UserData) kinds.Add(data?.GetType().FullName ?? "native");
+            kinds.Sort(StringComparer.Ordinal);
+            return kinds;
+        }
+        return a.UserData.Count == b.UserData.Count && Kinds(a).SequenceEqual(Kinds(b));
+    }
+
+    /// <summary>The type of Rhino's own user dictionary (internal to RhinoCommon), as its <c>UserDictionary</c> getter makes it.</summary>
+    private static readonly Lazy<Type> rhinoDictionary = new(() =>
+    {
+        using var probe = new Point(Point3d.Origin);
+        _ = probe.UserDictionary;
+        return probe.UserData[0].GetType();
+    });
+
+    private static Type RhinoDictionary => rhinoDictionary.Value;
 
     /// <summary>
     /// A SubD's data holds a runtime counter, and CRCs that follow from it, which every read and copy changes, at a place

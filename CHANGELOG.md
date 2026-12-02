@@ -464,3 +464,15 @@
     - the user data extractor accepted any end-chunk value and class-id length: only 0 and 20 bytes;
     - a text value in a struct other than RhinoCommon's planes, points, vectors and intervals was compared by its
       properties (two Vector2 alike): unverifiable now.
+  - Fixed after Sol's fourth review of PR #16 (at c6838e2), each with a test that fails with the fix undone:
+    - Merge could lose another plug-in's user data silently: an instance it rebuilt had its user dictionary's entries
+      copied into Rhino's own (a subclass with an extra field lost it and its type, and with both kinds attached Rhino's
+      keys went), and nothing was listed. RhinoCommon's own copy (`UserData.Copy`) is used, and the copy is verified
+      piece by piece as serialised, or the instance is listed. The writer carries Rhino's own dictionary type exactly,
+      and a definition's other user data, which RhinoCommon leaves out of its serialization, is audited item by item.
+      The test's plug-in user data lives in a test-only assembly (DittoHopper.TestUserData), registered as Rhino
+      registers a plug-in's types;
+    - two snapshots built at once could measure the same entry's copy together: measured under the entry's lock;
+    - the read-only test checks every Model an operation is given after each operation, results included, with
+      materials, linetypes, named views, document user text and definitions' user text in its fixture;
+    - the user data extractor accepted class data too short for its CRC: at least 4 bytes.

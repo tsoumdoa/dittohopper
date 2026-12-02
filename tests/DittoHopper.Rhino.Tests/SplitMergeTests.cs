@@ -6,6 +6,8 @@ using Rhino.FileIO;
 using Rhino.Geometry;
 using Xunit;
 using Xunit.Abstractions;
+using DittoHopper.TestUserData;
+using Rhino.DocObjects.Custom;
 using DModel = DittoHopper.Rhino.Model;
 using Point = Rhino.Geometry.Point;
 
@@ -666,35 +668,57 @@ public sealed class SplitMergeTests(RhinoHost host, ITestOutputHelper output)
         // serialise, but it is there).
         string Bytes(global::Rhino.Runtime.CommonObject? o) =>
             o is null ? "-" : o.UserData.Count + ":" + Convert.ToBase64String(ArchiveNormaliser.Normalise(ModelFingerprint.Data(o.ToJSON(options))));
-        Dictionary<string, string> Snapshot(string name, DModel m)
+        Dictionary<string, string> Snapshot(DModel m)
         {
             var all = new Dictionary<string, string>();
             foreach (var o in m.Objects)
             {
-                all[$"{name} object {o.SharedAttributes.GetUserString(Model.TruthKey) ?? o.Id.ToString()} {o.Shared.GetType().Name}"] = Bytes(o.Shared);
-                all[$"{name} object {o.SharedAttributes.GetUserString(Model.TruthKey) ?? o.Id.ToString()} attributes"] = Bytes(o.SharedAttributes);
+                string key = o.SharedAttributes.GetUserString(Model.TruthKey) ?? o.Id.ToString();
+                all[$"object {key} {o.Id} {o.Shared.GetType().Name}"] = Bytes(o.Shared);
+                all[$"object {key} {o.Id} attributes"] = Bytes(o.SharedAttributes);
             }
             foreach (var d in m.Blocks)
             {
-                all[$"{name} block {d.Name}"] = Bytes(d.Definition);
+                all[$"block {d.Name}"] = Bytes(d.Definition);
+                all[$"block {d.Name} user text"] = string.Join("|", d.UserText.Select(kv => kv.Key + "=" + kv.Value));
                 for (int k = 0; k < d.Members.Count; k++)
                 {
-                    all[$"{name} block {d.Name} member {k} {d.Members[k].Shared.GetType().Name}"] = Bytes(d.Members[k].Shared);
-                    all[$"{name} block {d.Name} member {k} attributes"] = Bytes(d.Members[k].SharedAttributes);
+                    all[$"block {d.Name} member {k} {d.Members[k].Shared.GetType().Name}"] = Bytes(d.Members[k].Shared);
+                    all[$"block {d.Name} member {k} attributes"] = Bytes(d.Members[k].SharedAttributes);
                 }
             }
-            foreach (var x in m.Layers) all[$"{name} layer {x.Name}"] = Bytes(x);
-            foreach (var x in m.Materials) all[$"{name} material {x.Id}"] = Bytes(x);
-            foreach (var x in m.Linetypes) all[$"{name} linetype {x.Id}"] = Bytes(x);
-            foreach (var x in m.DimStyles) all[$"{name} dimstyle {x.Name}"] = Bytes(x);
-            foreach (var x in m.Groups) all[$"{name} group {x.Id}"] = Bytes(x);
-            foreach (var x in m.HatchPatterns) all[$"{name} hatch pattern {x.Name}"] = Bytes(x);
+            foreach (var x in m.Layers) all[$"layer {x.Id}"] = Bytes(x);
+            foreach (var x in m.Materials) all[$"material {x.Id}"] = Bytes(x);
+            foreach (var x in m.Linetypes) all[$"linetype {x.Id}"] = Bytes(x);
+            foreach (var x in m.DimStyles) all[$"dimstyle {x.Id}"] = Bytes(x);
+            foreach (var x in m.Groups) all[$"group {x.Id}"] = Bytes(x);
+            foreach (var x in m.HatchPatterns) all[$"hatch pattern {x.Name}"] = Bytes(x);
+            all["document text"] = string.Join("|", m.DocumentText.Select(kv => kv.Key + "=" + kv.Value));
+            all["carried tables"] = Convert.ToBase64String(System.Security.Cryptography.SHA256.HashData(m.Carried.Archive.Span)); // named views and the rest
             return all;
         }
-        Dictionary<string, string> Inputs() => Snapshot("a", a).Concat(Snapshot("b", b)).ToDictionary(kv => kv.Key, kv => kv.Value);
-        var before = Inputs();
-        Assert.Contains(before.Keys, k => k.StartsWith("a block Kit member 0 SubD", StringComparison.Ordinal));
-        Assert.Contains(before.Keys, k => k.StartsWith("b block Bay member 1 Mesh", StringComparison.Ordinal));
+        // Every Model an operation is given, inputs and results alike, recorded when it first appears and checked after
+        // every operation, so the one that changed it is named.
+        var watched = new List<(string Name, DModel Model, Dictionary<string, string> Baseline)>();
+        void Watch(string name, DModel m) => watched.Add((name, m, Snapshot(m)));
+        void Check(string operation)
+        {
+            foreach (var (name, m, baseline) in watched)
+            {
+                var now = Snapshot(m);
+                var changed = baseline.Keys.Where(k => !now.TryGetValue(k, out var v) || v != baseline[k]).ToList();
+                Assert.True(changed.Count == 0, $"{operation} changed {name}: {string.Join(", ", changed)}");
+            }
+        }
+        Watch("a", a);
+        Watch("b", b);
+        var fixture = Snapshot(a);
+        Assert.Contains(fixture.Keys, k => k.StartsWith("block Kit member 0 SubD", StringComparison.Ordinal));
+        Assert.Contains(fixture.Keys, k => k.StartsWith("block Bay member 1 Mesh", StringComparison.Ordinal));
+        Assert.Equal("fire=R60", fixture["block Bay user text"]);
+        Assert.Equal("Project=Tower", fixture["document text"]);
+        Assert.Contains(a.Materials, x => x.Name == "Steel");
+        Assert.Contains(a.Linetypes, x => x.Name == "Dash");
 
         void Review(DModel x, DModel y)
         {
@@ -704,19 +728,28 @@ public sealed class SplitMergeTests(RhinoHost host, ITestOutputHelper output)
             foreach (var row in review.Groups.SelectMany(g => g.Rows))
                 foreach (var item in DiffScene.Of(run, row.Objects, DiffScene.Status.Modified, ghost: true, null)) _ = DiffScene.Outline(item);
         }
-        // Write Model: the fingerprints, the losses (the audit) and the review against the file on disk; nothing written.
-        string disk = Path.Combine(folder, "b.3dm");
-        foreach (var m in new[] { a, b })
+        void Fingerprints(DModel m)
         {
             _ = m.FingerprintFor(8);
             _ = m.FingerprintFor(7);
             _ = m.LossesFor(8);
             _ = m.LossesFor(7);
         }
+        // Write Model: the fingerprints, the losses (the audit) and the review against the file on disk; nothing written.
+        Fingerprints(a);
+        Fingerprints(b);
+        Check("fingerprints and losses");
+        string disk = Path.Combine(folder, "b.3dm");
         _ = ModelFingerprint.OfFile(disk);
-        Review(ModelReader.FromFile(disk), a);
-        // Merge (identical same-named blocks deduplicated), Split, Filter, and what reads their results.
+        var onDisk = ModelReader.FromFile(disk);
+        Watch("the file on disk", onDisk);
+        Review(onDisk, a);
+        Check("Write Model's review");
+        // Merge (identical same-named blocks deduplicated), Split and Filter, each result watched before anything reads it.
         var merges = new[] { ModelMerge.Merge([a, b], []), ModelMerge.Merge([a, b], ["{File}::"]) };
+        Watch("the merge", merges[0].Model);
+        Watch("the prefixed merge", merges[1].Model);
+        Check("Merge");
         foreach (var merged in merges)
         {
             // The second file's Bay instances point at the first's identical definition: the clean one loses nothing (Sol's
@@ -726,26 +759,28 @@ public sealed class SplitMergeTests(RhinoHost host, ITestOutputHelper output)
             Assert.DoesNotContain(merged.Report.Concat(merged.Model.LossesFor(8)), l => l.Contains("plug-in user data", StringComparison.Ordinal));
             Assert.Contains(merged.Model.Objects, o => o.Shared is InstanceReferenceGeometry i && ModelFingerprint.DictionaryOf(i)?.GetString("zone") == "b");
         }
+        Check("the merges' losses");
         var split = ModelSplit.Split(a, SplitRules.ByTopLevel());
+        for (int k = 0; k < split.Models.Count; k++) Watch($"split part {split.Names[k]}", split.Models[k]);
+        Check("Split");
         var filtered = ModelFilter.Layers(a, new LayerPatterns(["Kinds", "Kinds::*"]));
-        foreach (var m in merges.Select(r => r.Model).Concat(split.Models).Append(filtered))
-        {
-            _ = m.FingerprintFor(8);
-            _ = m.LossesFor(8);
-        }
+        Watch("the filter", filtered);
+        Check("Filter");
+        foreach (var m in merges.Select(r => r.Model).Concat(split.Models).Append(filtered)) Fingerprints(m);
+        Check("the results' fingerprints and losses");
         foreach (var merged in merges)
         {
             var tally = Tally(merged.Model, [a, b]);
             Assert.True(tally.Result.Pass, string.Join("; ", tally.Result.Why));
+            Check("a merge's tally");
             Review(a, merged.Model);
+            Check("a review of a merge and its drawing");
         }
         Assert.True(Tally(a, split.Models).Result.Pass);
+        Check("the split's tally");
         Review(a, b);
         Review(a, filtered);
-
-        var after = Inputs();
-        var changed = before.Keys.Where(k => !after.TryGetValue(k, out var v) || v != before[k]).ToList();
-        Assert.True(changed.Count == 0, "changed by reading: " + string.Join(", ", changed));
+        Check("the reviews and their drawing");
     });
 
     /// <summary>
@@ -774,7 +809,34 @@ public sealed class SplitMergeTests(RhinoHost host, ITestOutputHelper output)
     });
 
     /// <summary>
-    /// Two Models from one template (a.3dm, and b.3dm 50 mm higher): every geometry kind, an open terrain mesh, a point
+    /// Sol's fourth review of PR #16, should-fix 1: a whole and a filter of it build their snapshots at once, on two
+    /// threads. Each shared entry measures its copy once, under its lock, never twice at the same time (both threads
+    /// missed the cache and measured the same native geometry before). Repeated, with fresh Models, to give the race room.
+    /// </summary>
+    [RhinoFact]
+    public void TwoSnapshotsBuiltAtOnceMeasureEachEntryOnce() => host.Run(() =>
+    {
+        string folder = Folder("concurrent");
+        for (int round = 0; round < 5; round++)
+        {
+            var whole = Building(folder, levels: 3);
+            var filtered = ModelFilter.Layers(whole, new LayerPatterns(["L*", "L*::*", "Site", "Grid", "Blocks"]));
+            using var start = new Barrier(2);
+            var builds = new[] { whole, filtered }.Select(m => Task.Run(() =>
+            {
+                start.SignalAndWait();
+                return m.Snapshot;
+            })).ToArray();
+            Task.WaitAll(builds);
+            var twice = whole.Objects.Where(o => o.SnapshotRuns != 1).ToList();
+            Assert.True(twice.Count == 0, $"round {round}: {twice.Count} of {whole.Objects.Count} entries measured {string.Join(", ", twice.Take(3).Select(o => o.SnapshotRuns))} times");
+            Assert.True(filtered.Objects.Count > 500, $"{filtered.Objects.Count} objects in the filter");
+        }
+    });
+
+    /// <summary>
+    /// Two Models from one template (a.3dm, and b.3dm 50 mm higher): a material and a linetype a curve uses, a named view,
+    /// document user text, every geometry kind, an open terrain mesh, a point
     /// tagged with user strings and dictionaries on its geometry and attributes, a block "Kit" holding SubD, an open mesh, a
     /// Brep and a text, and a clean block "Bay" (no user data) with a clean instance and one tagged with a user dictionary on
     /// its geometry and attributes.
@@ -798,6 +860,22 @@ public sealed class SplitMergeTests(RhinoHost host, ITestOutputHelper output)
             Model.Setup(f);
             int kinds = Model.Layer(f, "Kinds"), site = Model.Layer(f, "Site"), members = Model.Layer(f, "Blocks");
             Samples.AddAll(f, kinds);
+            // Tables and document data: a material and a linetype a curve uses, a named view, document user text.
+            f.AllMaterials.Add(new Material { Name = "Steel", Shine = 0.4 });
+            var dash = new Linetype { Name = "Dash" };
+            dash.AppendSegment(5, true);
+            dash.AppendSegment(2, false);
+            f.AllLinetypes.Add(dash);
+            var styled = Model.Attr(site, "styled");
+            styled.MaterialIndex = f.AllMaterials.Count - 1;
+            styled.MaterialSource = ObjectMaterialSource.MaterialFromObject;
+            styled.LinetypeIndex = f.AllLinetypes.Count - 1;
+            styled.LinetypeSource = ObjectLinetypeSource.LinetypeFromObject;
+            f.Objects.AddCurve(new LineCurve(new Point3d(0, 0, dz), new Point3d(3000, 0, dz)), styled);
+            var view = new ViewInfo { Name = "Entrance" };
+            view.Viewport.SetCameraLocation(new Point3d(10000, -5000, 2000 + dz));
+            f.AllNamedViews.Add(view);
+            f.Strings.SetString("Project", "Tower");
             Model.Add(f, Terrain(dz), site, "terrain", "Terrain");
             var tagged = new Point(new Point3d(0, 0, dz));
             tagged.SetUserString("status", "issued");
@@ -809,6 +887,7 @@ public sealed class SplitMergeTests(RhinoHost host, ITestOutputHelper output)
             int kit = Model.Block(f, "Kit", [Box(), Terrain(0), Brep.CreateFromBox(new BoundingBox(Point3d.Origin, new Point3d(400, 400, 400))),
                 TextEntity.Create("Kit", Plane.WorldXY, new DimensionStyle(), false, 0, 0)], [member, member, member, member]);
             int bay = Model.Block(f, "Bay", [Box(), Terrain(0), Brep.CreateFromBox(new BoundingBox(Point3d.Origin, new Point3d(600, 600, 600)))], [member, member, member]);
+            f.AllInstanceDefinitions.FindName("Bay")!.SetUserString("fire", "R60"); // the definition's own user text
             f.Objects.AddInstanceObject(kit, Transform.Translation(9000, 0, dz), Model.Attr(kinds, "kit"));
             var clean = new ObjectAttributes { LayerIndex = kinds };
             f.Objects.AddInstanceObject(bay, Transform.Translation(12000, 0, dz), clean);
@@ -1401,6 +1480,69 @@ public sealed class SplitMergeTests(RhinoHost host, ITestOutputHelper output)
         var at = Point3d.Origin;
         at.Transform(three.Xform);
         Assert.Equal(new Point3d(100000, 0, 0), at);
+    });
+
+    /// <summary>
+    /// Sol's fourth review of PR #16 (blocker): another plug-in's user data on an instance Merge rebuilds (its definition was
+    /// renamed) is kept whole, by RhinoCommon's own copy, with its type and payload: a subclass of the user dictionary that
+    /// serialises one more field keeps it, beside Rhino's own dictionary, user text and all, and nothing is listed. The check
+    /// that decides it (<see cref="ModelMerge"/>'s SameUserData) tells the old copy by hand (the subclass's entries in
+    /// Rhino's own dictionary, its stamp gone) from the original, so such a loss is listed, never claimed kept. A definition holding the
+    /// subclass, which the writer carries only Rhino's own dictionary of, is listed by the audit. (The plug-in is
+    /// "loaded" by registering its types, as Rhino does for a plug-in's assembly: RhinoCommon reads user data only for
+    /// types it knows; the types live in DittoHopper.TestUserData because a UserData class must be public, and a public
+    /// RhinoCommon subclass in the test assembly stops xUnit's discovery.)
+    /// </summary>
+    [RhinoFact]
+    public void AMergeKeepsAnotherPlugInsUserDataWhole() => host.Run(() =>
+    {
+        var register = typeof(UserData).GetMethod("RegisterType", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!;
+        register.Invoke(null, [typeof(StampedDictionary)]);
+        string folder = Folder("plug-in-data");
+        void Door(File3dm f, string who)
+        {
+            int blocks = Model.Layer(f, "Blocks");
+            Model.Block(f, "Door", [new LineCurve(Point3d.Origin, new Point3d(who == "one" ? 900 : 1000, 0, 0))], [new ObjectAttributes { LayerIndex = blocks }]);
+            var def = f.AllInstanceDefinitions.FindName("Door")!;
+            def.Id = Model.NameGuid("template-door"); // the template's definition, with other content in two: renamed
+            if (who == "one")
+            {
+                Model.Block(f, "Kit", [new LineCurve(Point3d.Origin, new Point3d(0, 500, 0))], [new ObjectAttributes { LayerIndex = blocks }]);
+                return;
+            }
+            var stamped = new InstanceReferenceGeometry(def.Id, Transform.Translation(100, 0, 0));
+            var data = new StampedDictionary { Stamp = 42 };
+            data.Dictionary.Set("kind", "stamped");
+            stamped.UserData.Add(data);
+            stamped.UserDictionary.Set("panel", who); // Rhino's own dictionary beside it
+            stamped.SetUserString("mark", who);
+            f.Objects.Add(stamped, Model.Attr(blocks, "stamped"));
+        }
+        var (one, two) = Template(folder, Door);
+        // (A File3dm's definition table hands out copies for managed user data: it goes on the definition as read instead.)
+        Assert.True(one.Blocks.Single(x => x.Name == "Kit").Definition!.UserData.Add(new StampedDictionary { Stamp = 7 }));
+        // Rhino's own dictionary is the writer's to carry; the subclass isn't it (the writer copies entries only).
+        Assert.Null(ModelFingerprint.DictionaryOf(one.Blocks.Single(x => x.Name == "Kit").Definition!));
+        var merged = ModelMerge.Merge([one, two], []);
+        foreach (var line in merged.Report.Concat(merged.Model.Losses)) output.WriteLine(line);
+        GeometryBase Instance(string truth) => merged.Model.Objects.Single(o => o.SharedAttributes.GetUserString(Model.TruthKey) == truth).Shared;
+        var rebuilt = (InstanceReferenceGeometry)Instance("stamped");
+        var original = (InstanceReferenceGeometry)two.Objects.Single(o => o.SharedAttributes.GetUserString(Model.TruthKey) == "stamped").Shared;
+        Assert.NotEqual(original.ParentIdefId, rebuilt.ParentIdefId); // rebuilt: pointed at another definition
+        var kept = rebuilt.UserData.OfType<StampedDictionary>().Single(); // (OfType skips the null items native-only user data enumerates as)
+        Assert.Equal(42, kept.Stamp);
+        Assert.Equal("stamped", kept.Dictionary.GetString("kind"));
+        Assert.Equal("two", ModelFingerprint.DictionaryOf(rebuilt)!.GetString("panel")); // Rhino's own, beside it
+        Assert.Equal("two", rebuilt.GetUserString("mark"));
+        Assert.DoesNotContain(merged.Model.Losses, l => l.Contains("plug-in user data", StringComparison.Ordinal));
+        Assert.True(ModelMerge.SameUserData(original, rebuilt));
+        // The copy by hand the merge used to make: the subclass's entries in Rhino's own dictionary. Told apart.
+        using var byHand = new InstanceReferenceGeometry(rebuilt.ParentIdefId, rebuilt.Xform);
+        byHand.SetUserString("mark", "two");
+        byHand.UserDictionary.ReplaceContentsWith(kept.Dictionary);
+        Assert.False(ModelMerge.SameUserData(original, byHand));
+        // The writer carries a definition's Rhino dictionary only: the subclass on Kit is the audit's to list.
+        Assert.Contains(merged.Model.LossesFor(8), l => l.Contains("block definition 'Kit'", StringComparison.Ordinal));
     });
 
     /// <summary>

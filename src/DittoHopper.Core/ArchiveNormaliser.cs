@@ -55,17 +55,18 @@ public static class ArchiveNormaliser
     }
 
     /// <summary>
-    /// Only the user data chunks of an object's (normalised) serialization, in order: what an object carries besides its own
+    /// Only the user data chunks of an object's (normalised) serialization, in a canonical order (an object's user data is
+    /// a set: RhinoCommon's own copy of it attaches the pieces in another order): what an object carries besides its own
     /// data, for comparing objects whose own data a write changes (text, written as plain text). Only the layout opennurbs
-    /// writes is taken apart: exactly one class chunk, holding its class id (a 16-byte uuid and its CRC), its data, its user
-    /// data chunks and its end chunk (a short chunk whose value is 0), with nothing before, between or after them. Anything else (a suffix, an unknown chunk, a truncation) returns
+    /// writes is taken apart: exactly one class chunk, holding its class id (a 16-byte uuid and its CRC), its data (at least
+    /// its 4-byte CRC), its user data chunks and its end chunk (a short chunk whose value is 0), with nothing before, between or after them. Anything else (a suffix, an unknown chunk, a truncation) returns
     /// the bytes unchanged, so the comparison is conservative: when in doubt, it differs.
     /// </summary>
     public static byte[] UserDataOnly(ReadOnlySpan<byte> data)
     {
         if (!Header(data, 0, out uint tcode, out int length) || tcode != ClassChunk || 12 + length != data.Length) return data.ToArray();
         var span = data.Slice(12, length);
-        var output = new List<byte>();
+        var chunks = new List<byte[]>();
         int pos = 0, step = 0; // 0: the class id is next, 1: its data, 2: user data or the end, 3: ended
         while (pos < span.Length)
         {
@@ -74,14 +75,16 @@ public static class ArchiveNormaliser
             switch (step)
             {
                 case 0 when inner == ClassId && size == ClassIdLength: step = 1; break;
-                case 1 when inner == ClassData: step = 2; break;
-                case 2 when inner == UserData: Append(output, span.Slice(pos, chunk)); break;
+                case 1 when inner == ClassData && size >= 4: step = 2; break; // its data, then its CRC
+                case 2 when inner == UserData: chunks.Add(span.Slice(pos, chunk).ToArray()); break;
                 case 2 when inner == ClassEnd && BinaryPrimitives.ReadInt64LittleEndian(span[(pos + 4)..]) == 0: step = 3; break;
                 default: return data.ToArray();
             }
             pos += chunk;
         }
-        return step == 3 ? [.. output] : data.ToArray();
+        if (step != 3) return data.ToArray();
+        chunks.Sort((x, y) => x.AsSpan().SequenceCompareTo(y));
+        return [.. chunks.SelectMany(c => c)];
     }
 
     /// <summary>

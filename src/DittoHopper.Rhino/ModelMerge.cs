@@ -60,6 +60,13 @@ public static class ModelMerge
     public static string? FileOf(Model m) =>
         m.SourceFiles.FirstOrDefault() is { } path ? Path.GetFileNameWithoutExtension(path) : null;
 
+    /// <summary>
+    /// Whether <paramref name="made"/> holds exactly <paramref name="original"/>'s user data: every piece serialised alike
+    /// (<see cref="ArchiveNormaliser.UserDataOnly"/>). Anything it can't take apart compares whole, so it differs.
+    /// </summary>
+    internal static bool SameUserData(GeometryBase original, GeometryBase made) =>
+        ArchiveNormaliser.UserDataOnly(ModelFingerprint.Normalised(made)).AsSpan().SequenceEqual(ArchiveNormaliser.UserDataOnly(ModelFingerprint.Normalised(original)));
+
     private sealed class Merger(IReadOnlyList<Model> models, IReadOnlyList<string> prefixes)
     {
         private readonly List<string> report = [], warnings = [], lost = [];
@@ -718,7 +725,7 @@ public static class ModelMerge
             if (fields > 0)
                 lose($"{tag}: {Describe.Plural(fields, "text")} {(fields == 1 ? "has a field" : "have fields")} naming an object the merge gave a new id: the field{S(fields)} still name{(fields == 1 ? "s" : "")} the old one");
             if (userData > 0)
-                lose($"{tag}: {Describe.Plural(userData, "block instance")} pointed at a merged or renamed definition had plug-in user data that can't be kept on the new instance (user text and the user dictionary are): left out");
+                lose($"{tag}: {Describe.Plural(userData, "block instance")} pointed at a merged or renamed definition had plug-in user data that RhinoCommon's copy doesn't reproduce exactly (compared as serialised): it may be changed or left out");
             _ = scaledAnnotations;
         }
 
@@ -838,15 +845,13 @@ public static class ModelMerge
                         if (r.Xform.TryGetInverse(out var inverse)) placed.Transform(t * inverse);
                         return placed;
                     }
-                    // Another definition: a new instance (its definition can't be changed in place), with the user text and
-                    // the user dictionary copied; any other user data is counted as lost.
+                    // Another definition: a new instance (its definition can't be changed in place), its user data copied by
+                    // RhinoCommon itself, every piece with its type and payload (never by hand: another plug-in's subclass of
+                    // the user dictionary carries more than its entries; Sol's fourth review of PR #16). Then verified: the
+                    // new instance's user data must serialise as the original's, or the instance is listed as losing it.
                     var made = new InstanceReferenceGeometry(def, t);
-                    var strings = r.GetUserStrings();
-                    foreach (string? k in strings.AllKeys) if (k is not null) made.SetUserString(k, strings[k]);
-                    // Read without attaching a dictionary to the input's instance (its getter would), so what it held is
-                    // what it holds: a clean instance has nothing to lose.
-                    if (ModelFingerprint.DictionaryOf(r) is { Count: > 0 } dictionary) made.UserDictionary.ReplaceContentsWith(dictionary);
-                    if (made.UserData.Count < r.UserData.Count) userData++;
+                    global::Rhino.DocObjects.Custom.UserData.Copy(r, made);
+                    if (!SameUserData(r, made)) userData++;
                     return made;
                 }
                 case AnnotationBase ann:
