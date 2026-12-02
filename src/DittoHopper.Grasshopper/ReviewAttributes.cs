@@ -62,6 +62,14 @@ public interface IReviewHost
 
 public sealed class ReviewAttributes(GH_Component owner) : GH_ComponentAttributes(owner)
 {
+    internal const float MaximumPanelSide = 20000;
+
+    internal static SizeF ConstrainPanelSize(SizeF size, SizeF minimum, SizeF fallback) =>
+        new(ConstrainSide(size.Width, minimum.Width, fallback.Width), ConstrainSide(size.Height, minimum.Height, fallback.Height));
+
+    private static float ConstrainSide(float value, float minimum, float fallback) =>
+        float.IsFinite(value) ? Math.Clamp(value, minimum, MaximumPanelSide) : fallback;
+
     /// <summary>Where the first grip sits below the card's top, the grips' spacing, and each parameter's name box.</summary>
     private const float ParamTop = 50, CompactTop = 26, ParamStep = 26, ParamHeight = 20, NameGap = 7, GripRadius = 3.5f;
 

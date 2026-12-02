@@ -665,21 +665,6 @@ public static class ModelWrite
         }
     }
 
-    /// <summary>Whether an open file holds exactly <paramref name="content"/>, read through its handle.</summary>
-    private static bool Holds(SafeFileHandle h, byte[] content)
-    {
-        try
-        {
-            if (RandomAccess.GetLength(h) != content.Length) return false;
-            var bytes = new byte[content.Length];
-            return RandomAccess.Read(h, bytes, 0) == content.Length && bytes.AsSpan().SequenceEqual(content);
-        }
-        catch (IOException)
-        {
-            return false;
-        }
-    }
-
     /// <summary>A staging file, held by its handle from creation until the write ends: published or discarded through it.</summary>
     private sealed class Staged(string path, SafeFileHandle handle)
     {
