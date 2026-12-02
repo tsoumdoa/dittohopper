@@ -654,7 +654,8 @@ public sealed class SplitMergeTests(RhinoHost host, ITestOutputHelper output)
     /// attributes, an open terrain mesh, a block holding SubD, an open mesh, a Brep and a text, and a clean block (no user
     /// data) whose clean and tagged instances Merge points at the first model's identical definition. Then every operation:
     /// fingerprints and losses in both versions, Write Model's review and audit against a file on disk (nothing written),
-    /// Merge with and without a prefix, Split, Filter, tallies, a Model Diff review and the preview's drawing, outlines
+    /// Merge with and without a prefix, Split, Filter (by layers and by picked objects), Nest Layers, tallies, a Model Diff
+    /// review and the preview's drawing, outlines
     /// and rows. Every input Model's objects (geometry and attributes), block definitions (their data, members and
     /// members' attributes) and tables serialise, normalised, as they did before.
     /// </summary>
@@ -767,6 +768,23 @@ public sealed class SplitMergeTests(RhinoHost host, ITestOutputHelper output)
         var filtered = ModelFilter.Layers(a, new LayerPatterns(["Kinds", "Kinds::*"]));
         Watch("the filter", filtered);
         Check("Filter");
+        // 0.3.0-beta.5: Filter Model by picked objects (a block instance among them), and Nest Layers on a whole and on the picks.
+        var picks = a.Objects.Where(o => o.Shared is InstanceReferenceGeometry).Take(1).Concat(a.Objects.Where(o => o.Shared is not InstanceReferenceGeometry).Take(4)).Select(o => o.Id).ToList();
+        var picked = ModelFilter.Objects(a, picks, new LayerPatterns([]));
+        Assert.Equal(5, picked.Objects.Count);
+        Assert.NotEmpty(picked.Blocks);
+        Watch("the picked filter", picked);
+        Check("Filter by objects");
+        var nests = new[] { ModelMerge.Nest(a, "Issue-A", new LayerPatterns([])), ModelMerge.Nest(picked, "{File}::Issue", new LayerPatterns(["Kinds"])) };
+        Watch("the nest", nests[0].Model);
+        Watch("the nested picks", nests[1].Model);
+        Check("Nest Layers");
+        foreach (var m in nests.Select(r => r.Model).Append(picked)) Fingerprints(m);
+        Check("the picked filter's and the nests' fingerprints and losses");
+        Assert.True(Tally(nests[0].Model, [a]).Result.Pass);
+        Review(a, nests[0].Model);
+        Review(picked, nests[1].Model);
+        Check("the nests' tally, reviews and drawing");
         foreach (var m in merges.Select(r => r.Model).Concat(split.Models).Append(filtered)) Fingerprints(m);
         Check("the results' fingerprints and losses");
         foreach (var merged in merges)

@@ -12,8 +12,11 @@ Rhino. In Grasshopper, the components are on the **DittoHopper** tab:
   changes, by change or by object; double-click a row to isolate it in the viewport.
   Give it two or more parts on
   B and it tallies a whole against its parts.
-- **Open Model, Filter Model, Merge Models, Split Model**: build models in memory,
-  without touching the Rhino document.
+- **Open Model, Filter Model, Merge Models, Split Model, Nest Layers**: build
+  models in memory, without touching the Rhino document. Filter Model's Objects
+  keeps just the objects you pick in Rhino (a Model Object parameter); Nest Layers
+  puts top-level layers under a new parent layer, such as Issue-A, keeping their
+  ids, so a diff shows them as moved.
 - **Write Model**: shows what each write will change on disk, and writes only
   when you click Write. Files are swapped in safely; an interrupted write is
   reported and can be cleaned up, and DittoHopper never deletes your files.

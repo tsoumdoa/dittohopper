@@ -56,6 +56,47 @@ public static class ModelMerge
         return m.Run();
     }
 
+    /// <summary>
+    /// Nest Layers: moves top-level layers under <paramref name="parent"/> (a layer path, <c>Issue-A</c> or
+    /// <c>Issue-A::Consultant</c>, with Merge's tokens), in memory. It is Merge Models' layer pass on one model with the
+    /// prefix <c>parent::</c>, so it follows Merge's rules: a moved layer keeps its id (a diff against the un-nested model
+    /// reads it as moved, not deleted and added), and so do its sublayers, colours, materials, linetypes and print
+    /// settings; a parent level that isn't there is made with an id from its path (the same on every run), and one that is
+    /// there is used; a moved layer whose new path is taken merges with the layer there when identical and is renamed
+    /// <c>Name (file)</c> and reported when not, its objects following it. <paramref name="layers"/> picks which top-level
+    /// layers move (empty: all of them); the parent path's own top-level layer never moves. Every entry nothing changes
+    /// is shared with <paramref name="model"/>, which is never changed.
+    /// </summary>
+    /// <param name="index">The {Index} token: the model's place in the list it came in, from 0.</param>
+    public static MergeResult Nest(Model model, string? parent, LayerPatterns layers, int index = 0)
+    {
+        string text = (parent ?? "").Trim();
+        if (text.Length == 0) throw new MergeException("Give Parent: the layer path to nest under, such as Issue-A or Issue-A::Consultant.");
+        string resolved = PathTemplate.Resolve(text, new TemplateValues(FileOf(model), model.Name, index), safe: false);
+        if (resolved.Split("::").Any(s => s.Trim().Length == 0))
+            throw new TemplateException($"Parent '{text}' gives the layer path '{resolved}', which has an empty level: a layer name can't be empty.");
+        // Rhino cuts a name at a control character: Issue:\0x would be stored as Issue:, past the colon check below.
+        if (resolved.Any(char.IsControl))
+            throw new TemplateException($"Parent '{text}' gives a layer path with a control character (a tab, line break or NUL): a layer name can't hold one.");
+        if (resolved.Split("::").FirstOrDefault(s => !ModelComponent.IsValidComponentName(s)) is { } bad)
+            throw new TemplateException($"Parent '{text}' gives the layer name '{bad}', which Rhino doesn't take as a layer name: rename it.");
+        // A level starting or ending with ':' reads two ways in a path (Issue: ▸ Walls and Issue ▸ :Walls are both
+        // Issue:::Walls): rejected, so every path Nest Layers compares means one thing.
+        if (resolved.Split("::").FirstOrDefault(s => s.StartsWith(':') || s.EndsWith(':')) is { } colon)
+            throw new TemplateException($"Parent '{text}' gives the layer name '{colon}', which starts or ends with ':' and would read ambiguously in a layer path such as {resolved}::Walls: rename it.");
+        return new Merger([model], [text + "::"]) { Nest = new NestRule(layers, resolved, index) }.Run();
+    }
+
+    /// <summary>Nest Layers' options for the merge's layer pass: which top-level layers move, under which path.</summary>
+    private sealed record NestRule(LayerPatterns Layers, string Parent, int Index)
+    {
+        /// <summary>The parent path's own top-level layer, which stays where it is.</summary>
+        public string Top => Parent.Split("::")[0];
+
+        public bool Moves(Layer topLevel) =>
+            !string.Equals(topLevel.Name, Top, StringComparison.OrdinalIgnoreCase) && Layers.Matches(topLevel.Name ?? "");
+    }
+
     /// <summary>The {File} token of a Model: its first source file's name without extension (a Split part keeps its whole's).</summary>
     public static string? FileOf(Model m) =>
         m.SourceFiles.FirstOrDefault() is { } path ? Path.GetFileNameWithoutExtension(path) : null;
@@ -63,6 +104,9 @@ public static class ModelMerge
 
     private sealed class Merger(IReadOnlyList<Model> models, IReadOnlyList<string> prefixes)
     {
+        /// <summary>Nest Layers (one model): only these top-level layers take the prefix. Null for Merge Models.</summary>
+        public NestRule? Nest { get; init; }
+
         private readonly List<string> report = [], warnings = [], lost = [];
         private readonly ModelBuilder b = new();
         private readonly List<MergeInput> inputs = [];
@@ -112,7 +156,7 @@ public static class ModelMerge
             if (mergedLayers > 0) report.Add($"{Describe.Plural(mergedLayers, "layer")} in more than one model {(mergedLayers == 1 ? "is" : "are")} identical: merged.");
             if (mergedTables > 0) report.Add($"{Describe.Plural(mergedTables, "block definition, material, linetype, dimension style or hatch pattern", "block definitions, materials, linetypes, dimension styles or hatch patterns")} in more than one model {(mergedTables == 1 ? "is" : "are")} identical: merged.");
             if (layerState > 0)
-                report.Add($"{Describe.Plural(layerState, "merged layer")} differ{(layerState == 1 ? "s" : "")} only in visible, locked or expanded ({string.Join(", ", stateLayers.Take(Review.Names))}{(stateLayers.Count > Review.Names ? $" and {Describe.Count(stateLayers.Count - Review.Names)} more" : "")}): working state, so the earlier model's is kept.");
+                report.Add($"{Describe.Plural(layerState, "merged layer")} differ{(layerState == 1 ? "s" : "")} only in visible, locked or expanded ({string.Join(", ", stateLayers.Take(Review.Names))}{(stateLayers.Count > Review.Names ? $" and {Describe.Count(stateLayers.Count - Review.Names)} more" : "")}): working state, so {(Nest is null ? "the earlier model's is kept" : "the layer already there keeps its own")}.");
             if (prefixedLayerIds > 0)
                 report.Add($"{Describe.Plural(prefixedLayerIds, "layer")} under the prefix {(prefixedLayerIds == 1 ? "has" : "have")} the same path and id as an earlier model's layer (files from one template): {(prefixedLayerIds == 1 ? "it is a layer of its own, with a new id" : "each is a layer of its own, with a new id")} derived from the old one.");
             if (reassigned > 0) Warn($"{Describe.Plural(reassigned, "object id")} {(reassigned == 1 ? "was" : "were")} in more than one model (two files from one template, say): the later object{(reassigned == 1 ? " gets" : "s get")} a new id, derived from the old one, its model's position and file, so a rerun gives the same ids.");
@@ -124,10 +168,12 @@ public static class ModelMerge
             foreach (var model in models)
                 foreach (var s in model.Skipped)
                     if (!b.Skipped.Contains(s)) b.Skipped.Add(s);
-            foreach (var model in models) b.Report.AddRange(model.Report);
+            // This operation's lines first, then what the inputs' makers said: Write Model shows the first few.
             b.Report.AddRange(report);
+            foreach (var model in models) b.Report.AddRange(model.Report);
+            // The current layer follows its layer: to the layer it merged into (an identical clash), or none when it's gone.
             if (first.Settings.CurrentLayer is Guid current && !b.Layers.Any(l => l.Id == current))
-                b.Settings = b.Settings with { CurrentLayer = null };
+                b.Settings = b.Settings with { CurrentLayer = inputs[0].Map.Layers.TryGetValue(current, out var now) && b.Layers.Any(l => l.Id == now) ? now : null };
             b.Lineage = new ModelLineage { MergedFrom = inputs };
             return new MergeResult(b.Build(), [.. report]) { Warnings = [.. warnings] };
         }
@@ -312,7 +358,7 @@ public static class ModelMerge
                 text[key] = (i, value);
                 b.DocumentText.Add(new(key, value));
             }
-            inputs.Add(new MergeInput(model, idMap, $"merge input {i} ({Tag(i)})"));
+            inputs.Add(new MergeInput(model, idMap, Nest is null ? $"merge input {i} ({Tag(i)})" : $"before Nest Layers ({Tag(i)})"));
             return (scale, objectMap);
         }
 
@@ -372,11 +418,14 @@ public static class ModelMerge
             var map = new Dictionary<int, int>();
             var byId = model.Layers.GroupBy(l => l.Id).ToDictionary(g => g.Key, g => g.First());
             var originals = ModelFilter.Paths(model); // once per model: a path looked up per layer made a merge quadratic
-            var values = new TemplateValues(file, model.Name, i);
+            var values = new TemplateValues(file, model.Name, Nest?.Index ?? i);
             string prefix = Prefix(i);
             var done = new HashSet<Guid>();
             int clashes = 0, prefixed = 0;
             var moved = new List<string>();
+            // Nest Layers: the top-level layers moved under the parent, and the moved layers merged into an identical one.
+            var nested = new List<string>();
+            var nestMerged = new List<string>();
             void Visit(Layer l, int depth)
             {
                 if (!done.Add(l.Id) || depth > 1000) return;
@@ -391,7 +440,8 @@ public static class ModelMerge
                 if (seen is null) layerPathsById[l.Id] = seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 seen.Add(original);
                 int? parentIndex = parent is not null && map.TryGetValue(parent.Index, out int pi) ? pi : null;
-                if (parent is null && prefix.Length > 0)
+                bool moves = parent is null && prefix.Length > 0 && (Nest is null || Nest.Moves(l));
+                if (moves)
                 {
                     var segments = MergeNames.Prefixed(prefix, values, name);
                     for (int k = 0; k < segments.Count - 1; k++) parentIndex = Chain(parentIndex, segments[k]);
@@ -407,6 +457,11 @@ public static class ModelMerge
                     {
                         map[l.Index] = existing;
                         if (layerOwner[existing] != i) mergedLayers++;
+                        if (Nest is not null)
+                        {
+                            nestMerged.Add(original);
+                            if (moves) nested.Add($"{original} → {parentPath + name}");
+                        }
                         if (e.IsVisible != l.IsVisible || e.IsLocked != l.IsLocked || e.IsExpanded != l.IsExpanded)
                         {
                             layerState++;
@@ -415,9 +470,12 @@ public static class ModelMerge
                         return;
                     }
                     string renamed = MergeNames.Rename(name, file, n => layerByPath.ContainsKey(parentPath + n));
-                    Warn($"Layer '{parentPath + name}' in {Tag(i)} differs from an earlier model's (its settings or user text): renamed '{parentPath + renamed}', and its objects follow it.");
+                    Warn(Nest is null
+                        ? $"Layer '{parentPath + name}' in {Tag(i)} differs from an earlier model's (its settings or user text): renamed '{parentPath + renamed}', and its objects follow it."
+                        : $"Layer '{original}' can't move to '{parentPath + name}': another layer is there and differs (its settings or user text). Renamed '{parentPath + renamed}', and its objects follow it.");
                     name = renamed;
                 }
+                if (moves && Nest is not null) nested.Add($"{original} → {parentPath + name}");
                 Guid id = Own("layer", l.Id, i, ref clashes);
                 if (id != l.Id && prefix.Length > 0 && template) prefixed++;
                 else if (id != l.Id) moved.Add($"'{original}' → '{parentPath + name}'");
@@ -437,7 +495,19 @@ public static class ModelMerge
                 Register(entry, parentPath + name, i);
                 map[l.Index] = entry.Index;
             }
+            if (Nest is not null)
+            {
+                // The layers that stay first (the parent's own tree among them), so a parent already there is found and
+                // used, and a moved layer meets what is at its new path.
+                Layer Root(Layer l)
+                {
+                    for (int d = 0; d < 1000 && l.ParentLayerId != Guid.Empty && byId.TryGetValue(l.ParentLayerId, out var up); d++) l = up;
+                    return l;
+                }
+                foreach (var l in model.Layers) if (!Nest.Moves(Root(l))) Visit(l, 0);
+            }
             foreach (var l in model.Layers) Visit(l, 0);
+            if (Nest is not null) NestReport(model, nested, nestMerged);
             if (moved.Count > 0)
                 Warn($"{Tag(i)}: {Describe.Plural(moved.Count, "layer")} {(moved.Count == 1 ? "has" : "have")} the id of an earlier model's layer at another path (one template, with a layer renamed in one of them, say): " +
                     $"a layer of {(moved.Count == 1 ? "its" : "their")} own with a new id ({string.Join(", ", moved.Take(Review.Names))}{(moved.Count > Review.Names ? $" and {Describe.Count(moved.Count - Review.Names)} more" : "")}). A diff against the original shows what moved to {(moved.Count == 1 ? "it" : "them")}; a tally of the merge decides by its provenance.");
@@ -481,14 +551,57 @@ public static class ModelMerge
         private int Chain(int? parent, string name)
         {
             string path = (parent is int p ? pathOfLayer[p] + "::" : "") + name;
-            if (layerByPath.TryGetValue(path, out int existing)) return existing;
-            var id = NameUuid.From(Space, "layer-path", path);
-            if (!ids.Add(id)) id = Fresh("layer-path", id, 0, ids);
+            if (layerByPath.TryGetValue(path, out int existing))
+            {
+                if (Nest is not null && layerOwner[existing] >= 0 && usedParents.Add(path)) report.Add($"Layer '{path}' is already in the model: used as the parent.");
+                return existing;
+            }
+            // Nest Layers: the id comes from the path as Rhino compares it (without case), so retyping Parent in another case
+            // keeps it; and it never takes an id one of the input's layers has (a renamed earlier parent, say), which a
+            // moved layer keeps.
+            Guid id;
+            if (Nest is null)
+            {
+                id = NameUuid.From(Space, "layer-path", path);
+                if (!ids.Add(id)) id = Fresh("layer-path", id, 0, ids);
+            }
+            else
+            {
+                string key = path.ToUpperInvariant();
+                id = NameUuid.From(Space, "layer-path", key);
+                for (int n = 1; models[0].Layers.Any(x => x.Id == id) || !ids.Add(id); n++)
+                    id = NameUuid.From(Space, "layer-path", key, n.ToString(System.Globalization.CultureInfo.InvariantCulture));
+            }
             var l = new Layer { Name = name, Id = id, ParentLayerId = parent is int q ? layerAt[q].Id : Guid.Empty };
             l.Index = nextLayer++;
             Register(l, path, -1);
-            report.Add($"Layer '{path}' made by the prefix.");
+            report.Add(Nest is null ? $"Layer '{path}' made by the prefix." : $"Layer '{path}' made as the parent.");
             return l.Index;
+        }
+
+        private readonly HashSet<string> usedParents = new(StringComparer.OrdinalIgnoreCase);
+
+        /// <summary>Nest Layers' summary: what moved where (or why nothing did), and the moved layers merged into one already there.</summary>
+        private void NestReport(Model model, List<string> nested, List<string> merged)
+        {
+            var nest = Nest!;
+            static string Some(List<string> list) =>
+                string.Join(", ", list.Take(Review.Names)) + (list.Count > Review.Names ? $" and {Describe.Count(list.Count - Review.Names)} more" : "");
+            var layerIds = model.Layers.Select(l => l.Id).ToHashSet();
+            var topLevel = model.Layers.Where(l => !layerIds.Contains(l.ParentLayerId)).Select(l => l.Name ?? "").ToList();
+            if (nested.Count == 0)
+            {
+                Warn(nest.Layers.MatchesAll
+                    ? $"Nothing to nest: the model has no top-level layer besides {nest.Top}."
+                    : $"Nothing nested: no top-level layer matches Layers ({nest.Layers}).");
+                return;
+            }
+            // First, so Write Model's notes lead with it.
+            report.Insert(0, $"{Describe.Plural(nested.Count, "layer")} nested under {nest.Parent}: {Some(nested)}.");
+            if (nest.Layers.Unmatched(topLevel) is { Count: > 0 } unmatched)
+                Warn($"Layers {string.Join(", ", unmatched)} match{(unmatched.Count == 1 ? "es" : "")} no top-level layer: Nest Layers moves top-level layers only.");
+            if (merged.Count > 0)
+                report.Add($"{Describe.Plural(merged.Count, "moved layer")} {(merged.Count == 1 ? "is" : "are")} identical to the layer already at {(merged.Count == 1 ? "its" : "their")} new path: merged into it, objects and all ({Some(merged)}).");
         }
 
         private void Register(Layer l, string path, int owner)
