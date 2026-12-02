@@ -133,6 +133,15 @@ public abstract class DittoComponent(string name, string nickname, string descri
         return value;
     }
 
+    private protected DiffSettings? ReadDiffSettings(IGH_DataAccess da, int index)
+    {
+        IGH_Goo? goo = null;
+        if (!da.GetData(index, ref goo) || goo is null) return new DiffSettings();
+        if (Unwrap<DiffSettings>(goo) is { } settings) return settings;
+        AddRuntimeMessage(GH_RuntimeMessageLevel.Error, $"Settings needs Diff Settings, not {goo.TypeName}.");
+        return null;
+    }
+
     protected List<string> Texts(IGH_DataAccess da, int index)
     {
         var list = new List<string>();

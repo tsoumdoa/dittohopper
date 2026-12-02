@@ -159,10 +159,8 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
     public SizeF PanelSize
     {
         get => size;
-        set => size = new SizeF(Clamp(value.Width, MinimumSize.Width, DefaultSize.Width), Clamp(value.Height, MinimumSize.Height, DefaultSize.Height));
+        set => size = ReviewAttributes.ConstrainPanelSize(value, MinimumSize, DefaultSize);
     }
-
-    private static float Clamp(float v, float min, float fallback) => float.IsFinite(v) ? Math.Clamp(v, min, ModelDiffComponent.MaximumSide) : fallback;
 
     public int PanelRevision => unchecked(State.Revision * 397 + revision);
 
@@ -314,7 +312,7 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
             return;
         }
         version = v;
-        if (Settings(da) is not { } settings) return;
+        if (ReadDiffSettings(da, 2) is not { } settings) return;
         if (models.Count == 0)
         {
             AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, "No model in, so nothing is written. Files already on disk are left alone.");
@@ -382,15 +380,6 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
             if (was is null) failureKeys[f.Path] = f.Plan.Key;
             else if (was != f.Plan.Key) { failureKeys.Remove(f.Path); outcomes.Remove(f.Path); }
         }
-    }
-
-    private DiffSettings? Settings(IGH_DataAccess da)
-    {
-        IGH_Goo? cfg = null;
-        if (!da.GetData(2, ref cfg) || cfg is null) return new DiffSettings();
-        if (Unwrap<DiffSettings>(cfg) is { } given) return given;
-        AddRuntimeMessage(GH_RuntimeMessageLevel.Error, $"Settings needs Diff Settings, not {cfg.TypeName}.");
-        return null;
     }
 
     /// <summary>The tokens' values for a Model: its source file's name, its name, its index.</summary>

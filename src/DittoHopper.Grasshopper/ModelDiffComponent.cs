@@ -149,13 +149,11 @@ public sealed class ModelDiffComponent : DittoComponent, IReviewHost
     public SizeF PanelSize
     {
         get => size;
-        set => size = new SizeF(Clamp(value.Width, MinimumSize.Width, DefaultSize.Width), Clamp(value.Height, MinimumSize.Height, DefaultSize.Height));
+        set => size = ReviewAttributes.ConstrainPanelSize(value, MinimumSize, DefaultSize);
     }
 
     /// <summary>The most the panel grows, in canvas units: far beyond any screen, short of breaking the layout's arithmetic.</summary>
-    public const float MaximumSide = 20000;
-
-    private static float Clamp(float v, float min, float fallback) => float.IsFinite(v) ? Math.Clamp(v, min, MaximumSide) : fallback;
+    public const float MaximumSide = ReviewAttributes.MaximumPanelSide;
 
     /// <summary>
     /// B is the open document and it changed since the diff, or it has closed, or another document is the open one now;
@@ -348,7 +346,7 @@ public sealed class ModelDiffComponent : DittoComponent, IReviewHost
             if (a is null) return;
             b = Side(da, 1, live: true);
             if (b is null) return;
-            if (Settings(da) is not { } given) return;
+            if (ReadDiffSettings(da, 2) is not { } given) return;
             settings = given;
         }
         catch (Exception ex) when (ex is IOException or InvalidOperationException or InvalidDataException or UnauthorizedAccessException)
@@ -422,7 +420,7 @@ public sealed class ModelDiffComponent : DittoComponent, IReviewHost
         {
             whole = Side(da, 0, live: false);
             if (whole is null) return;
-            if (Settings(da) is not { } given) return;
+            if (ReadDiffSettings(da, 2) is not { } given) return;
             settings = given;
             foreach (var goo in onB)
             {
@@ -517,15 +515,6 @@ public sealed class ModelDiffComponent : DittoComponent, IReviewHost
         if (goo is GH_String text || (goo.ScriptVariable() is string))
             return sources.File(goo is GH_String s ? s.Value : (string)goo.ScriptVariable(), out _);
         AddRuntimeMessage(GH_RuntimeMessageLevel.Error, $"{name} needs a DittoHopper Model or the path of a .3dm file, not {goo.TypeName}.");
-        return null;
-    }
-
-    private DiffSettings? Settings(IGH_DataAccess da)
-    {
-        IGH_Goo? cfg = null;
-        if (!da.GetData(2, ref cfg) || cfg is null) return new DiffSettings();
-        if (Unwrap<DiffSettings>(cfg) is { } given) return given;
-        AddRuntimeMessage(GH_RuntimeMessageLevel.Error, $"Settings needs Diff Settings, not {cfg.TypeName}.");
         return null;
     }
 
