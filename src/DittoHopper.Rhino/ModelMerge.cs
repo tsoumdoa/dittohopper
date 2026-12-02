@@ -80,7 +80,9 @@ public static class ModelMerge
         private readonly HashSet<Guid> objectIds = [];
         private readonly Dictionary<string, (int Model, string Value)> text = new(StringComparer.Ordinal);
         private int nextLayer, nextMaterial, nextLinetype, nextStyle, nextGroup, nextHatch;
-        private int mergedLayers, mergedTables, layerState, reassigned, keyClashes;
+        private int mergedLayers, mergedTables, layerState, reassigned, keyClashes, prefixedLayerIds;
+        /// <summary>Each layer id a model brought, with that layer's path in its own model (before any prefix).</summary>
+        private readonly Dictionary<Guid, string> layerPathById = [];
         private readonly List<string> stateLayers = [];
         private readonly Dictionary<string, Guid> stableKeys = new(StringComparer.Ordinal);
 
@@ -108,6 +110,8 @@ public static class ModelMerge
             if (mergedTables > 0) report.Add($"{Describe.Plural(mergedTables, "block definition, material, linetype, dimension style or hatch pattern", "block definitions, materials, linetypes, dimension styles or hatch patterns")} in more than one model {(mergedTables == 1 ? "is" : "are")} identical: merged.");
             if (layerState > 0)
                 report.Add($"{Describe.Plural(layerState, "merged layer")} differ{(layerState == 1 ? "s" : "")} only in visible, locked or expanded ({string.Join(", ", stateLayers.Take(Review.Names))}{(stateLayers.Count > Review.Names ? $" and {Describe.Count(stateLayers.Count - Review.Names)} more" : "")}): working state, so the earlier model's is kept.");
+            if (prefixedLayerIds > 0)
+                report.Add($"{Describe.Plural(prefixedLayerIds, "layer")} under the prefix {(prefixedLayerIds == 1 ? "has" : "have")} the same path and id as an earlier model's layer (files from one template): {(prefixedLayerIds == 1 ? "it is a layer of its own, with a new id" : "each is a layer of its own, with a new id")} derived from the old one.");
             if (reassigned > 0) Warn($"{Describe.Plural(reassigned, "object id")} {(reassigned == 1 ? "was" : "were")} in more than one model (two files from one template, say): the later object{(reassigned == 1 ? " gets" : "s get")} a new id, derived from the old one, its model's position and file, so a rerun gives the same ids.");
             if (keyClashes > 0) Warn($"{Describe.Plural(keyClashes, "object")} share{(keyClashes == 1 ? "s" : "")} a stable key ({DiffSettings.DefaultStableKey}) with an object of another model: both keep their user text, and Model Diff will pair only one of each.");
 
@@ -367,7 +371,7 @@ public static class ModelMerge
             var values = new TemplateValues(file, model.Name, i);
             string prefix = Prefix(i);
             var done = new HashSet<Guid>();
-            int clashes = 0;
+            int clashes = 0, prefixed = 0;
             var moved = new List<string>();
             void Visit(Layer l, int depth)
             {
@@ -404,7 +408,12 @@ public static class ModelMerge
                     name = renamed;
                 }
                 Guid id = Own("layer", l.Id, i, ref clashes);
-                if (id != l.Id) moved.Add($"'{PathIn(model, l)}' → '{parentPath + name}'");
+                string original = PathIn(model, l);
+                // Under a prefix, an earlier model's layer at the same path with the same id (one template) is expected to be
+                // another layer now: said once in the Report. An id an earlier model has at another path is a real conflict.
+                if (id != l.Id && prefix.Length > 0 && layerPathById.TryGetValue(l.Id, out var was) && string.Equals(was, original, StringComparison.OrdinalIgnoreCase)) prefixed++;
+                else if (id != l.Id) moved.Add($"'{original}' → '{parentPath + name}'");
+                layerPathById.TryAdd(l.Id, original);
                 Guid parentId = parentIndex is int q ? layerAt[q].Id : Guid.Empty;
                 Layer entry = l;
                 bool same = isBase && id == l.Id && name == l.Name && parentId == l.ParentLayerId && linetype == l.LinetypeIndex && material == l.RenderMaterialIndex;
@@ -423,9 +432,10 @@ public static class ModelMerge
             }
             foreach (var l in model.Layers) Visit(l, 0);
             if (moved.Count > 0)
-                Warn($"{Tag(i)}: {Describe.Plural(moved.Count, "layer")} {(moved.Count == 1 ? "has" : "have")} the id of an earlier model's layer at another path (one template, or a layer two parts share, such as the one their block definitions' members sit on): " +
+                Warn($"{Tag(i)}: {Describe.Plural(moved.Count, "layer")} {(moved.Count == 1 ? "has" : "have")} the id of an earlier model's layer at another path (one template, with a layer renamed in one of them, say): " +
                     $"a layer of {(moved.Count == 1 ? "its" : "their")} own with a new id ({string.Join(", ", moved.Take(Review.Names))}{(moved.Count > Review.Names ? $" and {Describe.Count(moved.Count - Review.Names)} more" : "")}). A diff against the original shows what moved to {(moved.Count == 1 ? "it" : "them")}; a tally of the merge decides by its provenance.");
-            idClashes += clashes - moved.Count;
+            idClashes += clashes - moved.Count - prefixed;
+            prefixedLayerIds += prefixed;
             return map;
         }
 

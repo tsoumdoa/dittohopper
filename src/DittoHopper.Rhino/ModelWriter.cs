@@ -115,7 +115,6 @@ public static class ModelWriter
             if (uncarried > 0 && !m.Carried.Lost.Any(l => l.Contains("light")))
                 losses.Add($"{Describe.Plural(uncarried, "light")} can't be written (RhinoCommon writes lights only from a file they were read from): left out");
 
-            int text = 0;
             var unwritten = new Dictionary<string, int>(StringComparer.Ordinal);
             foreach (var o in m.Objects)
             {
@@ -130,8 +129,7 @@ public static class ModelWriter
                     {
                         case TextEntity t:
                             // RhinoCommon's File3dm can't add a TextEntity: plain text with its plane, height, font, bold, italic
-                            // and justification is what it can write.
-                            text++;
+                            // and justification is what it can write. Formatting it drops is found by the audit and listed.
                             // The font's name is its quartet name ("Arial"); FaceName is the face within it ("Regular"). v3a
                             // passed FaceName, so AddText made a style for a font called "Regular", which the clean-up below
                             // deleted, and the text came back at the default height, unlisted (found in v3b; the audit now
@@ -167,7 +165,6 @@ public static class ModelWriter
                 }
                 if (!ok) unwritten[g.GetType().Name] = unwritten.GetValueOrDefault(g.GetType().Name) + 1;
             }
-            if (text > 0) losses.Add($"{Describe.Plural(text, "text object")} {(text == 1 ? "is" : "are")} written as plain text: formatting beyond font, bold and italic isn't carried");
             foreach (var (kind, n) in unwritten.OrderBy(k => k.Key))
                 losses.Add($"{Describe.Plural(n, kind + " object")} can't be written by RhinoCommon's file writer and {(n == 1 ? "is" : "are")} left out");
             // Adding plain text can add a dimension style (named after the font) that the Model doesn't have: drop it, so

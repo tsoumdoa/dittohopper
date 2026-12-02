@@ -168,21 +168,25 @@ public static class ModelFingerprint
     /// Checks the file a write builds, as read back, against what it was meant to hold: each object's geometry and
     /// attributes (block members included) and each block definition must serialise as the Model's, normalised as for the
     /// fingerprint. What differs is listed as a loss by kind, so Write never says "no change" for data it would drop.
-    /// Text (its own loss) and SubD (whose data holds a runtime serial) aren't compared.
+    /// Text is written as plain text, so it is compared by what it shows (<see cref="Formatting"/>), not byte for byte; SubD
+    /// (whose data holds a runtime serial) isn't compared.
     /// </summary>
     private static void Audit(Model m, File3dm back, IReadOnlyDictionary<Guid, (GeometryBase Geometry, ObjectAttributes Attributes)> written, List<string> losses, byte[] bytes)
     {
         var kinds = new SortedDictionary<string, int>(StringComparer.Ordinal);
-        int attributes = 0, texts = 0;
+        int attributes = 0, texts = 0, formatted = 0;
         foreach (var (id, (g, a)) in written)
         {
             if (back.Objects.FindId(id) is not { } o) continue; // left out: the build said so
             if (g is TextEntity meantText)
             {
-                // Text is written as plain text (its own loss), but its words, height, plane and style must come back as meant.
+                // Text is written as plain text: its words, height, plane and style must come back as meant, and its formatting
+                // is lost only when the text had some the plain text doesn't (a plain text written as plain text loses nothing).
                 if (o.Geometry is not TextEntity got || got.PlainText != meantText.PlainText || got.TextHeight != meantText.TextHeight
                     || got.Plane != meantText.Plane || got.DimensionStyleId != meantText.DimensionStyleId && back.AllDimStyles.Any(d => d.Id == meantText.DimensionStyleId))
                     texts++;
+                else if (Formatting(got) != Formatting(meantText))
+                    formatted++;
                 continue;
             }
             var meant = g.Duplicate();
@@ -198,6 +202,8 @@ public static class ModelFingerprint
             losses.Add($"{Describe.Plural(n, kind + " object")} can't be written exactly: RhinoCommon's file writer drops some of {(n == 1 ? "its" : "their")} data (user data, say)");
         if (texts > 0)
             losses.Add($"{Describe.Plural(texts, "text object")} can't be written with {(texts == 1 ? "its" : "their")} words, height, plane or style as {(texts == 1 ? "it is" : "they are")}");
+        if (formatted > 0)
+            losses.Add($"{Describe.Plural(formatted, "text object")} {(formatted == 1 ? "loses its" : "lose their")} formatting (rich text such as bold or underlined words, a mask or frame, wrapping or rotation): RhinoCommon's file writer writes text as plain text");
         if (attributes > 0)
             losses.Add($"{Describe.Plural(attributes, "object")} can't keep all {(attributes == 1 ? "its" : "their")} attributes: RhinoCommon's file writer drops some (user data, say)");
         var blocks = new List<string>();
@@ -224,6 +230,15 @@ public static class ModelFingerprint
         if (blocks.Count > 0)
             losses.Add($"block definition{(blocks.Count == 1 ? "" : "s")} {string.Join(", ", blocks)} can't be written exactly: RhinoCommon's file writer drops some of {(blocks.Count == 1 ? "its" : "their")} data (its units or user data, say)");
     }
+
+    /// <summary>
+    /// What a text shows beyond its words, height, plane and style, as RhinoCommon reports it: its rich text (runs, fonts,
+    /// bold, italic, underline; Rhino normalises it on read, so a plain text reads alike however it was made), justification,
+    /// mask and frame, wrapping and rotation. Equal when a plain text was written as plain text.
+    /// </summary>
+    private static (string?, TextJustification, bool, global::Rhino.DocObjects.DimensionStyle.MaskFrame, global::Rhino.DocObjects.DimensionStyle.MaskType, int, double, bool, double, double, bool) Formatting(TextEntity t) =>
+        (t.RichText, t.Justification, t.MaskEnabled, t.MaskFrame, t.MaskColorSource, t.MaskColor.ToArgb(), t.MaskOffset,
+         t.TextIsWrapped, t.TextIsWrapped ? t.FormatWidth : 0, t.TextRotationRadians, t.DrawForward);
 
     /// <summary>The fingerprint of a file as read (from disk, or from bytes), without its .3dm version.</summary>
     public static Fingerprint Of(File3dm f) => Entries(f).Build();
@@ -391,9 +406,11 @@ public static class ModelFingerprint
         Normalised(a).AsSpan().SequenceEqual(Normalised(b));
 
     /// <summary>
-    /// Geometry caches some derived values (bounding boxes, whether a Brep is solid) the first time they are asked for,
-    /// and serializes them; writing a file asks for them. Settle them first, so geometry as read, as written and as read
-    /// back prints alike. The values are derived, so this changes nothing the geometry means.
+    /// Geometry caches some derived values (bounding boxes, whether a Brep is solid, whether a mesh is closed) the first
+    /// time they are asked for, and serializes them; writing a file, a snapshot or a review asks for them. Settle them
+    /// first, so geometry as read, as written and as read back prints alike, whatever was asked of it before. The values
+    /// are derived, so this changes nothing the geometry means. (A mesh's closed flag: a snapshot's topology summary sets
+    /// it on the Model's shared mesh after its fingerprint was taken, so a write of an open mesh never settled.)
     /// </summary>
     internal static void Settle(GeometryBase g)
     {
@@ -405,6 +422,7 @@ public static class ModelFingerprint
             foreach (var f in b.Faces) f.GetBoundingBox(false);
             foreach (var e in b.Edges) e.GetBoundingBox(false);
         }
+        else if (g is Mesh m) _ = m.IsClosed;
     }
 
     /// <summary>

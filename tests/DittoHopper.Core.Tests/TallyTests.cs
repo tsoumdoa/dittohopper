@@ -455,6 +455,33 @@ public sealed class TallyTests
         Assert.Equal(MatchedBy.Guid, t.Diffs[0].MatchOfA(id)!.By);
     }
 
+    /// <summary>
+    /// Fix pack (0.3.0-beta.4), item 4: a rename reads old → new, as the rest of the panel does. A Merge made the whole from
+    /// its parts, so the part's name is the old one ("Structure → Structure (team)", not the reverse); a split part (or one
+    /// without provenance) is newer than the whole, so the whole's name is the old one.
+    /// </summary>
+    [Fact]
+    public void ATallysRenameReadsOldToNew()
+    {
+        // A merge: the whole renamed the part's layer.
+        var (w, s, f, structure, _) = Building();
+        w.EditLayer(structure, l => l with { Name = "Structure (team)" });
+        var merged = Tally.Run(w.Build(), [
+            new TallyInput("structure", s.Build()) { Provenance = Identity("merge input 0 (structure.3dm)", s) with { WholeMadeFromPart = true } },
+            new TallyInput("facade", f.Build()) { Provenance = Identity("merge input 1 (facade.3dm)", f) with { WholeMadeFromPart = true } }]);
+        Assert.True(merged.Pass);
+        var row = Review.Tally(merged, "combined").Groups.SelectMany(g => g.Rows).Single(r => r.Event is { Kind: TableEventKind.Renamed });
+        Assert.Equal("Layer renamed: Structure → Structure (team) · 3 objects", row.Description);
+        var change = Assert.Single(row.Card!.Changed);
+        Assert.Equal(("Structure", "Structure (team)"), (change.From, change.To));
+        // A split: the part renamed the whole's layer.
+        (w, s, f, structure, _) = Building();
+        s.EditLayer(structure, l => l with { Name = "Structure (team)" });
+        foreach (var t in new[] { Run(w, null, s, f), Tally.Run(w.Build(), [new TallyInput("structure", s.Build()) { Provenance = Identity("split", s) }, new TallyInput("facade", f.Build()) { Provenance = Identity("split", f) }]) })
+            Assert.StartsWith("Layer renamed: Structure → Structure (team) · ",
+                Review.Tally(t, "m").Groups.SelectMany(g => g.Rows).Single(r => r.Event is { Kind: TableEventKind.Renamed }).Description);
+    }
+
     [Fact]
     public void ARenamedLayerIsATableEventThatNeverFails()
     {

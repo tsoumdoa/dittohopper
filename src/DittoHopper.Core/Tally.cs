@@ -17,6 +17,12 @@ public sealed record TallyInput(string Name, ModelSnapshot Snapshot)
 /// <param name="How">"split of tower.3dm", "merge input 1 (facade.3dm)": said in the tally's notes.</param>
 public sealed record TallyProvenance(string How)
 {
+    /// <summary>
+    /// The whole was made from this part (a Merge): the part is the older side, so its table events read part → whole, old →
+    /// new ("Layer renamed: Annotation → Annotation (facade)"), as the rest of the panel does. Otherwise whole → part.
+    /// </summary>
+    public bool WholeMadeFromPart { get; init; }
+
     /// <summary>Part object id → whole object id.</summary>
     public IReadOnlyDictionary<Guid, Guid> Objects { get; init; } = new Dictionary<Guid, Guid>();
     public IReadOnlyDictionary<Guid, Guid> Layers { get; init; } = new Dictionary<Guid, Guid>();
@@ -265,7 +271,7 @@ public static class Tally
         for (int k = 0; k < diffs.Count; k++)
             foreach (var e in diffs[k].Result.TableEvents.Where(e => e.Kind != TableEventKind.Removed && e.Kind != TableEventKind.Split))
                 if (patterns.MatchesAll || Core.Gate.Touches(diffs[k], e, patterns))
-                    events.Add(new TallyEvent(k, e));
+                    events.Add(new TallyEvent(k, parts[k].Provenance is { WholeMadeFromPart: true } ? e with { From = e.To, To = e.From } : e));
 
         var notes = new List<string>();
         for (int k = 0; k < diffs.Count; k++)

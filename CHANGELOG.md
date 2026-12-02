@@ -414,3 +414,20 @@
     away and back forgets a pending double-click.
   - Fixed after Sol's next confirmation (at a76b7e0): the document switch is judged by the event's new document, so a
     switch made inside another (a solution end switching back) still forgets the gesture.
+- Fix pack, version 0.3.0-beta.4 (the owner's four fixes after trying the 0.3.0-beta.3 samples), each with a test that
+  fails with the fix undone:
+  - **Write settles.** After a merge with an open mesh (the sample kit's site.3dm terrain), every click on Write rewrote
+    the file ("read back it differs from the Model (a round-trip loss): no reviewable change; 1 object differs").
+    Cause: Write Model took the merged Model's fingerprint, then the tally's snapshot asked the shared mesh whether it is
+    closed, a derived flag opennurbs caches and serialises, so each write carried a flag the fingerprint didn't. The
+    fingerprint now settles a mesh's closed flag as it does bounding boxes and a Brep's solid flag; every geometry kind was
+    checked, and only this flag moved. Merge → Write → Write again skips the file: its bytes and modified time stay.
+  - **Text is warned only when it loses formatting.** "N text objects are written as plain text" was on every file with
+    text. The write's audit now compares each text as read back by what it shows (rich text, justification, mask and
+    frame, wrapping, rotation) and lists only those that lose something; plain text written as plain text isn't listed.
+  - **A `{File}::` prefix no longer warns about layer ids.** A template's layer (the same path and id in each file)
+    under a prefix is a layer of its own with a new id, as expected: one Report line for the merge says how many. An id
+    an earlier model has at another path is still a warning naming each layer.
+  - **The tally's renames read old → new.** A part a merge was made from is the older side, so its events read part →
+    whole ("Layer renamed: Annotation → Annotation (facade)"); before, a merge's rows read backwards. Split parts and
+    parts without provenance read whole → part, as before.

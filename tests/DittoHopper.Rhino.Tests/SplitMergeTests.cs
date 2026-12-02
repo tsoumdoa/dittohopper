@@ -135,10 +135,12 @@ public sealed class SplitMergeTests(RhinoHost host, ITestOutputHelper output)
         foreach (var e in diff2.TableEvents.Take(8)) output.WriteLine($"event2: {e.Table} {e.Kind} {e.Label} {e.From} {e.To}");
         // With a prefix, a layer two parts share (Blocks: each part carries the layer its definitions' members sit on)
         // becomes one layer per part, so the definitions whose members are on the later copy differ in content from the
-        // original: the only object changes, and the merge says why. Without a prefix there are none (above).
+        // original: the only object changes, and the merge's Report says why (one line: expected under a prefix, so no
+        // warning since 0.3.0-beta.4). Without a prefix there are none (above).
         Assert.All(diff2.ChangeSets, c => Assert.Equal(PropertyKind.BlockContent, c.Change?.Property));
         Assert.Equal(["Chair", "Desk"], diff2.ChangeSets.Select(c => c.Change!.Key).Order());
-        Assert.Contains(prefixed.Warnings, w => w.Contains("'Blocks' → 'rest::Blocks'", StringComparison.Ordinal));
+        Assert.DoesNotContain(prefixed.Warnings, w => w.Contains("the id of an earlier model's layer", StringComparison.Ordinal));
+        Assert.Single(prefixed.Report, l => l.Contains("under the prefix have the same path and id as an earlier model's layer", StringComparison.Ordinal));
         Assert.NotEmpty(diff2.TableEvents);
         Assert.All(diff2.TableEvents, e => Assert.True(e.Table == TableKind.Layer || e is { Table: TableKind.Block, Kind: TableEventKind.PropertyChanged }, $"{e.Table} {e.Kind} {e.Label}"));
         Assert.Contains(prefixed.Model.LayerPaths, p => p.StartsWith("facade::L03::Facade", StringComparison.Ordinal));
@@ -379,6 +381,46 @@ public sealed class SplitMergeTests(RhinoHost host, ITestOutputHelper output)
     });
 
     /// <summary>
+    /// Fix pack (0.3.0-beta.4), item 3: under a <c>{File}::</c> prefix, the template's layers (the same path and id in every
+    /// file) become layers of their own with new ids, as expected: one Report line for the whole merge, no warning. An id an
+    /// earlier model has at another path is still a real conflict, warned and named.
+    /// </summary>
+    [RhinoFact]
+    public void APrefixSaysTemplateLayerIdsOnceAndWarnsRealConflicts() => host.Run(() =>
+    {
+        string folder = Folder("prefix-ids");
+        void Template(File3dm f, string who, bool conflict)
+        {
+            Model.Setup(f);
+            int walls = Model.Layer(f, "Walls"), slabs = Model.Layer(f, "Slabs"); // the template's: the same ids in every file
+            int mine = Model.Layer(f, who);
+            if (conflict) f.AllLayers.FindIndex(mine).Id = Model.NameGuid("layer:One"); // One's id under another name
+            f.Objects.AddPoint(new Point3d(0, 0, 0), Model.Attr(walls, who + "-wall"));
+            f.Objects.AddPoint(new Point3d(0, 0, 0), Model.Attr(slabs, who + "-slab"));
+            f.Objects.AddPoint(new Point3d(0, 500, 0), Model.Attr(mine, who));
+        }
+        var one = Read(folder, "one.3dm", f => Template(f, "One", false));
+        var two = Read(folder, "two.3dm", f => Template(f, "Two", false));
+        var three = Read(folder, "three.3dm", f => Template(f, "Three", true));
+        var clean = ModelMerge.Merge([one, two], ["{File}::"]);
+        foreach (var line in clean.Report) output.WriteLine("clean: " + line);
+        Assert.DoesNotContain(clean.Warnings, w => w.Contains("layer", StringComparison.Ordinal));
+        Assert.Equal(["2 layers under the prefix have the same path and id as an earlier model's layer (files from one template): each is a layer of its own, with a new id derived from the old one."],
+            clean.Report.Where(l => l.Contains(" id ", StringComparison.Ordinal) || l.Contains(" id,", StringComparison.Ordinal)));
+        Assert.Equal(clean.Model.Layers.Count, clean.Model.Layers.Select(l => l.Id).Distinct().Count());
+        var mixed = ModelMerge.Merge([one, two, three], ["{File}::"]);
+        foreach (var line in mixed.Report) output.WriteLine("mixed: " + line);
+        Assert.Equal("three.3dm: 1 layer has the id of an earlier model's layer at another path (one template, with a layer renamed in one of them, say): a layer of its own with a new id ('Three' → 'three::Three'). A diff against the original shows what moved to it; a tally of the merge decides by its provenance.",
+            Assert.Single(mixed.Warnings, w => w.Contains("layer", StringComparison.Ordinal)));
+        Assert.Contains("4 layers under the prefix have the same path and id as an earlier model's layer (files from one template): each is a layer of its own, with a new id derived from the old one.", mixed.Report);
+        var tally = Tally(mixed.Model, [one, two, three]).Result;
+        Assert.True(tally.Pass);
+        // Item 4: the merge made the whole from its parts, so each event reads part → whole, old → new.
+        foreach (var e in tally.Events) output.WriteLine($"event {e.Part}: {Describe.Event(e.Event)}");
+        Assert.Contains(tally.Events, e => e.Part == 1 && Describe.Event(e.Event, count: false) == "Layer two::Walls moved from top level to two");
+    });
+
+    /// <summary>
     /// The test plan's merge-units: a part in metres among millimetre parts is scaled ×1000 (geometry, a block definition and
     /// its placement, a hatch pattern, a dimension style and its text height), the Report says so, and the tally passes.
     /// </summary>
@@ -506,6 +548,53 @@ public sealed class SplitMergeTests(RhinoHost host, ITestOutputHelper output)
         var back = Tally(whole, reread).Result;
         foreach (var c in back.Changed.Take(5)) output.WriteLine($"changed: {c.Layer} {c.Change?.Change?.Property} {c.Change?.Change?.Key} {c.Change?.Change?.From} -> {c.Change?.Change?.To}");
         Assert.True(back.Pass, string.Join("; ", back.Why));
+    });
+
+    /// <summary>
+    /// Fix pack (0.3.0-beta.4), item 1: Write never settled on a merge with an open terrain mesh. Write Model took the
+    /// merged Model's fingerprint before the tally took its snapshot; the snapshot's topology summary asked the shared
+    /// mesh whether it is closed, a derived flag opennurbs caches and serialises, so every later write put that flag on
+    /// disk and the file never matched the fingerprint. Every geometry kind, an open mesh included: the fingerprint taken
+    /// before the snapshot and a review's queries is the file's after them, so a second write is skipped.
+    /// </summary>
+    [RhinoFact]
+    public void AMergeWrittenAfterItsSnapshotFingerprintsAsBefore() => host.Run(() =>
+    {
+        string folder = Folder("settles");
+        var kinds = Read(folder, "structure.3dm", f =>
+        {
+            Model.Setup(f);
+            Samples.AddAll(f, Model.Layer(f, "Kinds"));
+        });
+        var site = Read(folder, "site.3dm", f =>
+        {
+            Model.Setup(f);
+            var terrain = Mesh.CreateFromPlane(Plane.WorldXY, new Interval(0, 60000), new Interval(0, 40000), 30, 20);
+            for (int i = 0; i < terrain.Vertices.Count; i++)
+            {
+                var p = terrain.Vertices.Point3dAt(i);
+                terrain.Vertices.SetVertex(i, p.X, p.Y, 300 * Math.Sin(p.X / 9000) * Math.Cos(p.Y / 7000));
+            }
+            Model.Add(f, terrain, Model.Layer(f, "Site"), "terrain", "Terrain");
+        });
+        foreach (var prefix in new[] { "", "{File}::" })
+        {
+            var merged = ModelMerge.Merge([kinds, site], prefix.Length == 0 ? [] : [prefix]).Model;
+            var before = merged.FingerprintFor(8); // Write Model's review, first
+            _ = merged.Snapshot; // then the tally's snapshot
+            foreach (var g in merged.Objects.Select(o => o.Shared)) // and what a review asks of each shared shape
+            {
+                using var copy = g.Duplicate();
+                _ = Measure.Summary(g, Model.Tolerance);
+                _ = Measure.Points(g, 100);
+                _ = Measure.Deviation(g, copy, Model.Tolerance);
+            }
+            string path = Path.Combine(folder, "combined.3dm");
+            ModelWriter.Write(merged, path, 8);
+            var after = ModelFingerprint.OfFile(path);
+            var differing = Fingerprint.Differing(after, before, ModelFingerprint.Objects).Select(id => merged.Objects.First(o => o.Id.ToString() == id).Shared.GetType().Name);
+            Assert.True(before.Value == after.Value, $"prefix '{prefix}': written file differs from the fingerprint in {string.Join(", ", differing)}");
+        }
     });
 
     /// <summary>

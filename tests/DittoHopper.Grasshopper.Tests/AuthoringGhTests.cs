@@ -373,8 +373,10 @@ public sealed class AuthoringGhTests(RhinoHost host, ITestOutputHelper output)
         var report = Gh.Texts(merge, 1);
         foreach (var line in report) output.WriteLine(line);
         Assert.Contains(report, l => l == "Layer 'facade' made by the prefix.");
-        // Both files come from one generator, so their layer ids collide: under the prefix the later's are layers of their own.
-        Assert.Contains(merge.RuntimeMessages(GH_RuntimeMessageLevel.Warning), w => w.Contains("have the id of an earlier model's layer", StringComparison.Ordinal));
+        // Both files come from one generator, so their layer ids collide: under the prefix the later's are layers of their own,
+        // as expected (0.3.0-beta.4): one Report line, no warning.
+        Assert.DoesNotContain(merge.RuntimeMessages(GH_RuntimeMessageLevel.Warning), w => w.Contains("layer", StringComparison.Ordinal));
+        Assert.Single(report, l => l.Contains("under the prefix have the same path and id as an earlier model's layer", StringComparison.Ordinal));
         Assert.Equal(merged.Objects.Count, merged.Objects.Select(o => o.Id).Distinct().Count());
         Assert.Equal(1, merge.Merges);
         merge.ExpireSolution(false);
@@ -435,6 +437,65 @@ public sealed class AuthoringGhTests(RhinoHost host, ITestOutputHelper output)
         Gh.Solve(doc);
         Assert.Equal(FileStatus.NoChange, write.Files.Single().Plan.Status);
         Assert.Equal(bytes, File.ReadAllBytes(Path.Combine(folder, "combined.3dm")));
+    });
+
+    /// <summary>
+    /// Fix pack (0.3.0-beta.4), item 1, the sample kit's merge: structure, facade and a site with an open terrain mesh,
+    /// merged, written by Write Model (solved before the tally, which takes the merged Model's snapshot). After one Write
+    /// the review says no change, and a second press writes nothing: the file's bytes and modified time stay as they were.
+    /// </summary>
+    [RhinoFact]
+    public void AMergeWithATerrainSettlesAfterOneWrite() => host.Run(() =>
+    {
+        Gh.Load();
+        string folder = Folder("terrain");
+        string structure = Consultant(folder, "structure.3dm", loose: 1), facade = Consultant(folder, "facade.3dm", loose: 2);
+        string site = Path.Combine(folder, "site.3dm");
+        using (var f = new File3dm())
+        {
+            Model.Setup(f);
+            var terrain = Mesh.CreateFromPlane(Plane.WorldXY, new Interval(0, 60000), new Interval(0, 40000), 30, 20);
+            for (int i = 0; i < terrain.Vertices.Count; i++)
+            {
+                var p = terrain.Vertices.Point3dAt(i);
+                terrain.Vertices.SetVertex(i, p.X, p.Y, 300 * Math.Sin(p.X / 9000) * Math.Cos(p.Y / 7000));
+            }
+            Model.Add(f, terrain, Model.Layer(f, "Site"), "terrain", "Terrain");
+            Assert.True(f.WriteWithLog(site, new File3dmWriteOptions(), out var log), log);
+        }
+        using var doc = new GH_Document { Enabled = true, FilePath = Path.Combine(folder, "definition.gh") };
+        var merge = Gh.Add<MergeModelsComponent>(doc);
+        foreach (string path in new[] { structure, facade, site })
+        {
+            var open = Gh.Add<OpenModelComponent>(doc);
+            Gh.Set(open.Params.Input[0], new GH_String(path));
+            Gh.Wire(open.Params.Output[0], merge.Params.Input[0]);
+        }
+        var write = Gh.Add<WriteModelComponent>(doc);
+        Gh.Wire(merge.Params.Output[0], write.Params.Input[0]);
+        Gh.Set(write.Params.Input[1], new GH_String("issue/combined.3dm"));
+        var tally = Gh.Add<ModelDiffComponent>(doc); // after Write Model: its snapshot comes after the fingerprint
+        Gh.Wire(merge.Params.Output[0], tally.Params.Input[0]);
+        foreach (var open in doc.Objects.OfType<OpenModelComponent>()) Gh.Wire(open.Params.Output[0], tally.Params.Input[1]);
+        Gh.Solve(doc);
+        Assert.Equal("TALLY PASS", tally.Verdict.Badge);
+        Assert.Equal(FileStatus.New, write.Files.Single().Plan.Status);
+        write.ClickWrite();
+        Gh.Idle();
+        Assert.Equal(1, write.FilesWritten);
+        Gh.Solve(doc); // the follow-up after a write
+        string combined = Path.Combine(folder, "issue", "combined.3dm");
+        Assert.True(FileStatus.NoChange == write.Files.Single().Plan.Status, write.Files.Single().Plan.Summary);
+        Assert.False(write.Summary.CanWrite);
+        byte[] bytes = File.ReadAllBytes(combined);
+        var modified = File.GetLastWriteTimeUtc(combined);
+        write.ClickWrite();
+        Gh.Idle();
+        Gh.Solve(doc);
+        Assert.Equal(1, write.FilesWritten);
+        Assert.Equal(bytes, File.ReadAllBytes(combined));
+        Assert.Equal(modified, File.GetLastWriteTimeUtc(combined));
+        Assert.Equal(FileStatus.NoChange, write.Files.Single().Plan.Status);
     });
 
     /// <summary>Split Model's rule menu swaps the inputs, is undoable, and is saved with the .gh file, its inputs' values with it.</summary>

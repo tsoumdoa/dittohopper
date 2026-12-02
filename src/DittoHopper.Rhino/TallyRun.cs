@@ -83,6 +83,7 @@ public sealed class TallyRun
             var map = input.Map;
             return new TallyProvenance(input.How)
             {
+                WholeMadeFromPart = true,
                 Objects = map.Objects, Layers = map.Layers, Blocks = map.Blocks,
                 Materials = map.Materials, Linetypes = map.Linetypes, Groups = map.Groups,
             };

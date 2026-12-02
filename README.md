@@ -233,8 +233,10 @@ remark and writes nothing by itself).
 
 Some data can't be carried, and the body says so on each file it affects, before you press Write:
 
-- text is written as plain text, keeping its font, height, bold and italic; its style is the file's first one with
-  its font (RhinoCommon can't set a text's style in a file), and a text whose style that changes is listed;
+- text is written as plain text, keeping its words, font, height and justification; a text that has more (bold or
+  underlined words, a second font, a mask or frame, wrapping or rotation) is listed, plain text isn't. Its style is
+  the file's first one with its font (RhinoCommon can't set a text's style in a file), and a text whose style that
+  changes is listed;
 - a live document's lights (a file's lights are carried, each on its layer);
 - anything else the writer can't keep exactly (another plug-in's data on an object, a block's units):
   each such object or block definition is found by reading the built file back, and listed;
