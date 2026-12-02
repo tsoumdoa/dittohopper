@@ -101,7 +101,9 @@ public sealed class ModelTests(RhinoHost host, ITestOutputHelper output)
     /// Fix pack (0.3.0-beta.4), item 2: text is written as plain text, so a warning is due only when a text has formatting
     /// the plain text drops. Plain text (made plain, or as rich text with nothing but its font) and a field are written as
     /// they are: no warning. Bold or underlined words, a second font, a mask, a frame, wrapping and rotation are lost: each
-    /// counted, once.
+    /// counted, once. Sol's review of PR #16: an InView text came back InPlane and a dimension scale of 5 came back 1, with
+    /// no warning (a list of fields missed them): what a text shows is compared whole now (<see cref="ModelFingerprint.TextLook"/>).
+    /// Item 6: a text's user data and attributes are audited too; user text it keeps isn't a loss.
     /// </summary>
     [RhinoFact]
     public void OnlyTextWithFormattingTheWriterDropsIsWarned() => host.Run(() =>
@@ -126,9 +128,11 @@ public sealed class ModelTests(RhinoHost host, ITestOutputHelper output)
             ("plain", s => Make(s, "Level 03")),
             ("rich but plain", s => TextEntity.CreateWithRichText(@"{\rtf1\deff0{\fonttbl{\f0 Arial;}}\f0\fs20 Level 04\par}", Plane.WorldXY, s, false, 0, 0)),
             ("field", s => Make(s, "%<FileName()>%")),
-            ("centred", s => Make(s, "Core", t => t.Justification = TextJustification.MiddleCenter)));
+            ("centred", s => Make(s, "Core", t => t.Justification = TextJustification.MiddleCenter)),
+            ("taller", s => Make(s, "Tall", t => t.TextHeight = 7)),
+            ("user text", s => Make(s, "Tagged", t => t.SetUserString("status", "issued"))));
         output.WriteLine("plain: " + string.Join(" | ", plain.Losses));
-        Assert.DoesNotContain(plain.Losses, l => l.Contains("text object"));
+        Assert.DoesNotContain(plain.Losses, l => l.Contains("text object") || l.Contains("TextEntity") || l.Contains("attributes"));
         var formatted = Texts("formatted",
             ("plain", s => Make(s, "Level 03")),
             ("bold word", s => TextEntity.CreateWithRichText(@"{\rtf1\deff0{\fonttbl{\f0 Arial;}}\f0 Level {\b 03}}", Plane.WorldXY, s, false, 0, 0)),
@@ -137,10 +141,15 @@ public sealed class ModelTests(RhinoHost host, ITestOutputHelper output)
             ("masked", s => Make(s, "Masked", t => t.MaskEnabled = true)),
             ("framed", s => Make(s, "Framed", t => { t.MaskEnabled = true; t.MaskFrame = DimensionStyle.MaskFrame.RectFrame; })),
             ("wrapped", s => TextEntity.Create("A long note that wraps", Plane.WorldXY, s, true, 300, 0)),
-            ("rotated", s => TextEntity.Create("Rotated", Plane.WorldXY, s, false, 0, 0.3)));
+            ("rotated", s => TextEntity.Create("Rotated", Plane.WorldXY, s, false, 0, 0.3)),
+            ("in view", s => Make(s, "Faces the view", t => t.TextOrientation = TextOrientation.InView)),
+            ("scaled", s => Make(s, "Scaled", t => t.DimensionScale = 5)),
+            ("user data", s => Make(s, "Data", t => t.UserDictionary.Set("weight", 5))));
         output.WriteLine("formatted: " + string.Join(" | ", formatted.Losses));
-        Assert.Equal("7 text objects lose their formatting (rich text such as bold or underlined words, a mask or frame, wrapping or rotation): RhinoCommon's file writer writes text as plain text",
+        Assert.Equal("9 text objects lose their formatting (bold or underlined words, a mask or frame, orientation, scale, wrapping or rotation, say): RhinoCommon's file writer writes text as plain text",
             Assert.Single(formatted.Losses, l => l.Contains("text object")));
+        Assert.Equal("1 TextEntity object can't be written exactly: RhinoCommon's file writer drops some of its data (user data, say)",
+            Assert.Single(formatted.Losses, l => l.Contains("TextEntity")));
     });
 
     /// <summary>write-roundtrip: Open → Write to a new path → Open again gives 0 changes and the same fingerprint, in version 8 and 7.</summary>

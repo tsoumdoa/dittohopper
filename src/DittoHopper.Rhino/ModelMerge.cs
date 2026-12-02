@@ -81,8 +81,8 @@ public static class ModelMerge
         private readonly Dictionary<string, (int Model, string Value)> text = new(StringComparer.Ordinal);
         private int nextLayer, nextMaterial, nextLinetype, nextStyle, nextGroup, nextHatch;
         private int mergedLayers, mergedTables, layerState, reassigned, keyClashes, prefixedLayerIds;
-        /// <summary>Each layer id a model brought, with that layer's path in its own model (before any prefix).</summary>
-        private readonly Dictionary<Guid, string> layerPathById = [];
+        /// <summary>Each layer id the models brought, with every path it had in its own model (before any prefix).</summary>
+        private readonly Dictionary<Guid, HashSet<string>> layerPathsById = [];
         private readonly List<string> stateLayers = [];
         private readonly Dictionary<string, Guid> stableKeys = new(StringComparer.Ordinal);
 
@@ -368,6 +368,7 @@ public static class ModelMerge
             bool isBase = i == 0;
             var map = new Dictionary<int, int>();
             var byId = model.Layers.GroupBy(l => l.Id).ToDictionary(g => g.Key, g => g.First());
+            var originals = ModelFilter.Paths(model); // once per model: a path looked up per layer made a merge quadratic
             var values = new TemplateValues(file, model.Name, i);
             string prefix = Prefix(i);
             var done = new HashSet<Guid>();
@@ -379,6 +380,13 @@ public static class ModelMerge
                 Layer? parent = l.ParentLayerId != Guid.Empty && byId.TryGetValue(l.ParentLayerId, out var p) ? p : null;
                 if (parent is not null) Visit(parent, depth + 1);
                 string name = l.Name ?? "";
+                string original = originals.GetValueOrDefault(l.Index) ?? name;
+                // Under a prefix, a layer whose id an earlier model's layer had at the same path, and only there (one
+                // template), is expected to be another layer now: said once in the Report. An id an earlier model had at any
+                // other path is a real conflict, warned.
+                bool template = layerPathsById.TryGetValue(l.Id, out var seen) && seen.Count == 1 && seen.Contains(original);
+                if (seen is null) layerPathsById[l.Id] = seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                seen.Add(original);
                 int? parentIndex = parent is not null && map.TryGetValue(parent.Index, out int pi) ? pi : null;
                 if (parent is null && prefix.Length > 0)
                 {
@@ -408,12 +416,8 @@ public static class ModelMerge
                     name = renamed;
                 }
                 Guid id = Own("layer", l.Id, i, ref clashes);
-                string original = PathIn(model, l);
-                // Under a prefix, an earlier model's layer at the same path with the same id (one template) is expected to be
-                // another layer now: said once in the Report. An id an earlier model has at another path is a real conflict.
-                if (id != l.Id && prefix.Length > 0 && layerPathById.TryGetValue(l.Id, out var was) && string.Equals(was, original, StringComparison.OrdinalIgnoreCase)) prefixed++;
+                if (id != l.Id && prefix.Length > 0 && template) prefixed++;
                 else if (id != l.Id) moved.Add($"'{original}' → '{parentPath + name}'");
-                layerPathById.TryAdd(l.Id, original);
                 Guid parentId = parentIndex is int q ? layerAt[q].Id : Guid.Empty;
                 Layer entry = l;
                 bool same = isBase && id == l.Id && name == l.Name && parentId == l.ParentLayerId && linetype == l.LinetypeIndex && material == l.RenderMaterialIndex;
@@ -464,14 +468,6 @@ public static class ModelMerge
             a.SetPersistentVisibility(earlier.GetPersistentVisibility());
             a.SetPersistentLocking(earlier.GetPersistentLocking());
             return Same(a, e);
-        }
-
-        private static string PathIn(Model model, Layer l)
-        {
-            var byId = model.Layers.GroupBy(x => x.Id).ToDictionary(g => g.Key, g => g.First());
-            var names = new List<string> { l.Name ?? "" };
-            for (var p = l; p.ParentLayerId != Guid.Empty && byId.TryGetValue(p.ParentLayerId, out var parent) && names.Count < 100; p = parent) names.Insert(0, parent.Name ?? "");
-            return string.Join("::", names);
         }
 
         /// <summary>A parent layer a prefix asks for under <paramref name="parent"/>: the one already there, or a new one with an id from its path.</summary>

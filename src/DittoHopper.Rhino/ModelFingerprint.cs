@@ -168,8 +168,8 @@ public static class ModelFingerprint
     /// Checks the file a write builds, as read back, against what it was meant to hold: each object's geometry and
     /// attributes (block members included) and each block definition must serialise as the Model's, normalised as for the
     /// fingerprint. What differs is listed as a loss by kind, so Write never says "no change" for data it would drop.
-    /// Text is written as plain text, so it is compared by what it shows (<see cref="Formatting"/>), not byte for byte; SubD
-    /// (whose data holds a runtime serial) isn't compared.
+    /// Text is written as plain text, so it is compared by what it shows (<see cref="TextLook"/>) and its user data, not byte
+    /// for byte; SubD (whose data holds a runtime serial) isn't compared.
     /// </summary>
     private static void Audit(Model m, File3dm back, IReadOnlyDictionary<Guid, (GeometryBase Geometry, ObjectAttributes Attributes)> written, List<string> losses, byte[] bytes)
     {
@@ -180,20 +180,25 @@ public static class ModelFingerprint
             if (back.Objects.FindId(id) is not { } o) continue; // left out: the build said so
             if (g is TextEntity meantText)
             {
-                // Text is written as plain text: its words, height, plane and style must come back as meant, and its formatting
-                // is lost only when the text had some the plain text doesn't (a plain text written as plain text loses nothing).
+                // Text is written as plain text: its words, height, plane and style must come back as meant, and what it shows
+                // (TextLook) must too, or its formatting is lost (a plain text written as plain text loses nothing). Its own data
+                // isn't the same bytes, so its user data is compared by itself, as the rest of an object's is below.
                 if (o.Geometry is not TextEntity got || got.PlainText != meantText.PlainText || got.TextHeight != meantText.TextHeight
                     || got.Plane != meantText.Plane || got.DimensionStyleId != meantText.DimensionStyleId && back.AllDimStyles.Any(d => d.Id == meantText.DimensionStyleId))
                     texts++;
-                else if (Formatting(got) != Formatting(meantText))
+                else if (!TextLook(got, back.AllDimStyles.FirstOrDefault(d => d.Id == got.DimensionStyleId)).SequenceEqual(TextLook(meantText, m.DimStyles.FirstOrDefault(d => d.Id == meantText.DimensionStyleId))))
                     formatted++;
-                continue;
+                if (!ArchiveNormaliser.UserDataOnly(Normalised(meantText)).AsSpan().SequenceEqual(ArchiveNormaliser.UserDataOnly(Normalised(o.Geometry))))
+                    kinds[g.GetType().Name] = kinds.GetValueOrDefault(g.GetType().Name) + 1;
             }
-            var meant = g.Duplicate();
-            Settle(meant);
-            Settle(o.Geometry);
-            if (!Normalised(meant).AsSpan().SequenceEqual(Normalised(o.Geometry)))
-                kinds[g.GetType().Name] = kinds.GetValueOrDefault(g.GetType().Name) + 1;
+            else
+            {
+                var meant = g.Duplicate();
+                Settle(meant);
+                Settle(o.Geometry);
+                if (!Normalised(meant).AsSpan().SequenceEqual(Normalised(o.Geometry)))
+                    kinds[g.GetType().Name] = kinds.GetValueOrDefault(g.GetType().Name) + 1;
+            }
             // A block member's own id is reassigned by the write: its attributes are compared without it.
             bool member = o.Attributes.IsInstanceDefinitionObject;
             if (!Normalised(member ? Anonymous(a) : a).AsSpan().SequenceEqual(Normalised(member ? Anonymous(o.Attributes) : o.Attributes))) attributes++;
@@ -203,7 +208,7 @@ public static class ModelFingerprint
         if (texts > 0)
             losses.Add($"{Describe.Plural(texts, "text object")} can't be written with {(texts == 1 ? "its" : "their")} words, height, plane or style as {(texts == 1 ? "it is" : "they are")}");
         if (formatted > 0)
-            losses.Add($"{Describe.Plural(formatted, "text object")} {(formatted == 1 ? "loses its" : "lose their")} formatting (rich text such as bold or underlined words, a mask or frame, wrapping or rotation): RhinoCommon's file writer writes text as plain text");
+            losses.Add($"{Describe.Plural(formatted, "text object")} {(formatted == 1 ? "loses its" : "lose their")} formatting (bold or underlined words, a mask or frame, orientation, scale, wrapping or rotation, say): RhinoCommon's file writer writes text as plain text");
         if (attributes > 0)
             losses.Add($"{Describe.Plural(attributes, "object")} can't keep all {(attributes == 1 ? "its" : "their")} attributes: RhinoCommon's file writer drops some (user data, say)");
         var blocks = new List<string>();
@@ -232,13 +237,49 @@ public static class ModelFingerprint
     }
 
     /// <summary>
-    /// What a text shows beyond its words, height, plane and style, as RhinoCommon reports it: its rich text (runs, fonts,
-    /// bold, italic, underline; Rhino normalises it on read, so a plain text reads alike however it was made), justification,
-    /// mask and frame, wrapping and rotation. Equal when a plain text was written as plain text.
+    /// What a text shows, value by value (a key per value, for the audit to compare and a test to name): every public
+    /// property of the text itself (orientation, dimension scale, rich text, justification, mask, wrapping, rotation,
+    /// DrawForward and whatever a later RhinoCommon adds), and its effective dimension style (its parent with its overrides
+    /// applied) whole, as the tally compares a member annotation's style. Only identity is set aside: which style entry it
+    /// points to and how (the style id, the parent and override objects, the font's table index), checked on its own, and
+    /// the effective style's id, index, name and parent. User data is the audit's own check (reading a text's
+    /// <c>UserDictionary</c> attaches one), and whether a file holds it isn't what it shows. Taken from a copy, its rich
+    /// text settled first: a text just read from a file reports its rich text in another form until it is first asked for.
+    /// When in doubt, it differs.
     /// </summary>
-    private static (string?, TextJustification, bool, global::Rhino.DocObjects.DimensionStyle.MaskFrame, global::Rhino.DocObjects.DimensionStyle.MaskType, int, double, bool, double, double, bool) Formatting(TextEntity t) =>
-        (t.RichText, t.Justification, t.MaskEnabled, t.MaskFrame, t.MaskColorSource, t.MaskColor.ToArgb(), t.MaskOffset,
-         t.TextIsWrapped, t.TextIsWrapped ? t.FormatWidth : 0, t.TextRotationRadians, t.DrawForward);
+    internal static IReadOnlyDictionary<string, UInt128> TextLook(TextEntity text, global::Rhino.DocObjects.DimensionStyle? parent)
+    {
+        var look = new SortedDictionary<string, UInt128>(StringComparer.Ordinal);
+        using var t = (TextEntity)text.Duplicate();
+        _ = t.RichText;
+        foreach (var p in t.GetType().GetProperties(System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Instance).OrderBy(p => p.Name, StringComparer.Ordinal))
+        {
+            if (p.GetIndexParameters().Length > 0 || !p.CanRead || TextIdentity.Contains(p.Name)) continue;
+            object? v;
+            try { v = p.GetValue(t); }
+            catch (System.Reflection.TargetInvocationException) { v = "?"; }
+            look[p.Name] = Value(v);
+        }
+        if (parent is null) look["style"] = new ExactHash("style").Add("none").Finish();
+        else
+        {
+            using var effective = t.GetDimensionStyle(parent);
+            using var aligned = effective.Duplicate();
+            aligned.Id = Guid.Empty;
+            aligned.Index = 0;
+            aligned.Name = "";
+            aligned.ParentId = Guid.Empty;
+            look["style"] = new ExactHash("style").Add(Normalised(aligned)).Finish();
+        }
+        return look;
+    }
+
+    private static readonly HashSet<string> TextIdentity = new(StringComparer.Ordinal)
+    {
+        nameof(TextEntity.DimensionStyleId), nameof(TextEntity.DimensionStyle), nameof(TextEntity.ParentDimensionStyle),
+        nameof(TextEntity.HasPropertyOverrides), "FontIndex",
+        nameof(TextEntity.IsDocumentControlled), nameof(TextEntity.HasUserData), nameof(TextEntity.UserDictionary), nameof(TextEntity.UserData),
+    };
 
     /// <summary>The fingerprint of a file as read (from disk, or from bytes), without its .3dm version.</summary>
     public static Fingerprint Of(File3dm f) => Entries(f).Build();
@@ -410,7 +451,8 @@ public static class ModelFingerprint
     /// time they are asked for, and serializes them; writing a file, a snapshot or a review asks for them. Settle them
     /// first, so geometry as read, as written and as read back prints alike, whatever was asked of it before. The values
     /// are derived, so this changes nothing the geometry means. (A mesh's closed flag: a snapshot's topology summary sets
-    /// it on the Model's shared mesh after its fingerprint was taken, so a write of an open mesh never settled.)
+    /// it on the Model's shared mesh after its fingerprint was taken, so a write of an open mesh never settled. Its manifold
+    /// and solid orientation flags are cached and serialised alike, so they are settled too.)
     /// </summary>
     internal static void Settle(GeometryBase g)
     {
@@ -422,7 +464,12 @@ public static class ModelFingerprint
             foreach (var f in b.Faces) f.GetBoundingBox(false);
             foreach (var e in b.Edges) e.GetBoundingBox(false);
         }
-        else if (g is Mesh m) _ = m.IsClosed;
+        else if (g is Mesh m)
+        {
+            _ = m.IsClosed;
+            _ = m.IsManifold();
+            _ = m.SolidOrientation();
+        }
     }
 
     /// <summary>

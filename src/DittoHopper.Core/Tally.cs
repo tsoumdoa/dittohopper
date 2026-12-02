@@ -18,8 +18,9 @@ public sealed record TallyInput(string Name, ModelSnapshot Snapshot)
 public sealed record TallyProvenance(string How)
 {
     /// <summary>
-    /// The whole was made from this part (a Merge): the part is the older side, so its table events read part → whole, old →
-    /// new ("Layer renamed: Annotation → Annotation (facade)"), as the rest of the panel does. Otherwise whole → part.
+    /// The whole was made from this part (a Merge): the part is the older side, so its renames and moves read part → whole,
+    /// old → new ("Layer renamed: Annotation → Annotation (facade)"), as the rest of the panel does. Every other event (a
+    /// document user text the base's value won, a setting) keeps whole → part: a merge keeps the base's, it doesn't edit them.
     /// </summary>
     public bool WholeMadeFromPart { get; init; }
 
@@ -271,7 +272,8 @@ public static class Tally
         for (int k = 0; k < diffs.Count; k++)
             foreach (var e in diffs[k].Result.TableEvents.Where(e => e.Kind != TableEventKind.Removed && e.Kind != TableEventKind.Split))
                 if (patterns.MatchesAll || Core.Gate.Touches(diffs[k], e, patterns))
-                    events.Add(new TallyEvent(k, parts[k].Provenance is { WholeMadeFromPart: true } ? e with { From = e.To, To = e.From } : e));
+                    events.Add(new TallyEvent(k, parts[k].Provenance is { WholeMadeFromPart: true } && e.Kind is TableEventKind.Renamed or TableEventKind.Reparented
+                        ? e with { From = e.To, To = e.From } : e));
 
         var notes = new List<string>();
         for (int k = 0; k < diffs.Count; k++)

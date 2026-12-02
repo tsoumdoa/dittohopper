@@ -45,10 +45,11 @@ public sealed class TallyRun
             for (int k = 2; names.Contains(unique, StringComparer.OrdinalIgnoreCase); k++) unique = $"{n} #{k}";
             names.Add(unique);
         }
-        // A Model listed twice is two inputs (round 2, item 7): its n-th occurrence among the parts is the merge's n-th input of it.
+        // A Model listed twice is two inputs (round 2, item 7): its n-th occurrence among the parts is the merge's n-th input of
+        // it. Only wired Models count: a path's snapshot can be the same one, from the file cache (Sol's review of PR #16, item 3).
         var inputs = parts.Select((p, k) =>
         {
-            int occurrence = parts.Take(k).Count(q => ReferenceEquals(q.Part, p.Part));
+            int occurrence = parts.Take(k).Count(q => q.Model is not null && ReferenceEquals(q.Part, p.Part));
             return new TallyInput(names[k], p.Part.Model) { Provenance = ProvenanceOf(whole, wholeModel, p.Part, p.Model, occurrence) };
         }).ToList();
         var result = Tally.Run(whole.Model, inputs, settings, k => new RhinoGeometryService(whole, parts[k].Part), gate,
@@ -60,7 +61,8 @@ public sealed class TallyRun
     /// What decides a part's identities, when anything does: the part is a Split part (or filtered from one) of this very
     /// whole, so its ids are the whole's; or the whole is a Merge (or filtered from one) of this very part, which recorded
     /// the id each of the part's entries has in it. "This very" is the same snapshot, so a whole or a part read again from
-    /// a file has no provenance and is matched instead.
+    /// a file has no provenance and is matched instead. Only a wired Model carries provenance: a .3dm path on B can share
+    /// the snapshot of a Model the file cache read for an Open Model, but it was never an input of anything.
     /// </summary>
     internal static TallyProvenance? ProvenanceOf(RhinoSnapshot whole, Model? wholeModel, RhinoSnapshot part, Model? partModel, int occurrence = 0)
     {
@@ -77,7 +79,7 @@ public sealed class TallyRun
                 Groups = Same(partModel.Groups.Select(x => x.Id)),
             };
         }
-        if (wholeModel is not null && ReferenceEquals(wholeModel.Snapshot, whole)
+        if (partModel is not null && wholeModel is not null && ReferenceEquals(wholeModel.Snapshot, whole)
             && wholeModel.Lineage?.MergedFrom.Where(i => ReferenceEquals(i.Input.Snapshot, part)).ElementAtOrDefault(occurrence) is { } input)
         {
             var map = input.Map;

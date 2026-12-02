@@ -431,3 +431,16 @@
   - **The tally's renames read old → new.** A part a merge was made from is the older side, so its events read part →
     whole ("Layer renamed: Annotation → Annotation (facade)"); before, a merge's rows read backwards. Split parts and
     parts without provenance read whole → part, as before.
+  - Fixed after Sol's review of PR #16 (at 2bbf7b0), each with its repro as a test that fails with the fix undone:
+    1. text could lose what it shows unlisted (an InView text written InPlane, a dimension scale of 5 written as 1): the
+       audit compares every public property of the text and its effective dimension style whole, identity aside; any
+       difference is a formatting loss;
+    2. one layer id on Walls, then Slabs, then Walls again under a prefix counted the third as a template match: every
+       path an id was seen at is kept, and only an id seen at one path is expected;
+    3. a .3dm path on a tally's B could inherit a merge's provenance through the file cache (its events read part →
+       whole, and a template id passed that a fresh read fails as ambiguous): only a wired Model carries provenance,
+       repeated Models count among wired ones, and the tally cache is keyed by each input's kind;
+    4. a merge was quadratic in layers (two files of 4,000: 5.1 s): each model's layer paths are built once (79 ms);
+    5. a mesh's manifold flag and solid orientation are cached and serialised too: settled with its closed flag;
+    6. a text's user data and attributes skipped the audit: compared as any object's are;
+    7. a merge's tally turned every event round, a document user text too: only renames and moves.

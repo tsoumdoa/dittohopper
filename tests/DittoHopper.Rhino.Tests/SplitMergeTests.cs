@@ -418,6 +418,55 @@ public sealed class SplitMergeTests(RhinoHost host, ITestOutputHelper output)
         // Item 4: the merge made the whole from its parts, so each event reads part → whole, old → new.
         foreach (var e in tally.Events) output.WriteLine($"event {e.Part}: {Describe.Event(e.Event)}");
         Assert.Contains(tally.Events, e => e.Part == 1 && Describe.Event(e.Event, count: false) == "Layer two::Walls moved from top level to two");
+
+        // Sol's review of PR #16, item 2: one id on Walls, then Slabs, then Walls again. The third file's Walls matches the
+        // first's path, but the id was also at another path in between: a real conflict, warned, never a template match.
+        var a = Read(folder, "a.3dm", f => { Model.Setup(f); f.Objects.AddPoint(new Point3d(0, 0, 0), Model.Attr(Model.Layer(f, "Walls"), "a")); });
+        var b = Read(folder, "b.3dm", f =>
+        {
+            Model.Setup(f);
+            int slabs = Model.Layer(f, "Slabs");
+            f.AllLayers.FindIndex(slabs).Id = Model.NameGuid("layer:Walls"); // Walls's id, under another name
+            f.Objects.AddPoint(new Point3d(0, 0, 0), Model.Attr(slabs, "b"));
+        });
+        var c = Read(folder, "c.3dm", f => { Model.Setup(f); f.Objects.AddPoint(new Point3d(0, 0, 0), Model.Attr(Model.Layer(f, "Walls"), "c")); });
+        var abc = ModelMerge.Merge([a, b, c], ["{File}::"]);
+        foreach (var line in abc.Report) output.WriteLine("abc: " + line);
+        var warned = abc.Warnings.Where(w => w.Contains("the id of an earlier model's layer", StringComparison.Ordinal)).ToList();
+        Assert.Equal(2, warned.Count);
+        Assert.Contains(warned, w => w.StartsWith("b.3dm: 1 layer has the id", StringComparison.Ordinal) && w.Contains("('Slabs' → 'b::Slabs')", StringComparison.Ordinal));
+        Assert.Contains(warned, w => w.StartsWith("c.3dm: 1 layer has the id", StringComparison.Ordinal) && w.Contains("('Walls' → 'c::Walls')", StringComparison.Ordinal));
+        Assert.DoesNotContain(abc.Report, l => l.Contains("under the prefix have the same path and id", StringComparison.Ordinal) || l.Contains("under the prefix has the same path and id", StringComparison.Ordinal));
+    });
+
+    /// <summary>
+    /// Sol's review of PR #16, item 4: each layer's path in its own model was rebuilt from the whole layer table per layer, so
+    /// a merge was quadratic (two files of 4,000 layers: 5.1 s, against 78 ms before). The paths are built once per model.
+    /// </summary>
+    [RhinoFact]
+    public void AMergeOfManyLayersStaysLinear() => host.Run(() =>
+    {
+        string folder = Folder("many-layers");
+        DModel Many(string name) => Read(folder, name + ".3dm", f =>
+        {
+            Model.Setup(f);
+            for (int g = 0; g < 40; g++)
+            {
+                var group = Model.NameGuid($"layer:G{g:00}");
+                f.AllLayers.Add(new Layer { Name = $"G{g:00}", Id = group });
+                for (int k = 0; k < 99; k++) f.AllLayers.Add(new Layer { Name = $"L{k:00}", Id = Model.NameGuid($"layer:G{g:00}::L{k:00}"), ParentLayerId = group });
+            }
+        });
+        var one = Many("one");
+        var two = Many("two");
+        Assert.Equal(4000, one.Layers.Count);
+        ModelMerge.Merge([one, two], ["{File}::"]); // warm up
+        var clock = Stopwatch.StartNew();
+        var merged = ModelMerge.Merge([one, two], ["{File}::"]).Model;
+        clock.Stop();
+        output.WriteLine($"merged {merged.Layers.Count} layers in {clock.ElapsedMilliseconds} ms");
+        Assert.Equal(8002, merged.Layers.Count);
+        Assert.True(clock.Elapsed < TimeSpan.FromSeconds(1.5), $"a merge of two files of 4,000 layers took {clock.ElapsedMilliseconds} ms");
     });
 
     /// <summary>
@@ -595,6 +644,38 @@ public sealed class SplitMergeTests(RhinoHost host, ITestOutputHelper output)
             var differing = Fingerprint.Differing(after, before, ModelFingerprint.Objects).Select(id => merged.Objects.First(o => o.Id.ToString() == id).Shared.GetType().Name);
             Assert.True(before.Value == after.Value, $"prefix '{prefix}': written file differs from the fingerprint in {string.Join(", ", differing)}");
         }
+    });
+
+    /// <summary>
+    /// Sol's review of PR #16, item 5: a mesh caches whether it is manifold and its solid orientation, and serialises both,
+    /// as it does whether it is closed. Asking a shared mesh either after its Model's fingerprint was taken must not make
+    /// the written file differ from it: open and closed meshes, versions 7 and 8.
+    /// </summary>
+    [RhinoTheory]
+    [InlineData(8)]
+    [InlineData(7)]
+    public void AMeshAskedWhetherItIsManifoldOrHowItIsOrientedFingerprintsAsBefore(int version) => host.Run(() =>
+    {
+        string folder = Folder("mesh-caches");
+        var meshes = new (string Name, Func<Mesh> Make)[]
+        {
+            ("open", () => Mesh.CreateFromPlane(Plane.WorldXY, new Interval(0, 6000), new Interval(0, 4000), 6, 4)),
+            ("closed", () => Mesh.CreateFromBox(new BoundingBox(new Point3d(0, 0, 0), new Point3d(600, 600, 600)), 2, 2, 2)),
+        };
+        foreach (var (name, make) in meshes)
+            foreach (var (query, ask) in new (string, Action<Mesh>)[] { ("manifold", m => m.IsManifold()), ("topological manifold", m => m.IsManifold(true, out _, out _)), ("orientation", m => m.SolidOrientation()) })
+            {
+                var model = Read(folder, $"{name}-{query.Replace(' ', '-')}.3dm", f =>
+                {
+                    Model.Setup(f);
+                    Model.Add(f, make(), Model.Layer(f, "Meshes"), name);
+                });
+                var before = model.FingerprintFor(version);
+                ask((Mesh)model.Objects.Single().Shared);
+                string path = Path.Combine(folder, $"{name}-{query.Replace(' ', '-')}-out.3dm");
+                ModelWriter.Write(model, path, version);
+                Assert.True(before.Value == ModelFingerprint.OfFile(path).Value, $"{name} mesh asked its {query} (v{version}): the written file differs from the fingerprint");
+            }
     });
 
     /// <summary>

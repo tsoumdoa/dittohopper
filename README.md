@@ -233,8 +233,9 @@ remark and writes nothing by itself).
 
 Some data can't be carried, and the body says so on each file it affects, before you press Write:
 
-- text is written as plain text, keeping its words, font, height and justification; a text that has more (bold or
-  underlined words, a second font, a mask or frame, wrapping or rotation) is listed, plain text isn't. Its style is
+- text is written as plain text, keeping its words, font, height and justification; a text that shows more (bold or
+  underlined words, a second font, a mask or frame, its orientation or scale, wrapping or rotation) is listed, plain
+  text isn't. Its style is
   the file's first one with its font (RhinoCommon can't set a text's style in a file), and a text whose style that
   changes is listed;
 - a live document's lights (a file's lights are carried, each on its layer);

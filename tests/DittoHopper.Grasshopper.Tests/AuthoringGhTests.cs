@@ -498,6 +498,82 @@ public sealed class AuthoringGhTests(RhinoHost host, ITestOutputHelper output)
         Assert.Equal(FileStatus.NoChange, write.Files.Single().Plan.Status);
     });
 
+    /// <summary>
+    /// Sol's review of PR #16, item 3: a .3dm path on a tally's B shares the snapshot the file cache read for an Open Model
+    /// that fed the merge, but only a wired Model may carry the merge's provenance. Two files from one template (the same
+    /// object id, other geometry), merged under <c>{File}::</c>; B is the first file's Model wired and the second file as a
+    /// path. The path is matched as a fresh read of the file is: ambiguous, so the tally fails, and its events read whole →
+    /// part. Wiring the second file's Model instead (the cache keyed by the input kind) passes, its events part → whole.
+    /// </summary>
+    [RhinoFact]
+    public void APathOnATallyNeverInheritsAMergesProvenance() => host.Run(() =>
+    {
+        Gh.Load();
+        string folder = Folder("path-provenance");
+        string File(string name, double x)
+        {
+            string path = Path.Combine(folder, name + ".3dm");
+            using var f = new File3dm();
+            Model.Setup(f);
+            var a = Model.Attr(Model.Layer(f, "Walls"), name + "-wall");
+            a.ObjectId = Model.NameGuid("template-wall"); // the template's object, in both
+            f.Objects.AddCurve(new LineCurve(new Point3d(x, 0, 0), new Point3d(x + 4000, 0, 0)), a);
+            Assert.True(f.WriteWithLog(path, new File3dmWriteOptions(), out var log), log);
+            return path;
+        }
+        string first = File("first", 0), second = File("second", 10000);
+        using var doc = new GH_Document { Enabled = true, FilePath = Path.Combine(folder, "definition.gh") };
+        var openA = Gh.Add<OpenModelComponent>(doc);
+        Gh.Set(openA.Params.Input[0], new GH_String(first));
+        var openB = Gh.Add<OpenModelComponent>(doc);
+        Gh.Set(openB.Params.Input[0], new GH_String(second));
+        var merge = Gh.Add<MergeModelsComponent>(doc);
+        Gh.Wire(openA.Params.Output[0], merge.Params.Input[0]);
+        Gh.Wire(openB.Params.Output[0], merge.Params.Input[0]);
+        Gh.Set(merge.Params.Input[1], new GH_String("{File}::"));
+        var path = new global::Grasshopper.Kernel.Parameters.Param_String();
+        path.CreateAttributes();
+        doc.AddObject(path, false);
+        path.PersistentData.Append(new GH_String(second));
+        var tally = Gh.Add<ModelDiffComponent>(doc);
+        Gh.Wire(merge.Params.Output[0], tally.Params.Input[0]);
+        Gh.Wire(openA.Params.Output[0], tally.Params.Input[1]);
+        Gh.Wire(path, tally.Params.Input[1]);
+        Gh.Solve(doc);
+        var merged = ((ModelGoo)Gh.Out(merge, 0).Single()).Value;
+        // The same file read afresh, never through the cache: what the path must match.
+        var fresh = TallyRun.Run(merged.Snapshot, [("first", ((ModelGoo)Gh.Out(openA, 0).Single()).Value.Snapshot, ((ModelGoo)Gh.Out(openA, 0).Single()).Value),
+            ("second", ModelReader.FromFile(second).Snapshot, (DittoHopper.Rhino.Model?)null)], merged).Result;
+        Assert.False(fresh.Pass);
+        Assert.NotEmpty(fresh.Ambiguous);
+        var run = tally.Tally!.Result;
+        foreach (var e in run.Events) output.WriteLine($"path: part {e.Part}: {Describe.Event(e.Event, count: false)}");
+        Assert.Equal("TALLY FAIL", tally.Verdict.Badge);
+        Assert.Equal(fresh.Ambiguous.Count, run.Ambiguous.Count);
+        Assert.False(run.Parts[1].ByProvenance);
+        Assert.Contains(run.Events, e => e.Part == 1 && Describe.Event(e.Event, count: false) == "Layer first::Walls moved from first to top level"); // paired by id: whole → part
+        // The second file's Model wired instead: its provenance decides, and the cached run isn't reused.
+        tally.Params.Input[1].RemoveSource(path);
+        Gh.Wire(openB.Params.Output[0], tally.Params.Input[1]);
+        tally.ExpireSolution(false);
+        Gh.Solve(doc);
+        run = tally.Tally!.Result;
+        foreach (var e in run.Events) output.WriteLine($"wired: part {e.Part}: {Describe.Event(e.Event, count: false)}");
+        Assert.Equal("TALLY PASS", tally.Verdict.Badge);
+        Assert.True(run.Parts[1].ByProvenance);
+        Assert.Contains(run.Events, e => e.Part == 1 && Describe.Event(e.Event, count: false) == "Layer second::Walls moved from top level to second");
+        // The path listed before the wired Model of the same file: occurrences count wired Models only, so the Model is still
+        // the merge's first input of it (the tally fails: the wall is in two parts).
+        tally.Params.Input[1].RemoveAllSources();
+        Gh.Wire(path, tally.Params.Input[1]);
+        Gh.Wire(openA.Params.Output[0], tally.Params.Input[1]);
+        Gh.Wire(openB.Params.Output[0], tally.Params.Input[1]);
+        tally.ExpireSolution(false);
+        Gh.Solve(doc);
+        run = tally.Tally!.Result;
+        Assert.Equal([false, true, true], run.Parts.Select(p => p.ByProvenance));
+    });
+
     /// <summary>Split Model's rule menu swaps the inputs, is undoable, and is saved with the .gh file, its inputs' values with it.</summary>
     [RhinoFact]
     public void TheSplitRuleSwapsInputsAndIsSaved() => host.Run(() =>

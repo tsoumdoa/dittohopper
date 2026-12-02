@@ -51,6 +51,25 @@ public static class ArchiveNormaliser
     }
 
     /// <summary>
+    /// Only the user data chunks of an object's (normalised) serialization, in order: what an object carries besides its own
+    /// data, for comparing objects whose own data a write changes (text, written as plain text). When the bytes aren't one
+    /// object's class chunk as known, all of them: when in doubt, it differs.
+    /// </summary>
+    public static byte[] UserDataOnly(ReadOnlySpan<byte> data)
+    {
+        if (!Header(data, 0, out uint tcode, out int length) || tcode != ClassChunk) return data.ToArray();
+        var output = new List<byte>();
+        var span = data.Slice(12, length);
+        int pos = 0;
+        while (Header(span, pos, out uint inner, out int size))
+        {
+            if (inner == UserData) Append(output, span.Slice(pos, 12 + size));
+            pos += 12 + size;
+        }
+        return [.. output];
+    }
+
+    /// <summary>
     /// A complete chunk's header at <paramref name="pos"/>: its type code and the length of its content (0 for a short
     /// chunk, whose value is in the header). False when what is there isn't a whole chunk. Overflow-safe.
     /// </summary>
