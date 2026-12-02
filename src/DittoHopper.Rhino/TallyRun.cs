@@ -49,7 +49,7 @@ public sealed class TallyRun
         // it. Only wired Models count: a path's snapshot can be the same one, from the file cache (Sol's review of PR #16, item 3).
         var inputs = parts.Select((p, k) =>
         {
-            int occurrence = parts.Take(k).Count(q => q.Model is not null && ReferenceEquals(q.Part, p.Part));
+            int occurrence = p.Model is null ? 0 : parts.Take(k).Count(q => ReferenceEquals(q.Model, p.Model));
             return new TallyInput(names[k], p.Part.Model) { Provenance = ProvenanceOf(whole, wholeModel, p.Part, p.Model, occurrence) };
         }).ToList();
         var result = Tally.Run(whole.Model, inputs, settings, k => new RhinoGeometryService(whole, parts[k].Part), gate,
@@ -62,11 +62,13 @@ public sealed class TallyRun
     /// whole, so its ids are the whole's; or the whole is a Merge (or filtered from one) of this very part, which recorded
     /// the id each of the part's entries has in it. "This very" is the same snapshot, so a whole or a part read again from
     /// a file has no provenance and is matched instead. Only a wired Model carries provenance: a .3dm path on B can share
-    /// the snapshot of a Model the file cache read for an Open Model, but it was never an input of anything.
+    /// the snapshot of a Model the file cache read for an Open Model, but it was never an input of anything. Models are
+    /// matched by reference once each wire and its snapshot agree, so an input nobody wired never has its snapshot built
+    /// (Sol's third review of PR #16).
     /// </summary>
     internal static TallyProvenance? ProvenanceOf(RhinoSnapshot whole, Model? wholeModel, RhinoSnapshot part, Model? partModel, int occurrence = 0)
     {
-        if (partModel?.Lineage?.SplitOf is { } splitOf && ReferenceEquals(splitOf.Snapshot, whole))
+        if (partModel?.Lineage?.SplitOf is { } splitOf && (wholeModel is null || ReferenceEquals(splitOf, wholeModel)) && ReferenceEquals(splitOf.Snapshot, whole))
         {
             static Dictionary<Guid, Guid> Same(IEnumerable<Guid> ids) => ids.Distinct().ToDictionary(id => id, id => id);
             return new TallyProvenance($"a part Split Model cut from {(splitOf.Label.Length > 0 ? splitOf.Label : "the whole")}")
@@ -79,8 +81,8 @@ public sealed class TallyRun
                 Groups = Same(partModel.Groups.Select(x => x.Id)),
             };
         }
-        if (partModel is not null && wholeModel is not null && ReferenceEquals(wholeModel.Snapshot, whole)
-            && wholeModel.Lineage?.MergedFrom.Where(i => ReferenceEquals(i.Input.Snapshot, part)).ElementAtOrDefault(occurrence) is { } input)
+        if (partModel is not null && ReferenceEquals(partModel.Snapshot, part) && wholeModel is not null && ReferenceEquals(wholeModel.Snapshot, whole)
+            && wholeModel.Lineage?.MergedFrom.Where(i => ReferenceEquals(i.Input, partModel)).ElementAtOrDefault(occurrence) is { } input)
         {
             var map = input.Map;
             return new TallyProvenance(input.How)

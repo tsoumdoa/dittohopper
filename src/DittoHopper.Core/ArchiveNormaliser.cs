@@ -28,6 +28,9 @@ public static class ArchiveNormaliser
         ClassEnd = 0x80027FFF;
     private const uint ShortBit = 0x80000000, CrcBit = 0x00008000;
 
+    /// <summary>A class id chunk's content: the class uuid and its CRC.</summary>
+    public const int ClassIdLength = 20;
+
     /// <summary>The offset of the copy count in a user data header: after the class id and the user data id.</summary>
     public const int CopyCountOffset = 32;
 
@@ -54,8 +57,8 @@ public static class ArchiveNormaliser
     /// <summary>
     /// Only the user data chunks of an object's (normalised) serialization, in order: what an object carries besides its own
     /// data, for comparing objects whose own data a write changes (text, written as plain text). Only the layout opennurbs
-    /// writes is taken apart: exactly one class chunk, holding its class id, its data, its user data chunks and its end
-    /// chunk, with nothing before, between or after them. Anything else (a suffix, an unknown chunk, a truncation) returns
+    /// writes is taken apart: exactly one class chunk, holding its class id (a 16-byte uuid and its CRC), its data, its user
+    /// data chunks and its end chunk (a short chunk whose value is 0), with nothing before, between or after them. Anything else (a suffix, an unknown chunk, a truncation) returns
     /// the bytes unchanged, so the comparison is conservative: when in doubt, it differs.
     /// </summary>
     public static byte[] UserDataOnly(ReadOnlySpan<byte> data)
@@ -70,10 +73,10 @@ public static class ArchiveNormaliser
             int chunk = 12 + size;
             switch (step)
             {
-                case 0 when inner == ClassId: step = 1; break;
+                case 0 when inner == ClassId && size == ClassIdLength: step = 1; break;
                 case 1 when inner == ClassData: step = 2; break;
                 case 2 when inner == UserData: Append(output, span.Slice(pos, chunk)); break;
-                case 2 when inner == ClassEnd: step = 3; break;
+                case 2 when inner == ClassEnd && BinaryPrimitives.ReadInt64LittleEndian(span[(pos + 4)..]) == 0: step = 3; break;
                 default: return data.ToArray();
             }
             pos += chunk;

@@ -843,7 +843,9 @@ public static class ModelMerge
                     var made = new InstanceReferenceGeometry(def, t);
                     var strings = r.GetUserStrings();
                     foreach (string? k in strings.AllKeys) if (k is not null) made.SetUserString(k, strings[k]);
-                    if (r.UserDictionary.Count > 0) made.UserDictionary.ReplaceContentsWith(r.UserDictionary);
+                    // Read without attaching a dictionary to the input's instance (its getter would), so what it held is
+                    // what it holds: a clean instance has nothing to lose.
+                    if (ModelFingerprint.DictionaryOf(r) is { Count: > 0 } dictionary) made.UserDictionary.ReplaceContentsWith(dictionary);
                     if (made.UserData.Count < r.UserData.Count) userData++;
                     return made;
                 }

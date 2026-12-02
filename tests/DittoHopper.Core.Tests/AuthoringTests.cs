@@ -183,14 +183,20 @@ public sealed class AuthoringTests
     [Fact]
     public void UserDataIsTakenOnlyFromTheKnownLayout()
     {
-        byte[] Whole(byte[] data, byte[] inside, byte[] after)
+        byte[] Whole(byte[] data, byte[] inside, byte[] after, long endValue = 0, int idLength = 16)
         {
             var userData = Chunk(ArchiveNormaliser.UserData, [0x22, .. Chunk(0x40008000, Crc(Encoding.UTF8.GetBytes("status=issued"), 5))]);
-            byte[] end = [.. BitConverter.GetBytes(ArchiveNormaliser.ClassEnd), .. new byte[8]];
-            return [.. Chunk(ArchiveNormaliser.ClassChunk, [.. Chunk(ArchiveNormaliser.ClassId, Crc(new byte[16], 7)), .. Chunk(ArchiveNormaliser.ClassData, Crc(data, 9)),
+            byte[] end = [.. BitConverter.GetBytes(ArchiveNormaliser.ClassEnd), .. BitConverter.GetBytes(endValue)];
+            return [.. Chunk(ArchiveNormaliser.ClassChunk, [.. Chunk(ArchiveNormaliser.ClassId, Crc(new byte[idLength], 7)), .. Chunk(ArchiveNormaliser.ClassData, Crc(data, 9)),
                 .. userData, .. end, .. inside]), .. after];
         }
         byte[] One(byte[] data, byte[]? inside = null, byte[]? after = null) => ArchiveNormaliser.UserDataOnly(Whole(data, inside ?? [], after ?? []));
+        // Sol's third review, item 5: the end chunk's value must be 0 and the class id exactly its uuid and CRC, or the
+        // bytes come back whole (so other data with the same user data still differs).
+        foreach (long value in new long[] { 1, 2 })
+            Assert.Equal(Whole([1, 2, 3], [], [], endValue: value), ArchiveNormaliser.UserDataOnly(Whole([1, 2, 3], [], [], endValue: value)));
+        foreach (int length in new[] { 15, 17 })
+            Assert.Equal(Whole([1, 2, 3], [], [], idLength: length), ArchiveNormaliser.UserDataOnly(Whole([1, 2, 3], [], [], idLength: length)));
         // Own data aside: the same user data.
         Assert.Equal(One([1, 2, 3]), One([4, 5, 6, 7]));
         Assert.NotEmpty(One([1, 2, 3]));

@@ -83,11 +83,28 @@ public sealed class ObjectEntry
     private (double Grid, double Tolerance, string Names, GeometryBase Owned, GeometrySignature Signature)? snapshot;
     private (double Grid, string Names, ulong Hash)? memberHash;
 
+    private GeometryBase? copy;
+
+    /// <summary>
+    /// The entry's private copy of its geometry (a bare surface as the one-face Brep a document stores it as): what every
+    /// snapshot, diff, tally and drawing of a Model holding the entry reads and measures, as a top-level object or a block
+    /// member, never <see cref="Shared"/>. Made once and kept with the entry, so the Models sharing the entry (a split's
+    /// parts, a filter, a merge, results held downstream) share one copy; released with the entry, by the garbage
+    /// collector, never disposed by a snapshot.
+    /// </summary>
+    internal GeometryBase Copy
+    {
+        get
+        {
+            lock (gate) return copy ??= SnapshotReader.Owned(Shared);
+        }
+    }
+
     /// <summary>How many times this entry's snapshot record was computed: for tests of the caching.</summary>
     internal int SnapshotRuns { get; private set; }
 
     /// <summary>
-    /// The snapshot's geometry (a private copy, a bare surface as the one-face Brep a document stores it as) and its
+    /// The snapshot's geometry (the entry's private <see cref="Copy"/>) and its
     /// signature, cached per hash grid and the table names its hash uses (<see cref="GeometryHasher.NamesKey"/>: none for
     /// most geometry, so a filtered or merged Model reuses the record). Never the entry's own geometry: measuring it (a
     /// mesh's closed flag, a Brep's boxes) caches derived values that a write would carry, and reading a Model must never
@@ -100,7 +117,7 @@ public sealed class ObjectEntry
         {
             if (snapshot is { } s && s.Grid == grid && s.Tolerance == tolerance && s.Names == namesKey) return (s.Owned, s.Signature);
         }
-        var owned = SnapshotReader.Owned(Shared);
+        var owned = Copy;
         var signature = GeometryHasher.Signature(owned, GeometryHasher.Hash(owned, grid, names), tolerance);
         lock (gate)
         {
@@ -276,6 +293,9 @@ public sealed class Model
 
     /// <summary>The snapshot the diff core takes: derived once, lazily, and shared, so never dispose it.</summary>
     public RhinoSnapshot Snapshot => snapshot.Value;
+
+    /// <summary>Whether the snapshot was derived yet: for tests that something didn't need it.</summary>
+    internal bool HasSnapshot => snapshot.IsValueCreated;
 
     /// <summary>The exact content fingerprint (<see cref="ModelFingerprint"/>): equal fingerprints mean nothing to write.</summary>
     public Fingerprint Fingerprint => FingerprintFor(8);

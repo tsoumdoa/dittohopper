@@ -47,9 +47,12 @@ internal static class SnapshotReader
     public static RhinoSnapshot Read(ModelSource src) => Read(src, shared: false);
 
     /// <summary>
-    /// A snapshot of a <see cref="Model"/>: every object carries its <see cref="ObjectEntry"/>, whose cached geometry and
-    /// signature it shares, so a Model made by copy-on-write hashes only the entries it changed. Such a snapshot owns no
-    /// geometry, so disposing it does nothing.
+    /// A snapshot of a <see cref="Model"/>: every object and block member carries its <see cref="ObjectEntry"/>. Each entry
+    /// holds one private copy of its geometry (<see cref="ObjectEntry.Copy"/>) and its signature, made once and shared by
+    /// every snapshot of every Model holding the entry, so a Model made by copy-on-write hashes only the entries it changed;
+    /// the copies are released with their entries, by the garbage collector. The snapshot itself holds no copies of its
+    /// own (members' attributes are the entries' own, only read), so disposing it releases nothing. A snapshot of a file or
+    /// a document (<see cref="Read(ModelSource)"/>) owns its copies instead, top-level and members, and disposes them.
     /// </summary>
     public static RhinoSnapshot ReadShared(ModelSource src) => Read(src, shared: true);
 
@@ -122,10 +125,10 @@ internal static class SnapshotReader
             DocumentText = src.DocumentText,
             Notes = src.Notes,
         };
-        // Member copies for drawing instances and the tally's definition keys; a snapshot keeps them so its file can close. A
-        // Model's members are copied too: reading a Model never touches its own geometry.
+        // Members' geometry for drawing instances and the tally's definition keys: a file's, copies this snapshot owns (so its
+        // file can close); a Model's, each entry's private copy (never its own geometry, and one copy for every snapshot).
         var definitions = src.Blocks.Where(b => !b.Linked).ToDictionary(b => b.Id,
-            b => (IReadOnlyList<GeometryBase>)[.. b.Members.Where(m => m.Geometry is not null).Select(m => Owned(m.Geometry!))]);
+            b => (IReadOnlyList<GeometryBase>)[.. b.Members.Where(m => m.Geometry is not null).Select(m => shared ? m.Entry!.Copy : Owned(m.Geometry!))]);
         // Each member's attributes (the Model's own for a Model's snapshot, shared; else copies this snapshot owns and
         // disposes) and its resolved references, for a tally across grids or units (round 4).
         var attributes = src.Blocks.Where(b => !b.Linked).ToDictionary(b => b.Id,
@@ -254,7 +257,7 @@ internal static class SnapshotReader
             var m = members[i];
             ulong Geometry() => m.Geometry is InstanceReferenceGeometry nested
                 ? GeometryHasher.NestedPlacement(nested, grid)
-                : HashOwned(m.Geometry!, grid, names); // a copy: a Model's member is never measured itself
+                : shared ? GeometryHasher.Hash(m.Entry!.Copy, grid, names) : HashOwned(m.Geometry!, grid, names); // a copy, never the Model's own
             ulong geometry = m.Entry is { } entry && shared ? entry.MemberHash(grid, GeometryHasher.NamesKey(m.Geometry!, names), Geometry) : Geometry();
             hashes[i] = MemberHash(geometry, m.Attributes, grid, materials, linetypes);
         });

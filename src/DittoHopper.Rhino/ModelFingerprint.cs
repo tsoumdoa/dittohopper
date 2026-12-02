@@ -305,7 +305,9 @@ public static class ModelFingerprint
             case IConvertible c when v.GetType().IsPrimitive: h.Add(Convert.ToInt64(c, System.Globalization.CultureInfo.InvariantCulture)); return true;
             case global::Rhino.Runtime.CommonObject co: h.Add(Normalised(co)); return true;
         }
-        if (depth >= 3 || !(v.GetType().IsValueType || v is global::Rhino.DocObjects.Font)) return false;
+        // By properties only where the properties are the whole value: RhinoCommon's planes, points, vectors and intervals,
+        // and a font. Any other struct (a System.Numerics.Vector2 keeps its values in fields) or type can't be compared.
+        if (depth >= 3 || v is not (Plane or Point3d or Vector3d or Point2d or Vector2d or Interval or global::Rhino.DocObjects.Font)) return false;
         h.Add(v.GetType().FullName);
         foreach (var p in v.GetType().GetProperties(System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Instance).OrderBy(p => p.Name, StringComparer.Ordinal))
         {
@@ -446,12 +448,28 @@ public static class ModelFingerprint
 
     private sealed record Box(object? Value);
 
-    /// <summary>An object's opennurbs serialization, normalised (<see cref="ArchiveNormaliser"/>), with volatile ids zeroed.</summary>
+    /// <summary>
+    /// An object's opennurbs serialization, normalised (<see cref="ArchiveNormaliser"/>), with volatile ids zeroed. It never
+    /// changes the object: a SubD's cached boxes are serialised, so a settled copy is serialised instead, as its copies below.
+    /// </summary>
     internal static byte[] Normalised(global::Rhino.Runtime.CommonObject o, IReadOnlyList<Guid>? members = null)
     {
-        if (o is SubD settled) Settle(settled); // its cached boxes are serialised: always the same state, as its copies below
-        var bytes = ArchiveNormaliser.Normalise(Data(o.ToJSON(Options)), members);
-        return o is SubD s ? WithoutSerial(s, bytes) : bytes;
+        if (o is not SubD subd) return ArchiveNormaliser.Normalise(Data(o.ToJSON(Options)), members);
+        using var settled = (SubD)subd.Duplicate();
+        Settle(settled);
+        return WithoutSerial(settled, ArchiveNormaliser.Normalise(Data(settled.ToJSON(Options)), members));
+    }
+
+    /// <summary>
+    /// An object's user dictionary, read without adding one: RhinoCommon's <c>UserDictionary</c> getter attaches an empty
+    /// dictionary to an object that has none, which would change a Model's shared data (Sol's third review of PR #16).
+    /// </summary>
+    internal static global::Rhino.Collections.ArchivableDictionary? DictionaryOf(global::Rhino.Runtime.CommonObject o)
+    {
+        // Any kind of it: one read from a file is a SharedUserDictionary, which a search by exact type misses.
+        foreach (var data in o.UserData)
+            if (data is global::Rhino.DocObjects.Custom.UserDictionary dictionary) return dictionary.Dictionary;
+        return null;
     }
 
     /// <summary>

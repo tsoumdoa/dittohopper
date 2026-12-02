@@ -453,3 +453,14 @@
       writer writes in Arial, is now listed);
     - a text's user data was taken from its serialization leniently (two different suffixes compared alike): only the
       exact layout opennurbs writes is taken apart, anything else is compared whole.
+  - Fixed after Sol's third review of PR #16 (at fe42e24), each with a test that fails with the fix undone. One test now
+    holds the invariant that nothing changes an input Model (fingerprints, losses, Write Model's review, Merge, Split,
+    Filter, tallies, a review and its drawing, over every geometry kind and blocks of SubD, mesh, Brep and text):
+    - Merge's block comparison settled the inputs' SubD members: a SubD is serialised from a settled copy;
+    - the writer and Merge attached empty user dictionaries to clean definitions and instances (a clean instance
+      pointed at a deduplicated definition then reported lost plug-in data): dictionaries are read without attaching;
+    - a block member was copied per snapshot: each entry keeps one private copy, shared by every snapshot;
+    - a tally's provenance built snapshots of merge inputs nobody wired: inputs are matched by reference;
+    - the user data extractor accepted any end-chunk value and class-id length: only 0 and 20 bytes;
+    - a text value in a struct other than RhinoCommon's planes, points, vectors and intervals was compared by its
+      properties (two Vector2 alike): unverifiable now.

@@ -194,6 +194,11 @@ public sealed class ModelTests(RhinoHost host, ITestOutputHelper output)
         Assert.Null(ModelFingerprint.Exact(new List<int> { 1 }));
         Assert.Null(ModelFingerprint.Exact(new Throws()));
         Assert.NotNull(ModelFingerprint.Exact(Plane.WorldXY));
+        Assert.NotEqual(ModelFingerprint.Exact(Plane.WorldXY), ModelFingerprint.Exact(Plane.WorldYZ));
+        // Sol's third review, item 6: a struct that keeps its values in fields (two different Vector2 hashed alike by their
+        // properties) can't be compared: unverifiable.
+        Assert.Null(ModelFingerprint.Exact(new System.Numerics.Vector2(1, 2)));
+        Assert.Null(ModelFingerprint.Exact(new System.Numerics.Vector2(3, 4)));
         Assert.NotEqual(ModelFingerprint.Exact(global::Rhino.DocObjects.Font.FromQuartetProperties("Arial", false, false)),
             ModelFingerprint.Exact(global::Rhino.DocObjects.Font.FromQuartetProperties("Arial", true, false)));
     });
