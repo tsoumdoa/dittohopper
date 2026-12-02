@@ -83,8 +83,11 @@ public static class ModelMerge
     /// <summary>Nest Layers' options for the merge's layer pass: which top-level layers move, under which path.</summary>
     private sealed record NestRule(LayerPatterns Layers, string Parent, int Index)
     {
+        /// <summary>The parent path's levels, as given (a name may end in ':', which Rhino allows).</summary>
+        public IReadOnlyList<string> Segments => Parent.Split("::");
+
         /// <summary>The parent path's own top-level layer, which stays where it is.</summary>
-        public string Top => Parent.Split("::")[0];
+        public string Top => Segments[0];
 
         public bool Moves(Layer topLevel) =>
             !string.Equals(topLevel.Name, Top, StringComparison.OrdinalIgnoreCase) && Layers.Matches(topLevel.Name ?? "");
@@ -161,8 +164,9 @@ public static class ModelMerge
             foreach (var model in models)
                 foreach (var s in model.Skipped)
                     if (!b.Skipped.Contains(s)) b.Skipped.Add(s);
-            foreach (var model in models) b.Report.AddRange(model.Report);
+            // This operation's lines first, then what the inputs' makers said: Write Model shows the first few.
             b.Report.AddRange(report);
+            foreach (var model in models) b.Report.AddRange(model.Report);
             // The current layer follows its layer: to the layer it merged into (an identical clash), or none when it's gone.
             if (first.Settings.CurrentLayer is Guid current && !b.Layers.Any(l => l.Id == current))
                 b.Settings = b.Settings with { CurrentLayer = inputs[0].Map.Layers.TryGetValue(current, out var now) && b.Layers.Any(l => l.Id == now) ? now : null };
@@ -435,7 +439,9 @@ public static class ModelMerge
                 bool moves = parent is null && prefix.Length > 0 && (Nest is null || Nest.Moves(l));
                 if (moves)
                 {
-                    var segments = MergeNames.Prefixed(prefix, values, name);
+                    // Nest Layers: the validated parent levels, then the layer's own name exactly (prefix text + name, split
+                    // at '::', would move a trailing ':' of the parent into the layer's name).
+                    IReadOnlyList<string> segments = Nest is null ? MergeNames.Prefixed(prefix, values, name) : [.. Nest.Segments, name];
                     for (int k = 0; k < segments.Count - 1; k++) parentIndex = Chain(parentIndex, segments[k]);
                     name = segments[^1];
                 }

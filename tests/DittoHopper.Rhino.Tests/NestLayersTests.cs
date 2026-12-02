@@ -346,12 +346,48 @@ public sealed class NestLayersTests(RhinoHost host, ITestOutputHelper output)
     {
         var earlier = ParentId("Issue-A");
         var model = ModelReader.FromFile(Tower(Folder("reserved"), extra: f => f.AllLayers.Add(new Layer { Name = "Issue-A (old)", Id = earlier })));
-        var one = ModelMerge.Nest(model, "Issue-A", All).Model;
-        var two = ModelMerge.Nest(model, "Issue-A", All).Model;
-        Assert.Equal(earlier, LayerAt(one, "Issue-A::Issue-A (old)").Id);
+        // Requested as ISSUE-A: the path the earlier id came from, so code without the reservation claims it whatever its casing rule.
+        var one = ModelMerge.Nest(model, "ISSUE-A", All).Model;
+        var two = ModelMerge.Nest(model, "ISSUE-A", All).Model;
+        Assert.Equal(earlier, LayerAt(one, "ISSUE-A::Issue-A (old)").Id);
         Assert.NotEqual(earlier, LayerAt(one, "Issue-A").Id);
         Assert.Equal(LayerAt(one, "Issue-A").Id, LayerAt(two, "Issue-A").Id);
         Assert.All(model.Layers, l => Assert.Contains(one.Layers, x => x.Id == l.Id));
         Assert.Equal(one.Layers.Count, one.Layers.Select(l => l.Id).Distinct().Count());
+    });
+
+    /// <summary>
+    /// Review of 4a632c7, item 1: a Parent whose name ends in ':' (Rhino allows it) is that name exactly, and the moved
+    /// layers keep theirs (the trailing ':' moved into the child's name before).
+    /// </summary>
+    [RhinoFact]
+    public void AParentEndingInAColonKeepsEveryName() => host.Run(() =>
+    {
+        var model = ModelReader.FromFile(Tower(Folder("colon")));
+        Assert.True(ModelComponent.IsValidComponentName("Issue:"));
+        var nested = ModelMerge.Nest(model, "Issue:", All).Model;
+        var parent = nested.Layers.Single(l => l.ParentLayerId == Guid.Empty);
+        Assert.Equal("Issue:", parent.Name);
+        var facade = nested.Layers.Single(l => l.Id == LayerAt(model, "Facade").Id);
+        Assert.Equal("Facade", facade.Name);
+        Assert.Equal(parent.Id, facade.ParentLayerId);
+        Assert.Equal(["Facade", "Fixings", "Structure"], nested.Layers.Where(l => l.ParentLayerId == parent.Id).Select(l => l.Name).Order());
+    });
+
+    /// <summary>
+    /// Review of 4a632c7, item 3: the operation's own Report comes before what its input's makers said, so Write Model
+    /// (which shows the first few lines) shows the nest summary after a merge with a three-level prefix.
+    /// </summary>
+    [RhinoFact]
+    public void TheNestSummaryLeadsTheInheritedReport() => host.Run(() =>
+    {
+        var model = ModelReader.FromFile(Tower(Folder("report")));
+        var merged = ModelMerge.Merge([model], ["A::B::C::"]).Model;
+        Assert.Equal(3, merged.Report.Count(l => l.EndsWith("made by the prefix.", StringComparison.Ordinal)));
+        var nested = ModelMerge.Nest(merged, "Issue-A", All).Model;
+        foreach (string line in nested.Report) output.WriteLine(line);
+        Assert.Equal("1 layer nested under Issue-A: A → Issue-A::A.", nested.Report[0]);
+        Assert.Equal("Layer 'Issue-A' made as the parent.", nested.Report[1]);
+        Assert.Equal(merged.Report, nested.Report.Skip(2));
     });
 }

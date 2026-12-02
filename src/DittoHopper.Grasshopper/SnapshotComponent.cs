@@ -294,13 +294,15 @@ public sealed class FilterModelComponent : DittoComponent
         {
             // Stale picks keep nothing: an error with nothing out, as connected but empty is, so a Write Model downstream
             // never offers to overwrite the last export with an empty file.
+            var missing = ModelFilter.MissingIds(model, ids);
             if (result.Objects.Count == 0)
             {
-                AddRuntimeMessage(GH_RuntimeMessageLevel.Error, (glob.MatchesAll ? "None of the Objects is in the Model" : $"None of the Objects is in the Model on layers matching {glob}") +
-                    " (deleted, or from another document): pick them again. Nothing goes out.");
+                // Say which input to change: the picks (none is in the Model) or Layers (they are, on other layers).
+                AddRuntimeMessage(GH_RuntimeMessageLevel.Error, missing.Count == ids.Distinct().Count()
+                    ? "None of the Objects is in the Model (deleted, or from another document): pick them again. Nothing goes out."
+                    : $"None of the Objects is on layers matching Layers ({glob}): change Layers, or pick objects on those layers. Nothing goes out.");
                 return;
             }
-            var missing = ModelFilter.MissingIds(model, ids);
             if (missing.Count > 0)
                 AddRuntimeMessage(GH_RuntimeMessageLevel.Warning,
                     $"{Describe.Plural(missing.Count, "object")} in Objects {(missing.Count == 1 ? "isn't" : "aren't")} in the Model (deleted, or from another document): " +

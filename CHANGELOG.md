@@ -515,5 +515,9 @@
     none on the matching layers) are an error with nothing out, so Write Model can't overwrite an export with an empty
     file; a parent's id comes from its path without case; a new parent never takes an id one of the input's layers has;
     the current layer follows a layer merged into an identical one.
+  - Fixed after the review of 4a632c7, each with a test: a Parent ending in ':' keeps its name and the moved layers
+    theirs (the ':' moved into the child's name); picks excluded by Layers name Layers as the input to change, not
+    the picks; a Model's Report lists its own operation's lines before its inputs' (Merge Models too), so Write
+    Model's notes show the nest summary after a prefixed merge.
   - Write Model's notes lead with Nest Layers' summary ("2 layers nested under Issue-A: Facade → Issue-A::Facade, …");
     the review's layer rows already read "Layer Facade moved from top level to Issue-A" and are unchanged.

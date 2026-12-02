@@ -249,7 +249,9 @@ public sealed class NestLayersGhTests(RhinoHost host, ITestOutputHelper output)
             }
             // Objects and Layers together keep nothing.
             Gh.Set(filter.Params.Input[1], new GH_String("MEP"));
-            Stale("None of the Objects is in the Model on layers matching MEP (deleted, or from another document): pick them again. Nothing goes out.");
+            // Review of 4a632c7, item 2: the picks are there, so the error names Layers, not the picks.
+            Stale("None of the Objects is on layers matching Layers (MEP): change Layers, or pick objects on those layers. Nothing goes out.");
+            Assert.DoesNotContain("deleted", string.Join(" ", filter.RuntimeMessages(GH_RuntimeMessageLevel.Error)));
             Gh.Set<GH_String>(filter.Params.Input[1]); // Layers empty: any layer
             // Every pick deleted (an id the Model doesn't hold).
             picks.PersistentData.Clear();
