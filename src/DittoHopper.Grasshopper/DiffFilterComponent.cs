@@ -94,8 +94,8 @@ public sealed class DiffFilterComponent : DittoComponent
         var units = run.OutputUnits(OnPingDocument()?.RhinoDocument ?? global::Rhino.RhinoDoc.ActiveDoc);
         if (units.Remark is { } remark) AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, remark);
         da.SetDataList(0, rows.Select(r => r.Pair.B is Guid b
-            ? Geometry.ToGoo(run.B.GeometryOf(b), units.B)
-            : Geometry.ToGoo(run.A.GeometryOf(r.Pair.A!.Value), units.A)));
+            ? Geometry.ToGooOwned(run.B.GeometryOf(b), units.B)
+            : Geometry.ToGooOwned(run.A.GeometryOf(r.Pair.A!.Value), units.A)));
         da.SetDataList(1, rows.Select(r => r.Info));
         da.SetDataList(2, run.Result.TableEvents.Where(e => layers.MatchesAll || Gate.Touches(run, e, layers)).Select(e => Describe.Event(e)));
         Message = Describe.Plural(rows.Count, "object");
@@ -121,7 +121,7 @@ public sealed class DiffFilterComponent : DittoComponent
         {
             var g = tally.GeometryOf(r.Part, r.Id);
             double s = tally.Scale(r.Part, doc);
-            return Geometry.ToGoo(g, s);
+            return Geometry.ToGooOwned(g, s);
         }));
         da.SetDataList(1, rows.Select(r => r.Info));
         da.SetDataList(2, tally.Result.Events.Where(e => layers.MatchesAll || Gate.Touches(tally.Result.Diffs[e.Part], e.Event, layers))

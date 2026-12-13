@@ -69,31 +69,56 @@ public class DiffIndex
     public IReadOnlyList<ObjectPair> ObjectsOf(TableEvent e)
     {
         var ix = index.Value;
-        var inB = new List<Guid>();
-        if (e.B is Guid b) inB.AddRange(Users(e, ModelB, ix.LayersB, b));
-        foreach (var share in e.Shares) inB.AddRange(Users(e, ModelB, ix.LayersB, share.B));
+        var result = new List<ObjectPair>();
+        var seen = new HashSet<ObjectPair>();
+        void AddB(IReadOnlyList<ObjectRecord> objs)
+        {
+            for (int i = 0; i < objs.Count; i++)
+            {
+                var id = objs[i].Id;
+                var pair = new ObjectPair(ix.MatchesB.GetValueOrDefault(id)?.A, id);
+                if (seen.Add(pair)) result.Add(pair);
+            }
+        }
+        void AddA(IReadOnlyList<ObjectRecord> objs)
+        {
+            for (int i = 0; i < objs.Count; i++)
+            {
+                var id = objs[i].Id;
+                var pair = new ObjectPair(id, ix.Matches.GetValueOrDefault(id)?.B);
+                if (seen.Add(pair)) result.Add(pair);
+            }
+        }
+        void AddTable(SideIndex side, IReadOnlyDictionary<Guid, string> paths, Guid id, bool isB)
+        {
+            if (e.Table == TableKind.Layer && e.Kind is TableEventKind.Renamed or TableEventKind.Reparented)
+            {
+                var objs = side.UsersInLayerSubtree(paths, paths.GetValueOrDefault(id));
+                if (isB) AddB(objs); else AddA(objs);
+                return;
+            }
+            var list = side.Users(e.Table, id);
+            if (isB) AddB(list); else AddA(list);
+        }
+
+        if (e.B is Guid b) AddTable(ix.SideB, ix.LayersB, b, isB: true);
+        for (int i = 0; i < e.Shares.Count; i++) AddTable(ix.SideB, ix.LayersB, e.Shares[i].B, isB: true);
         // A's users only when the entry is gone from B (a deleted layer or group): otherwise B's are the ones to see.
-        var inA = e.A is Guid a && e.B is null && e.Shares.Count == 0 ? Users(e, ModelA, ix.LayersA, a) : [];
-        var caused = Result.ChangeSets.Where(s => s.RootCauseEventId == e.Id).SelectMany(s => s.Objects);
-        return [.. inB.Select(id => new ObjectPair(ix.MatchesB.GetValueOrDefault(id)?.A, id))
-            .Concat(inA.Select(id => new ObjectPair(id, ix.Matches.GetValueOrDefault(id)?.B)))
-            .Concat(caused).Distinct()];
+        if (e.A is Guid a && e.B is null && e.Shares.Count == 0) AddTable(ix.SideA, ix.LayersA, a, isB: false);
+        if (ix.SetsByRootCause.TryGetValue(e.Id, out var causedSets))
+        {
+            for (int i = 0; i < causedSets.Count; i++)
+            {
+                var objs = causedSets[i].Objects;
+                for (int j = 0; j < objs.Count; j++)
+                    if (seen.Add(objs[j])) result.Add(objs[j]);
+            }
+        }
+        return result;
     }
 
-    private static IEnumerable<Guid> Users(TableEvent e, ModelSnapshot m, IReadOnlyDictionary<Guid, string> paths, Guid id)
-    {
-        bool tree = e.Kind is TableEventKind.Renamed or TableEventKind.Reparented;
-        string? path = paths.GetValueOrDefault(id);
-        return m.Objects.Where(o => e.Table switch
-        {
-            TableKind.Layer => tree ? IsUnder(paths.GetValueOrDefault(o.LayerId), path) : o.LayerId == id,
-            TableKind.Block => o.BlockDefinitionId == id,
-            TableKind.Group => o.GroupIds.Contains(id),
-            TableKind.Material => Uses(m, o, o.Material, l => l.MaterialId, id),
-            TableKind.Linetype => Uses(m, o, o.Linetype, l => l.LinetypeId, id),
-            _ => false,
-        }).Select(o => o.Id);
-    }
+    internal IReadOnlyList<ObjectRecord> UsersA(TableKind table, Guid id) => index.Value.SideA.Users(table, id);
+    internal IReadOnlyList<ObjectRecord> UsersB(TableKind table, Guid id) => index.Value.SideB.Users(table, id);
 
     /// <summary>Multiplies B's lengths into A's units (1 when they agree or can't be converted).</summary>
     public double BToA => Units.MetersPer(ModelB.Info.Units) is double f && Units.MetersPer(ModelA.Info.Units) is double t ? f / t : 1;
@@ -119,12 +144,16 @@ public class DiffIndex
     /// <summary>The path itself or a sublayer of it.</summary>
     public static bool IsUnder(string? path, string? parent) =>
         path is not null && parent is not null &&
-        (string.Equals(path, parent, StringComparison.OrdinalIgnoreCase) || path.StartsWith(parent + "::", StringComparison.OrdinalIgnoreCase));
+        (string.Equals(path, parent, StringComparison.OrdinalIgnoreCase)
+         || (path.Length >= parent.Length + 2
+             && path.StartsWith(parent, StringComparison.OrdinalIgnoreCase)
+             && path[parent.Length] == ':' && path[parent.Length + 1] == ':'));
 
     /// <summary>Full layer paths from a snapshot's layer table.</summary>
     public static Dictionary<Guid, string> LayerPaths(ModelSnapshot model)
     {
-        var byId = model.Layers.GroupBy(l => l.Id).ToDictionary(g => g.Key, g => g.First());
+        var byId = new Dictionary<Guid, LayerRecord>(model.Layers.Count);
+        for (int i = 0; i < model.Layers.Count; i++) byId.TryAdd(model.Layers[i].Id, model.Layers[i]);
         var paths = new Dictionary<Guid, string>(byId.Count);
         foreach (var layer in byId.Values)
         {
@@ -138,6 +167,175 @@ public class DiffIndex
         return paths;
     }
 
+    internal sealed class LayerBucket
+    {
+        public readonly List<ObjectRecord> Objects = [];
+        public readonly List<int> Indices = [];
+    }
+
+    internal sealed class SideIndex
+    {
+        private readonly ModelSnapshot model;
+        private readonly Lazy<Dictionary<Guid, LayerRecord>> layersById;
+        private readonly Lazy<Dictionary<Guid, LayerBucket>> onLayer;
+        private readonly Lazy<Dictionary<Guid, List<ObjectRecord>>> byBlock;
+        private readonly Lazy<Dictionary<Guid, List<ObjectRecord>>> byGroup;
+        private readonly Lazy<Dictionary<Guid, List<ObjectRecord>>> byMaterial;
+        private readonly Lazy<Dictionary<Guid, List<ObjectRecord>>> byLinetype;
+
+        public SideIndex(ModelSnapshot model)
+        {
+            this.model = model;
+            layersById = new(BuildLayers, LazyThreadSafetyMode.ExecutionAndPublication);
+            onLayer = new(BuildOnLayer, LazyThreadSafetyMode.ExecutionAndPublication);
+            byBlock = new(BuildByBlock, LazyThreadSafetyMode.ExecutionAndPublication);
+            byGroup = new(BuildByGroup, LazyThreadSafetyMode.ExecutionAndPublication);
+            byMaterial = new(BuildByMaterial, LazyThreadSafetyMode.ExecutionAndPublication);
+            byLinetype = new(BuildByLinetype, LazyThreadSafetyMode.ExecutionAndPublication);
+        }
+
+        public Dictionary<Guid, LayerBucket> OnLayer => onLayer.Value;
+
+        private Dictionary<Guid, LayerRecord> BuildLayers()
+        {
+            var dict = new Dictionary<Guid, LayerRecord>(model.Layers.Count);
+            for (int i = 0; i < model.Layers.Count; i++) dict.TryAdd(model.Layers[i].Id, model.Layers[i]);
+            return dict;
+        }
+
+        private Dictionary<Guid, LayerBucket> BuildOnLayer()
+        {
+            var map = new Dictionary<Guid, LayerBucket>();
+            var objects = model.Objects;
+            for (int i = 0; i < objects.Count; i++)
+            {
+                var o = objects[i];
+                if (!map.TryGetValue(o.LayerId, out var bucket)) map[o.LayerId] = bucket = new LayerBucket();
+                bucket.Objects.Add(o);
+                bucket.Indices.Add(i);
+            }
+            return map;
+        }
+
+        private Dictionary<Guid, List<ObjectRecord>> BuildByBlock()
+        {
+            var map = new Dictionary<Guid, List<ObjectRecord>>();
+            var objects = model.Objects;
+            for (int i = 0; i < objects.Count; i++)
+                if (objects[i].BlockDefinitionId is Guid def) Add(map, def, objects[i]);
+            return map;
+        }
+
+        private Dictionary<Guid, List<ObjectRecord>> BuildByGroup()
+        {
+            var map = new Dictionary<Guid, List<ObjectRecord>>();
+            var objects = model.Objects;
+            for (int i = 0; i < objects.Count; i++)
+            {
+                var o = objects[i];
+                if (o.GroupIds.Count == 1)
+                    Add(map, o.GroupIds[0], o);
+                else if (o.GroupIds.Count > 1)
+                {
+                    HashSet<Guid>? seen = o.GroupIds.Count > 8 ? [] : null;
+                    for (int j = 0; j < o.GroupIds.Count; j++)
+                    {
+                        Guid gid = o.GroupIds[j];
+                        if (seen is not null)
+                        {
+                            if (seen.Add(gid)) Add(map, gid, o);
+                        }
+                        else
+                        {
+                            bool dup = false;
+                            for (int k = 0; k < j; k++) if (o.GroupIds[k] == gid) { dup = true; break; }
+                            if (!dup) Add(map, gid, o);
+                        }
+                    }
+                }
+            }
+            return map;
+        }
+
+        private Dictionary<Guid, List<ObjectRecord>> BuildByMaterial()
+        {
+            var map = new Dictionary<Guid, List<ObjectRecord>>();
+            var layers = layersById.Value;
+            var objects = model.Objects;
+            for (int i = 0; i < objects.Count; i++)
+            {
+                var o = objects[i];
+                if (o.Material.Source == ValueSource.ByObject) Add(map, o.Material.Value, o);
+                else if (o.Material.Source == ValueSource.ByLayer && layers.TryGetValue(o.LayerId, out var layer))
+                    Add(map, layer.MaterialId, o);
+            }
+            return map;
+        }
+
+        private Dictionary<Guid, List<ObjectRecord>> BuildByLinetype()
+        {
+            var map = new Dictionary<Guid, List<ObjectRecord>>();
+            var layers = layersById.Value;
+            var objects = model.Objects;
+            for (int i = 0; i < objects.Count; i++)
+            {
+                var o = objects[i];
+                if (o.Linetype.Source == ValueSource.ByObject) Add(map, o.Linetype.Value, o);
+                else if (o.Linetype.Source == ValueSource.ByLayer && layers.TryGetValue(o.LayerId, out var layer))
+                    Add(map, layer.LinetypeId, o);
+            }
+            return map;
+        }
+
+        private static void Add(Dictionary<Guid, List<ObjectRecord>> map, Guid key, ObjectRecord o)
+        {
+            if (!map.TryGetValue(key, out var list)) map[key] = list = [];
+            list.Add(o);
+        }
+
+        public IReadOnlyList<ObjectRecord> Users(TableKind table, Guid id) => (table switch
+        {
+            TableKind.Layer => onLayer.Value.TryGetValue(id, out var bucket) ? bucket.Objects : null,
+            TableKind.Block => byBlock.Value.GetValueOrDefault(id),
+            TableKind.Group => byGroup.Value.GetValueOrDefault(id),
+            TableKind.Material => byMaterial.Value.GetValueOrDefault(id),
+            TableKind.Linetype => byLinetype.Value.GetValueOrDefault(id),
+            _ => null,
+        }) ?? [];
+
+        /// <summary>Returns objects on <paramref name="parentPath"/> or any sublayer, preserving snapshot order.</summary>
+        public IReadOnlyList<ObjectRecord> UsersInLayerSubtree(IReadOnlyDictionary<Guid, string> paths, string? parentPath)
+        {
+            if (parentPath is null) return [];
+            LayerBucket? first = null;
+            List<LayerBucket>? many = null;
+            int total = 0;
+            var map = onLayer.Value;
+            foreach (var (lid, p) in paths)
+            {
+                if (!IsUnder(p, parentPath)) continue;
+                if (!map.TryGetValue(lid, out var bucket) || bucket.Objects.Count == 0) continue;
+                total += bucket.Objects.Count;
+                if (first is null) first = bucket;
+                else (many ??= [first]).Add(bucket);
+            }
+            if (first is null) return [];
+            if (many is null) return first.Objects;
+            var merged = new (int Order, ObjectRecord Obj)[total];
+            int k = 0;
+            for (int b = 0; b < many.Count; b++)
+            {
+                var bucket = many[b];
+                for (int j = 0; j < bucket.Objects.Count; j++)
+                    merged[k++] = (bucket.Indices[j], bucket.Objects[j]);
+            }
+            Array.Sort(merged, static (x, y) => x.Order.CompareTo(y.Order));
+            var ordered = new ObjectRecord[total];
+            for (int i = 0; i < total; i++) ordered[i] = merged[i].Obj;
+            return ordered;
+        }
+    }
+
     private sealed class Index
     {
         public readonly Dictionary<Guid, ObjectRecord> ObjectsA, ObjectsB;
@@ -145,10 +343,13 @@ public class DiffIndex
         public readonly Dictionary<Guid, Match> Matches, MatchesB;
         public readonly Dictionary<Guid, GeometryChange> Geometry;
         public readonly Dictionary<ObjectPair, List<ChangeSet>> SetsOf = [];
+        public readonly Dictionary<string, List<ChangeSet>> SetsByRootCause = new(StringComparer.Ordinal);
         public readonly List<Guid> Added = [], Removed = [];
         public readonly List<ObjectPair> Modified = [];
-        public readonly Dictionary<string, List<Guid>> ByEvent;
         public readonly HashSet<Guid> ThroughTables;
+        public readonly SideIndex SideB;
+        private readonly Lazy<SideIndex> sideA;
+        public SideIndex SideA => sideA.Value;
 
         public Index(DiffIndex run)
         {
@@ -156,11 +357,23 @@ public class DiffIndex
             ObjectsB = ById(run.ModelB.Objects);
             LayersA = LayerPaths(run.ModelA);
             LayersB = LayerPaths(run.ModelB);
-            Matches = run.Result.Matches.GroupBy(m => m.A).ToDictionary(g => g.Key, g => g.First());
-            MatchesB = run.Result.Matches.GroupBy(m => m.B).ToDictionary(g => g.Key, g => g.First());
-            Geometry = run.Result.Geometry.GroupBy(g => g.A).ToDictionary(g => g.Key, g => g.First());
+            Matches = new Dictionary<Guid, Match>(run.Result.Matches.Count);
+            MatchesB = new Dictionary<Guid, Match>(run.Result.Matches.Count);
+            foreach (var m in run.Result.Matches)
+            {
+                Matches.TryAdd(m.A, m);
+                MatchesB.TryAdd(m.B, m);
+            }
+            Geometry = new Dictionary<Guid, GeometryChange>(run.Result.Geometry.Count);
+            foreach (var g in run.Result.Geometry) Geometry.TryAdd(g.A, g);
             var seen = new HashSet<ObjectPair>();
             foreach (var set in run.Result.ChangeSets)
+            {
+                if (set.RootCauseEventId is { } cause)
+                {
+                    if (!SetsByRootCause.TryGetValue(cause, out var list)) SetsByRootCause[cause] = list = [];
+                    list.Add(set);
+                }
                 foreach (var pair in set.Objects)
                 {
                     if (!SetsOf.TryGetValue(pair, out var sets)) SetsOf[pair] = sets = [];
@@ -170,59 +383,71 @@ public class DiffIndex
                     // A fuzzy pairing on its own is review, not a change.
                     else if (set.Kind == ChangeKind.Modified && !Describe.IsPairing(set) && seen.Add(pair)) Modified.Add(pair);
                 }
-            ByEvent = Painted(run.Result, run.ModelB, LayersB);
-            ThroughTables = [.. ByEvent.Values.SelectMany(v => v)];
+            }
+            SideB = new SideIndex(run.ModelB);
+            sideA = new Lazy<SideIndex>(() => new SideIndex(run.ModelA));
+            ThroughTables = Painted(run.Result, SideB, LayersB);
         }
 
-        private static Dictionary<Guid, ObjectRecord> ById(IReadOnlyList<ObjectRecord> objects) =>
-            objects.GroupBy(o => o.Id).ToDictionary(g => g.Key, g => g.First());
-
-        /// <summary>The B objects each table event changed through the table entry they use, by event id.</summary>
-        private static Dictionary<string, List<Guid>> Painted(DiffResult r, ModelSnapshot b, Dictionary<Guid, string> paths)
+        private static Dictionary<Guid, ObjectRecord> ById(IReadOnlyList<ObjectRecord> objects)
         {
-            var onLayer = b.Objects.ToLookup(o => o.LayerId);
-            var result = new Dictionary<string, List<Guid>>();
+            var dict = new Dictionary<Guid, ObjectRecord>(objects.Count);
+            for (int i = 0; i < objects.Count; i++) dict.TryAdd(objects[i].Id, objects[i]);
+            return dict;
+        }
+
+        /// <summary>The B objects each table event changed through the table entry they use.</summary>
+        private static HashSet<Guid> Painted(DiffResult r, SideIndex sideB, Dictionary<Guid, string> paths)
+        {
+            if (r.TableEvents.Count == 0) return [];
+            var through = new HashSet<Guid>();
+            void Paint(IReadOnlyList<ObjectRecord> objects)
+            {
+                for (int i = 0; i < objects.Count; i++) through.Add(objects[i].Id);
+            }
             foreach (var e in r.TableEvents)
             {
-                var seen = new HashSet<Guid>();
-                var list = result[e.Id] = [];
-                void Paint(IEnumerable<ObjectRecord> objects) { foreach (var o in objects) if (seen.Add(o.Id)) list.Add(o.Id); }
                 if (e.Table == TableKind.Layer)
                 {
                     if (e.Kind == TableEventKind.Split)
-                        foreach (var share in e.Shares) Paint(onLayer[share.B]);
+                        foreach (var share in e.Shares)
+                            if (sideB.OnLayer.TryGetValue(share.B, out var shareBucket)) Paint(shareBucket.Objects);
                     if (e.B is not Guid lb) continue;
                     switch (e.Kind)
                     {
                         case TableEventKind.Renamed or TableEventKind.Reparented:
                             string? path = paths.GetValueOrDefault(lb);
                             foreach (var (id, p) in paths)
-                                if (IsUnder(p, path)) Paint(onLayer[id]);
+                                if (IsUnder(p, path) && sideB.OnLayer.TryGetValue(id, out var subBucket)) Paint(subBucket.Objects);
                             break;
                         case TableEventKind.PropertyChanged:
-                            Paint(onLayer[lb].Where(o => e.Property switch
+                            if (sideB.OnLayer.TryGetValue(lb, out var layerBucket))
                             {
-                                PropertyKind.Color => o.Color.Source == ValueSource.ByLayer,
-                                PropertyKind.Material => o.Material.Source == ValueSource.ByLayer,
-                                PropertyKind.Linetype => o.Linetype.Source == ValueSource.ByLayer,
-                                PropertyKind.PrintWidth => o.PrintWidth.Source == ValueSource.ByLayer,
-                                _ => true,
-                            }));
+                                var layerObjs = layerBucket.Objects;
+                                for (int i = 0; i < layerObjs.Count; i++)
+                                {
+                                    var o = layerObjs[i];
+                                    bool match = e.Property switch
+                                    {
+                                        PropertyKind.Color => o.Color.Source == ValueSource.ByLayer,
+                                        PropertyKind.Material => o.Material.Source == ValueSource.ByLayer,
+                                        PropertyKind.Linetype => o.Linetype.Source == ValueSource.ByLayer,
+                                        PropertyKind.PrintWidth => o.PrintWidth.Source == ValueSource.ByLayer,
+                                        _ => true,
+                                    };
+                                    if (match) through.Add(o.Id);
+                                }
+                            }
                             break;
                     }
                 }
                 else if (e.B is Guid id && e.Kind is TableEventKind.Renamed or TableEventKind.PropertyChanged)
                 {
-                    Paint(e.Table switch
-                    {
-                        TableKind.Block => b.Objects.Where(o => o.BlockDefinitionId == id),
-                        TableKind.Material => b.Objects.Where(o => Uses(b, o, o.Material, l => l.MaterialId, id)),
-                        TableKind.Linetype => b.Objects.Where(o => Uses(b, o, o.Linetype, l => l.LinetypeId, id)),
-                        _ => [],
-                    });
+                    if (e.Table is TableKind.Block or TableKind.Material or TableKind.Linetype)
+                        Paint(sideB.Users(e.Table, id));
                 }
             }
-            return result;
+            return through;
         }
     }
 }

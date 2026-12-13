@@ -55,9 +55,18 @@ public static class Gate
     public static bool Touches(DiffIndex run, TableEvent e, LayerPatterns glob)
     {
         if (glob.MatchesAll) return true;
-        var (a, b) = (run.ModelA, run.ModelB);
-        bool OnA(Func<ObjectRecord, bool> uses) => a.Objects.Any(o => uses(o) && glob.Matches(run.LayerPathsA.GetValueOrDefault(o.LayerId)));
-        bool OnB(Func<ObjectRecord, bool> uses) => b.Objects.Any(o => uses(o) && glob.Matches(run.LayerPathsB.GetValueOrDefault(o.LayerId)));
+        bool OnA(IReadOnlyList<ObjectRecord> objs)
+        {
+            for (int i = 0; i < objs.Count; i++)
+                if (glob.Matches(run.LayerPathsA.GetValueOrDefault(objs[i].LayerId))) return true;
+            return false;
+        }
+        bool OnB(IReadOnlyList<ObjectRecord> objs)
+        {
+            for (int i = 0; i < objs.Count; i++)
+                if (glob.Matches(run.LayerPathsB.GetValueOrDefault(objs[i].LayerId))) return true;
+            return false;
+        }
         Guid? ea = e.A, eb = e.B;
         switch (e.Table)
         {
@@ -70,15 +79,10 @@ public static class Gate
                         || run.LayerPathsB.Values.Any(p => DiffIndex.IsUnder(p, pathB) && glob.Matches(p));
                 return glob.Matches(e.Label) || glob.Matches(pathA) || glob.Matches(pathB) || e.Shares.Any(s => glob.Matches(s.Label));
             case TableKind.Block:
-                return OnA(o => ea is not null && o.BlockDefinitionId == ea) || OnB(o => eb is not null && o.BlockDefinitionId == eb);
             case TableKind.Group:
-                return OnA(o => ea is Guid ga && o.GroupIds.Contains(ga)) || OnB(o => eb is Guid gb && o.GroupIds.Contains(gb));
             case TableKind.Material:
-                return OnA(o => ea is Guid ma && DiffIndex.Uses(a, o, o.Material, l => l.MaterialId, ma))
-                    || OnB(o => eb is Guid mb && DiffIndex.Uses(b, o, o.Material, l => l.MaterialId, mb));
             case TableKind.Linetype:
-                return OnA(o => ea is Guid ta && DiffIndex.Uses(a, o, o.Linetype, l => l.LinetypeId, ta))
-                    || OnB(o => eb is Guid tb && DiffIndex.Uses(b, o, o.Linetype, l => l.LinetypeId, tb));
+                return (ea is Guid ga && OnA(run.UsersA(e.Table, ga))) || (eb is Guid gb && OnB(run.UsersB(e.Table, gb)));
             default:
                 return true;
         }

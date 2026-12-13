@@ -31,13 +31,19 @@ public sealed class PanelState
     private readonly HashSet<RowFilter> hidden = [];
     private readonly HashSet<string> collapsed = new(StringComparer.Ordinal);
     private readonly HashSet<string> expanded = new(StringComparer.Ordinal);
-    // The rows of the current grouping, each top-level row followed by its children, with their keys and parents.
+    // The rows of the current grouping, each top-level row followed by its children, with lazy key and row indices.
     private ReviewRow[] rows = [];
-    private string[] keys = [];
-    private Dictionary<string, int> index = new(StringComparer.Ordinal);
-    private Dictionary<ReviewRow, int> rowIndex = new(ReferenceEqualityComparer.Instance);
-    private Dictionary<ReviewRow, ReviewRow> parents = new(ReferenceEqualityComparer.Instance);
+    private string[]? keys;
+    private Dictionary<string, int>? index;
+    private Dictionary<ReviewRow, int>? rowIndex;
+    private Dictionary<ReviewRow, ReviewRow>? parents;
+    private readonly int[] filterCounts = new int[Enum.GetValues<RowFilter>().Length];
     private string? focus;
+    private ReviewRow? focusedRow;
+    private int shownRev = -1, drawnRev = -1, changesRev = -1;
+    private List<ReviewRow>? shownCache, drawnCache;
+    private Dictionary<ReviewRow, int>? shownPos;
+    private (IReadOnlyList<ChangeSet> Sets, IReadOnlyList<TableEvent> Events) changesCache;
 
     /// <summary>The review the rows come from; null before the first <see cref="Attach"/> and after <see cref="Detach"/>.</summary>
     public Review? Review { get; private set; }
@@ -49,6 +55,7 @@ public sealed class PanelState
         {
             if (tab == value) return;
             tab = value;
+            StructureRevision++;
             Revision++;
         }
     }
@@ -66,22 +73,32 @@ public sealed class PanelState
         {
             if (grouping == value) return;
             var focused = Focused;
+            if (focused is not null && focus is null) focus = KeyOf(focused);
             grouping = value;
+            StructureRevision++;
             Revision++;
             Index();
             // An Objects row the other grouping hasn't maps to the first row there that holds its first object (review
             // round 1, item 6); a Model row is in both, so it keeps its key.
-            if (focused is not null && focus is null) focus = MapTo(focused);
+            if (focused is not null && focusedRow is null)
+            {
+                int at = MapToIndex(focused);
+                if (at >= 0)
+                {
+                    focusedRow = rows[at];
+                    focus = null;
+                }
+            }
         }
     }
 
     /// <summary>
-    /// The key of the first row of the current grouping (children included) that holds <paramref name="row"/>'s first object
-    /// pair, preferring its sub-group (Attributes and Attributes only count as one); null when none does.
+    /// The index of the first row of the current grouping (children included) that holds <paramref name="row"/>'s first object
+    /// pair, preferring its sub-group (Attributes and Attributes only count as one); -1 when none does.
     /// </summary>
-    private string? MapTo(ReviewRow row)
+    private int MapToIndex(ReviewRow row)
     {
-        if (row.Objects.Count == 0) return null;
+        if (row.Objects.Count == 0) return -1;
         // Its first object that shows, if any does: the focus stays on what is drawn and output.
         var shownPairs = ShownObjects(row);
         var pair = shownPairs.Count > 0 ? shownPairs[0] : row.Objects[0];
@@ -91,8 +108,7 @@ public sealed class PanelState
         // A row that shows the object first (review round 4, item 3), then the sub-group: the focus stays on what is drawn.
         var shownHolders = holders.Where(i => ShownObjects(rows[i]).Contains(pair)).ToList();
         var pool = shownHolders.Count > 0 ? shownHolders : holders;
-        int at = pool.Where(i => Same(rows[i].Group) == Same(row.Group)).DefaultIfEmpty(pool.Count > 0 ? pool[0] : -1).First();
-        return at >= 0 ? keys[at] : null;
+        return pool.Where(i => Same(rows[i].Group) == Same(row.Group)).DefaultIfEmpty(pool.Count > 0 ? pool[0] : -1).First();
     }
 
     private ObjectGrouping grouping;
@@ -117,14 +133,28 @@ public sealed class PanelState
     /// </summary>
     public int Revision { get; private set; }
 
+    /// <summary>Counts changes to the list's structure (review, chips, tab, grouping, collapse, expansion), never focus/isolation.</summary>
+    public int StructureRevision { get; private set; }
+
+    /// <summary>Counts changes to which rows/sets pass the filter chips (review, chips), never collapse/focus/isolation.</summary>
+    public int FilterRevision { get; private set; }
+
     /// <summary>Shows <paramref name="review"/>, keeping the focus and the isolation when their rows are still there.</summary>
     public void Attach(Review review)
     {
         var before = Focused;
         bool child = before is not null && ParentOf(before) is not null;
+        if (before is not null && focus is null) focus = KeyOf(before);
         Review = review;
         shownMemo.Clear();
         shownMemo.EnsureCapacity(review.Rows.Count);
+        shownCache = null;
+        shownPos = null;
+        drawnCache = null;
+        changesCache = default;
+        changesRev = -1;
+        FilterRevision++;
+        StructureRevision++;
         Revision++;
         Index();
         // A user-text child is split by whether it needs a look, so a new Scope can move its objects between children of
@@ -132,48 +162,116 @@ public sealed class PanelState
         // child's key still exists (review rounds 2 and 3).
         if (child && before!.Sets.Count > 0 && before.Sets[0].Change is { Property: PropertyKind.UserText } change)
         {
-            var same = Enumerable.Range(0, rows.Length).Where(i => parents.ContainsKey(rows[i]) && rows[i].Sets.Any(s => s.Change == change)).ToList();
+            var same = Enumerable.Range(0, rows.Length).Where(i => parents is not null && parents.ContainsKey(rows[i]) && rows[i].Sets.Any(s => s.Change == change)).ToList();
             int at = same.Where(i => before.Objects.Count > 0 && rows[i].Objects.Contains(before.Objects[0])).DefaultIfEmpty(same.Count > 0 ? same[0] : -1).First();
-            if (at >= 0) focus = keys[at];
+            if (at >= 0)
+            {
+                focusedRow = rows[at];
+                focus = keys is not null ? keys[at] : null;
+            }
         }
     }
 
     private void Index()
     {
-        var list = new List<ReviewRow>();
-        parents = new(ReferenceEqualityComparer.Instance);
-        foreach (var row in Review?.RowsOf(grouping) ?? [])
+        Array.Clear(filterCounts);
+        var topRows = Review?.RowsOf(grouping) ?? [];
+        bool hasChildren = false;
+        int totalCount = topRows.Count;
+        for (int r = 0; r < topRows.Count; r++)
         {
-            list.Add(row);
-            foreach (var child in row.Children)
+            var row = topRows[r];
+            if (row.NeedsLook) filterCounts[(int)RowFilter.NeedsLook]++;
+            var kind = KindOf(row);
+            if (kind != RowFilter.NeedsLook) filterCounts[(int)kind]++;
+            int cCount = row.Children.Count;
+            if (cCount > 0)
             {
-                list.Add(child);
-                parents[child] = row;
+                hasChildren = true;
+                totalCount += cCount;
             }
         }
-        rows = [.. list];
-        keys = new string[rows.Length];
-        index = new Dictionary<string, int>(rows.Length, StringComparer.Ordinal);
-        rowIndex = new Dictionary<ReviewRow, int>(rows.Length, ReferenceEqualityComparer.Instance);
+        rows = totalCount == 0 ? [] : new ReviewRow[totalCount];
+        if (!hasChildren)
+        {
+            parents = null;
+            for (int r = 0; r < topRows.Count; r++) rows[r] = topRows[r];
+        }
+        else
+        {
+            parents = new(ReferenceEqualityComparer.Instance);
+            int k = 0;
+            for (int r = 0; r < topRows.Count; r++)
+            {
+                var row = topRows[r];
+                rows[k++] = row;
+                var children = row.Children;
+                for (int c = 0; c < children.Count; c++)
+                {
+                    var child = children[c];
+                    rows[k++] = child;
+                    parents[child] = row;
+                }
+            }
+        }
+        rowIndex = null;
+        keys = null;
+        index = null;
+        if (Review is null)
+        {
+            focusedRow = null;
+            return;
+        }
+        if (focus is not null)
+        {
+            EnsureKeyIndex();
+            if (index!.TryGetValue(focus, out int fi)) focusedRow = rows[fi];
+            else { focus = null; focusedRow = null; }
+        }
+        else focusedRow = null;
+    }
+
+    private void EnsureRowIndex()
+    {
+        if (rowIndex is not null) return;
+        var map = new Dictionary<ReviewRow, int>(rows.Length, ReferenceEqualityComparer.Instance);
+        for (int i = 0; i < rows.Length; i++) map[rows[i]] = i;
+        rowIndex = map;
+    }
+
+    private void EnsureKeyIndex()
+    {
+        if (keys is not null && index is not null) return;
+        var arr = new string[rows.Length];
+        var map = new Dictionary<string, int>(rows.Length, StringComparer.Ordinal);
+        System.IO.Hashing.XxHash64? hasher = null;
         for (int i = 0; i < rows.Length; i++)
         {
-            string key = Identity(rows[i]);
+            string key = Identity(rows[i], ref hasher);
             // Two rows never share an identity in practice; if they do, the row id keeps them apart.
-            if (index.ContainsKey(key)) key += "#" + rows[i].Id;
-            keys[i] = key;
-            index[key] = i;
-            rowIndex[rows[i]] = i;
+            if (map.ContainsKey(key)) key += "#" + rows[i].Id;
+            arr[i] = key;
+            map[key] = i;
         }
-        if (Review is null) return;
-        if (focus is not null && !index.ContainsKey(focus)) focus = null;
+        keys = arr;
+        index = map;
     }
 
     /// <summary>Forgets the review (A went empty), keeping the chips, the tab and the focus for when it comes back.</summary>
     public void Detach()
     {
         if (Review is null) return;
+        if (focusedRow is not null && focus is null) focus = KeyOf(focusedRow);
+        focusedRow = null;
         Review = null;
         shownMemo.Clear();
+        shownCache = null;
+        shownPos = null;
+        drawnCache = null;
+        changesCache = default;
+        changesRev = -1;
+        FilterRevision++;
+        StructureRevision++;
         Revision++;
         Index();
     }
@@ -187,26 +285,61 @@ public sealed class PanelState
     {
         if (row.Key is { } key) return key;
         if (row.Event is { } e) return e.Id;
-        var s = row.Set;
-        var parts = new List<string?> { s?.Kind.ToString(), s?.Change?.Property.ToString(), s?.Change?.Key, row.Objects.Count.ToString(System.Globalization.CultureInfo.InvariantCulture) };
-        foreach (var p in row.Objects) parts.AddRange([p.A?.ToString("N"), p.B?.ToString("N")]);
-        return StableId.From("row", [.. parts]);
+        return ComputeIdentity(row, new System.IO.Hashing.XxHash64());
     }
 
-    /// <summary>A row's position in the current grouping's rows; -1 for a row of another review or grouping.</summary>
-    private int IndexOf(ReviewRow row) => rowIndex.TryGetValue(row, out int i) ? i : -1;
-
-    private static int IndexByReference(IReadOnlyList<ReviewRow> rows, ReviewRow row)
+    private static string Identity(ReviewRow row, ref System.IO.Hashing.XxHash64? hash)
     {
-        for (int i = 0; i < rows.Count; i++) if (ReferenceEquals(rows[i], row)) return i;
-        return -1;
+        if (row.Key is { } key) return key;
+        if (row.Event is { } e) return e.Id;
+        if (hash is null) hash = new System.IO.Hashing.XxHash64();
+        else hash.Reset();
+        return ComputeIdentity(row, hash);
+    }
+
+    private static string ComputeIdentity(ReviewRow row, System.IO.Hashing.XxHash64 hash)
+    {
+        var s = row.Set;
+        StableId.AppendPart(hash, s?.Kind.ToString());
+        StableId.AppendPart(hash, s?.Change?.Property.ToString());
+        StableId.AppendPart(hash, s?.Change?.Key);
+        Span<char> countChars = stackalloc char[16];
+        row.Objects.Count.TryFormat(countChars, out int countLen, provider: System.Globalization.CultureInfo.InvariantCulture);
+        Span<byte> countBytes = stackalloc byte[20];
+        System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(countBytes, countLen);
+        for (int i = 0; i < countLen; i++) countBytes[4 + i] = (byte)countChars[i];
+        hash.Append(countBytes[..(4 + countLen)]);
+        for (int i = 0; i < row.Objects.Count; i++)
+        {
+            var p = row.Objects[i];
+            StableId.AppendGuidN(hash, p.A);
+            StableId.AppendGuidN(hash, p.B);
+        }
+        return StableId.Finish("row", hash);
+    }
+
+    /// <summary>True when <paramref name="row"/> belongs to the current review and grouping.</summary>
+    public bool Contains(ReviewRow row) => IndexOf(row) >= 0;
+
+    /// <summary>A row's position in the current grouping's rows; -1 for a row of another review or grouping.</summary>
+    private int IndexOf(ReviewRow row)
+    {
+        if (rows.Length == 0) return -1;
+        EnsureRowIndex();
+        return rowIndex!.TryGetValue(row, out int i) ? i : -1;
     }
 
     /// <summary>The key a row is focused by.</summary>
-    public string? KeyOf(ReviewRow row) => IndexOf(row) is int i and >= 0 ? keys[i] : null;
+    public string? KeyOf(ReviewRow row)
+    {
+        int i = IndexOf(row);
+        if (i < 0) return null;
+        EnsureKeyIndex();
+        return keys![i];
+    }
 
     /// <summary>The row a child row is under; null for a top-level row.</summary>
-    public ReviewRow? ParentOf(ReviewRow row) => parents.GetValueOrDefault(row);
+    public ReviewRow? ParentOf(ReviewRow row) => parents is not null && parents.TryGetValue(row, out var p) ? p : null;
 
     /// <summary>The top-level rows of the current grouping.</summary>
     public int Total => Review?.RowsOf(grouping).Count ?? 0;
@@ -215,7 +348,7 @@ public sealed class PanelState
     public IReadOnlyCollection<RowFilter> Hidden => hidden;
 
     /// <summary>The focused row's key, for the .gh file.</summary>
-    public string? FocusKey => focus;
+    public string? FocusKey => focus ??= (focusedRow is not null ? KeyOf(focusedRow) : null);
 
     /// <summary>
     /// Restores saved state, replacing whatever was there; the next <see cref="Attach"/> drops a focus that no longer
@@ -227,13 +360,21 @@ public sealed class PanelState
         hidden.Clear();
         hidden.UnionWith(savedHidden);
         shownMemo.Clear();
+        shownCache = null;
+        shownPos = null;
+        drawnCache = null;
+        changesCache = default;
+        changesRev = -1;
         Tab = savedTab;
         grouping = savedGrouping;
         showUnchanged = savedUnchanged;
         focus = string.IsNullOrEmpty(focusKey) ? null : focusKey;
+        focusedRow = null;
         Isolating = false;
         collapsed.Clear();
         expanded.Clear();
+        FilterRevision++;
+        StructureRevision++;
         Revision++;
         Index();
     }
@@ -251,7 +392,7 @@ public sealed class PanelState
     });
 
     /// <summary>The top-level rows each chip counts, in the current grouping: every row of that kind, or every row that needs a look.</summary>
-    public int Count(RowFilter filter) => Review?.RowsOf(grouping).Count(r => Is(r, filter)) ?? 0;
+    public int Count(RowFilter filter) => filterCounts[(int)filter];
 
     private static bool Is(ReviewRow row, RowFilter filter) => filter == RowFilter.NeedsLook ? row.NeedsLook : KindOf(row) == filter;
 
@@ -261,6 +402,8 @@ public sealed class PanelState
     {
         if (!hidden.Remove(filter)) hidden.Add(filter);
         shownMemo.Clear();
+        FilterRevision++;
+        StructureRevision++;
         Revision++;
     }
 
@@ -343,8 +486,27 @@ public sealed class PanelState
     /// What a diff's Changes output passes on: the change sets and table events the chips let through, from the rows by
     /// change, whatever the grouping and the collapsed sections.
     /// </summary>
-    public (IReadOnlyList<ChangeSet> Sets, IReadOnlyList<TableEvent> Events) Changes => Review is not { } r ? ([], [])
-        : ([.. r.Rows.SelectMany(x => x.Sets.Where(s => Passes(x, s)))], [.. r.Rows.SelectMany(x => x.Events.Where(Passes))]);
+    public (IReadOnlyList<ChangeSet> Sets, IReadOnlyList<TableEvent> Events) Changes
+    {
+        get
+        {
+            if (Review is not { } r) return ([], []);
+            if (changesRev == FilterRevision) return changesCache;
+            var all = r.Rows;
+            var sets = new List<ChangeSet>();
+            var events = new List<TableEvent>();
+            for (int i = 0; i < all.Count; i++)
+            {
+                var x = all[i];
+                for (int j = 0; j < x.Sets.Count; j++)
+                    if (Passes(x, x.Sets[j])) sets.Add(x.Sets[j]);
+                for (int j = 0; j < x.Events.Count; j++)
+                    if (Passes(x.Events[j])) events.Add(x.Events[j]);
+            }
+            changesRev = FilterRevision;
+            return changesCache = (sets, events);
+        }
+    }
 
     // ---- Collapsed sections and sub-groups, expanded rows. ----
 
@@ -360,16 +522,18 @@ public sealed class PanelState
     public void ToggleCollapsed(string key)
     {
         if (!collapsed.Remove(key)) collapsed.Add(key);
+        StructureRevision++;
         Revision++;
     }
 
     /// <summary>A row with children shows them.</summary>
-    public bool IsExpanded(ReviewRow row) => KeyOf(row) is { } key && expanded.Contains(key);
+    public bool IsExpanded(ReviewRow row) => expanded.Count > 0 && KeyOf(row) is { } key && expanded.Contains(key);
 
     public void ToggleExpanded(ReviewRow row)
     {
         if (row.Children.Count == 0 || KeyOf(row) is not { } key) return;
         if (!expanded.Remove(key)) expanded.Add(key);
+        StructureRevision++;
         Revision++;
     }
 
@@ -381,18 +545,31 @@ public sealed class PanelState
     {
         get
         {
-            var shown = new List<ReviewRow>();
-            if (Review is not { } review) return shown;
-            foreach (var g in review.GroupsOf(grouping))
+            if (Review is not { } review) return [];
+            if (shownCache is not null && shownRev == StructureRevision) return shownCache;
+            var shown = new List<ReviewRow>(Total);
+            var groups = review.GroupsOf(grouping);
+            for (int gi = 0; gi < groups.Count; gi++)
             {
+                var g = groups[gi];
                 if (collapsed.Contains(KeyOf(g.Section)) || collapsed.Contains(KeyOf(g))) continue;
-                foreach (var row in g.Rows.Where(IsVisible))
+                var grows = g.Rows;
+                for (int ri = 0; ri < grows.Count; ri++)
                 {
+                    var row = grows[ri];
+                    if (!IsVisible(row)) continue;
                     shown.Add(row);
-                    if (IsExpanded(row)) shown.AddRange(row.Children.Where(IsVisible));
+                    if (row.Children.Count > 0 && IsExpanded(row))
+                    {
+                        var children = row.Children;
+                        for (int ci = 0; ci < children.Count; ci++)
+                            if (IsVisible(children[ci])) shown.Add(children[ci]);
+                    }
                 }
             }
-            return shown;
+            shownPos = null;
+            shownRev = StructureRevision;
+            return shownCache = shown;
         }
     }
 
@@ -404,14 +581,20 @@ public sealed class PanelState
     {
         get
         {
+            if (Review is not { } review) return [];
+            if (drawnCache is not null && drawnRev == StructureRevision) return drawnCache;
             var drawn = new List<ReviewRow>(Total);
-            if (Review is not { } review) return drawn;
-            foreach (var g in review.GroupsOf(grouping))
+            var groups = review.GroupsOf(grouping);
+            for (int gi = 0; gi < groups.Count; gi++)
             {
+                var g = groups[gi];
                 if (collapsed.Contains(KeyOf(g.Section)) || collapsed.Contains(KeyOf(g))) continue;
-                for (int i = 0; i < g.Rows.Count; i++) if (IsVisible(g.Rows[i])) drawn.Add(g.Rows[i]);
+                var grows = g.Rows;
+                for (int ri = 0; ri < grows.Count; ri++)
+                    if (IsVisible(grows[ri])) drawn.Add(grows[ri]);
             }
-            return drawn;
+            drawnRev = StructureRevision;
+            return drawnCache = drawn;
         }
     }
 
@@ -427,11 +610,20 @@ public sealed class PanelState
     // ---- Focus and isolation. ----
 
     /// <summary>The focused row, if it is still in the review. It may be hidden by a chip or a collapse: it stays focused.</summary>
-    public ReviewRow? Focused => focus is not null && index.TryGetValue(focus, out int i) && Review is not null ? rows[i] : null;
+    public ReviewRow? Focused => Review is not null ? focusedRow : null;
 
     public void Focus(ReviewRow? row)
     {
-        focus = row is null ? null : KeyOf(row);
+        if (row is null || IndexOf(row) < 0)
+        {
+            focusedRow = null;
+            focus = null;
+        }
+        else
+        {
+            focusedRow = row;
+            focus = null;
+        }
         Revision++;
     }
 
@@ -458,7 +650,9 @@ public sealed class PanelState
         else if (!IsDrawn(row)) return false;
         else
         {
-            focus = KeyOf(row);
+            if (IndexOf(row) >= 0) focusedRow = row;
+            else focusedRow = null;
+            focus = null;
             Isolating = true;
         }
         Revision++;
@@ -478,7 +672,12 @@ public sealed class PanelState
         if (Focused is not { } current) next = delta > 0 ? shown[0] : shown[^1];
         else
         {
-            int at = IndexByReference(shown, current);
+            if (shownPos is null)
+            {
+                shownPos = new Dictionary<ReviewRow, int>(shown.Count, ReferenceEqualityComparer.Instance);
+                for (int i = 0; i < shown.Count; i++) shownPos.TryAdd(shown[i], i);
+            }
+            int at = shownPos.TryGetValue(current, out int pos) ? pos : -1;
             if (at >= 0) next = shown[Math.Clamp(at + Math.Sign(delta), 0, shown.Count - 1)];
             else
             {

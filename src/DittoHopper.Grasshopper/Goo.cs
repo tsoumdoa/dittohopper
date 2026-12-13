@@ -224,6 +224,42 @@ internal static class Geometry
         return GH_Convert.ToGeometricGoo(copy);
     }
 
+    /// <summary>
+    /// Like <see cref="ToGoo"/>, but takes ownership of an already-duplicated <paramref name="owned"/> geometry
+    /// so non-Extrusion objects are not duplicated a second time.
+    /// </summary>
+    public static IGH_GeometricGoo? ToGooOwned(GeometryBase? owned, double scale = 1)
+    {
+        if (owned is null) return null;
+        GeometryBase? copy = null;
+        try
+        {
+            switch (owned)
+            {
+                case InstanceReferenceGeometry i:
+                    copy = new global::Rhino.Geometry.Point(InsertionPoint(i));
+                    break;
+                case Extrusion e:
+                    copy = e.ToBrep(true);
+                    break;
+                default:
+                    copy = owned;
+                    owned = null;
+                    break;
+            }
+            if (copy is null) return null;
+            if (scale != 1) copy.Transform(Transform.Scale(Point3d.Origin, scale));
+            var goo = GH_Convert.ToGeometricGoo(copy);
+            if (goo is not null) copy = null;
+            return goo;
+        }
+        finally
+        {
+            owned?.Dispose();
+            copy?.Dispose();
+        }
+    }
+
     public static Point3d InsertionPoint(InstanceReferenceGeometry i)
     {
         var p = Point3d.Origin;

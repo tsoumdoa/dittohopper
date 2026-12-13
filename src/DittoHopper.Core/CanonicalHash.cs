@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Buffers.Binary;
 using System.IO.Hashing;
 using System.Text;
@@ -70,15 +71,58 @@ internal static class StableId
     public static string From(string prefix, params string?[] parts)
     {
         var hash = new XxHash64();
-        Span<byte> length = stackalloc byte[4];
-        foreach (string? part in parts)
-        {
-            // Length-prefixed, with -1 for null, so no two part lists encode the same bytes.
-            byte[] bytes = part is null ? [] : Encoding.UTF8.GetBytes(part);
-            BinaryPrimitives.WriteInt32LittleEndian(length, part is null ? -1 : bytes.Length);
-            hash.Append(length);
-            hash.Append(bytes);
-        }
-        return prefix + "-" + hash.GetCurrentHashAsUInt64().ToString("x16");
+        foreach (string? part in parts) AppendPart(hash, part);
+        return Finish(prefix, hash);
     }
+
+    public static void AppendPart(XxHash64 hash, string? part)
+    {
+        if (part is null)
+        {
+            Span<byte> len = stackalloc byte[4];
+            BinaryPrimitives.WriteInt32LittleEndian(len, -1);
+            hash.Append(len);
+            return;
+        }
+        int maxBytes = Encoding.UTF8.GetMaxByteCount(part.Length);
+        if (maxBytes <= 252)
+        {
+            Span<byte> buf = stackalloc byte[256];
+            int written = Encoding.UTF8.GetBytes(part, buf[4..]);
+            BinaryPrimitives.WriteInt32LittleEndian(buf, written);
+            hash.Append(buf[..(4 + written)]);
+            return;
+        }
+        byte[] rented = ArrayPool<byte>.Shared.Rent(4 + maxBytes);
+        try
+        {
+            int written = Encoding.UTF8.GetBytes(part, rented.AsSpan(4));
+            BinaryPrimitives.WriteInt32LittleEndian(rented, written);
+            hash.Append(rented.AsSpan(0, 4 + written));
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(rented);
+        }
+    }
+
+    public static void AppendGuidN(XxHash64 hash, Guid? id)
+    {
+        if (id is not { } g)
+        {
+            Span<byte> len = stackalloc byte[4];
+            BinaryPrimitives.WriteInt32LittleEndian(len, -1);
+            hash.Append(len);
+            return;
+        }
+        Span<char> chars = stackalloc char[32];
+        g.TryFormat(chars, out _, "N");
+        Span<byte> buf = stackalloc byte[36];
+        BinaryPrimitives.WriteInt32LittleEndian(buf, 32);
+        for (int i = 0; i < 32; i++) buf[4 + i] = (byte)chars[i];
+        hash.Append(buf);
+    }
+
+    public static string Finish(string prefix, XxHash64 hash) =>
+        prefix + "-" + hash.GetCurrentHashAsUInt64().ToString("x16");
 }

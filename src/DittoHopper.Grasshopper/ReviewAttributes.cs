@@ -183,6 +183,7 @@ public sealed class ReviewAttributes(GH_Component owner) : GH_ComponentAttribute
     internal void Disarm()
     {
         armed = false;
+        Panel.ReleaseCache();
         if (keyCanvas is null) return;
         keyCanvas.KeyDown -= OnKeyDown;
         keyCanvas.MouseDown -= OnCanvasMouseDown;
@@ -502,7 +503,7 @@ public sealed class ReviewAttributes(GH_Component owner) : GH_ComponentAttribute
         // From the focus as it was when the gesture began (review round 4, item 4), since its first press already moved
         // it: a double-click on the row that was focused and isolated exits; on any other row it isolates that row.
         // Only the left button's double-click: WinForms also raises one for a right press and release in time (round 9).
-        if (e.Button == MouseButtons.Left && gesture is { Second: true } g && ReferenceEquals(sender, g.Canvas) && Host.View.State.KeyOf(g.Row) is not null)
+        if (e.Button == MouseButtons.Left && gesture is { Second: true } g && ReferenceEquals(sender, g.Canvas) && Host.View.State.Contains(g.Row))
         {
             gesture = null;
             Host.Isolate(g.WasIsolated ? null : g.Row);
@@ -521,7 +522,7 @@ public sealed class ReviewAttributes(GH_Component owner) : GH_ComponentAttribute
             case Drag.Resize:
                 Host.PanelSize = new SizeF(sizeFrom.Width + e.CanvasX - dragFrom.X, sizeFrom.Height + e.CanvasY - dragFrom.Y);
                 ExpireLayout();
-                sender.Refresh();
+                sender.Invalidate();
                 return GH_ObjectResponse.Handled;
             case Drag.Thumb:
                 float track = Panel.TrackArea.Height - Panel.ThumbArea.Height;

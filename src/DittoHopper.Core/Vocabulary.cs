@@ -45,6 +45,26 @@ public static class Vocabulary
             .Select(p => p.Name)];
     }
 
+    internal static IReadOnlyList<string> UnchangedIntersection(PropertyToggles toggles, bool anyInstance, bool anyNonInstance, uint changedMask)
+    {
+        if (!anyInstance && !anyNonInstance) return [];
+        var list = new List<string>(Properties.Length);
+        for (int i = 0; i < Properties.Length; i++)
+        {
+            var p = Properties[i];
+            if (!p.OnObjects || !p.Get(toggles)) continue;
+            if (p.Name == "block" && (!anyInstance || anyNonInstance)) continue;
+            if (p.Name == "shape" && anyInstance) continue;
+            bool hit = false;
+            for (int j = 0; j < p.Kinds.Length; j++)
+            {
+                if ((changedMask & (1u << (int)p.Kinds[j])) != 0) { hit = true; break; }
+            }
+            if (!hit) list.Add(p.Name);
+        }
+        return list;
+    }
+
     /// <summary>Lower case, without spaces, hyphens or underscores, so "User Text", "user-text" and "usertext" agree.</summary>
     public static string Normalize(string s) =>
         new([.. s.Trim().ToLower(CultureInfo.InvariantCulture).Where(c => c is not (' ' or '-' or '_'))]);
