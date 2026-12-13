@@ -23,7 +23,7 @@ try {
 }
 ```
 
-A cold run takes about 5 s, and about 3.7 s of that is the RhinoCore boot.
+The first integration test includes RhinoCore startup. Run the two integration projects separately when comparing times.
 
 ## Grasshopper tests
 
@@ -69,8 +69,8 @@ solutions with nothing changing scheduling nothing. `DocumentChangesTests` check
 document that is gone is forgotten. Headless documents raise no `RhinoDoc` events, so those tests count a change themselves
 (`DocumentChanges.Note`); the screenshot run checks the real events.
 
-`PanelPerformanceTests` always runs: it paints a 5,000-row review without Rhino and bounds the cost of a warm repaint
-(the layout is kept, only visible rows are drawn).
+`PanelPerformanceTests` always runs. It paints a 20,000-row review without Rhino and bounds the cost of the first
+paint, resizing, changing focus and scrolling. It also checks that only visible rows get hit regions.
 
 `PrivacyTests` always runs: it reads the shipped assemblies' metadata and fails on any networking reference, on reading
 the user's or machine's name, or on starting a process.

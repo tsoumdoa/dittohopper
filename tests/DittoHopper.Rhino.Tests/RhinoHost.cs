@@ -1,5 +1,4 @@
 using System.Collections.Concurrent;
-using System.Diagnostics;
 using System.Runtime.ExceptionServices;
 using System.Runtime.InteropServices;
 using System.Runtime.Loader;
@@ -42,9 +41,6 @@ public sealed class RhinoHost : IDisposable
     private readonly Thread? _thread;
     private Exception? _startupError;
 
-    /// <summary>Time from host construction to a ready RhinoCore.</summary>
-    public TimeSpan BootTime { get; }
-
     public RhinoHost()
     {
         if (!Enabled) return;
@@ -63,7 +59,6 @@ public sealed class RhinoHost : IDisposable
             return null;
         };
 
-        var clock = Stopwatch.StartNew();
         using var ready = new ManualResetEventSlim();
         _thread = new Thread(() =>
         {
@@ -74,7 +69,6 @@ public sealed class RhinoHost : IDisposable
         _thread.Start();
         ready.Wait();
         if (_startupError is not null) ExceptionDispatchInfo.Capture(_startupError).Throw();
-        BootTime = clock.Elapsed;
     }
 
 #if DITTOHOPPER_GRASSHOPPER_TESTS

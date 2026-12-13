@@ -85,7 +85,7 @@ public sealed record FilePlan(FileFacts Facts, FileStatus Status, string Summary
         if (f.DiskFingerprint is not null && f.DiskFingerprint == f.ModelFingerprint)
             return new FilePlan(f, FileStatus.NoChange, "no change · skipped", notes);
         if (f.GateFailure is { } gate) notes.Insert(0, "fails the gate: " + gate);
-        if (f.Review is { Changes: 0 } quiet)
+        if (f.Review is { Changes: 0 })
             return new FilePlan(f, FileStatus.Quiet, "no reviewable change; " + Quietly(f), notes);
         return new FilePlan(f, FileStatus.Changed, f.Review?.ToString() ?? "changed", notes);
     }

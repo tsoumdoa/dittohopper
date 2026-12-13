@@ -4,40 +4,40 @@ namespace DittoHopper.Core.Tests;
 
 public class DeterminismTests
 {
-    public static TheoryData<string> Cases => new()
-    {
-        "layer-rename", "layer-reparent", "layer-split", "bylayer-color", "gh-rebake", "default-layer",
-        "user-text", "nested-block", "copy-in-place", "delete-layer", "root-causes",
-    };
-
-    private static (SnapshotBuilder A, SnapshotBuilder B) Case(string name) => name switch
-    {
-        "layer-rename" => Fixtures.LayerRename(),
-        "layer-reparent" => Fixtures.LayerReparent(),
-        "layer-split" => Fixtures.LayerSplit(),
-        "bylayer-color" => Fixtures.ByLayerColor(),
-        "gh-rebake" => Fixtures.GhRebake(),
-        "default-layer" => Fixtures.DefaultLayer(),
-        "user-text" => Fixtures.UserText(),
-        "nested-block" => Fixtures.NestedBlock() is var (a, b, _, _) ? (a, b) : default,
-        "copy-in-place" => Fixtures.CopyInPlace(),
-        "delete-layer" => Fixtures.DeleteLayer(),
-        "root-causes" => Fixtures.RootCauses(),
-        _ => throw new ArgumentException(name),
-    };
-
+    // RootCauses combines a rename, reparent, split, colour change and deletion.
     [Theory]
-    [MemberData(nameof(Cases))]
+    [InlineData("root-causes")]
+    [InlineData("gh-rebake")]
+    [InlineData("default-layer")]
+    [InlineData("user-text")]
+    [InlineData("nested-block")]
+    [InlineData("copy-in-place")]
     public void ShuffledInputsGiveByteIdenticalJson(string name)
     {
-        var (a, b) = Case(name);
-        string expected = DiffJson.Serialize(ModelDiff.Diff(a.Build(), b.Build()));
+        var (left, right) = name switch
+        {
+            "root-causes" => Fixtures.RootCauses(),
+            "gh-rebake" => Fixtures.GhRebake(),
+            "default-layer" => Fixtures.DefaultLayer(),
+            "user-text" => Fixtures.UserText(),
+            "nested-block" => NestedPair(),
+            "copy-in-place" => Fixtures.CopyInPlace(),
+            _ => throw new ArgumentException(name),
+        };
+        var (a, b) = (left.Build(), right.Build());
+        string expected = DiffJson.Serialize(ModelDiff.Diff(a, b));
         for (int seed = 1; seed <= 3; seed++)
         {
             var rng = new Random(seed);
-            string actual = DiffJson.Serialize(ModelDiff.Diff(Shuffle(a.Build(), rng), Shuffle(b.Build(), rng)));
+            string actual = DiffJson.Serialize(ModelDiff.Diff(Shuffle(a, rng), Shuffle(b, rng)));
             Assert.Equal(expected, actual);
         }
+    }
+
+    private static (SnapshotBuilder, SnapshotBuilder) NestedPair()
+    {
+        var (a, b, _, _) = Fixtures.NestedBlock();
+        return (a, b);
     }
 
     [Fact]

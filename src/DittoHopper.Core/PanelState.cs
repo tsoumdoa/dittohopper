@@ -41,7 +41,7 @@ public sealed class PanelState
     private string? focus;
     private ReviewRow? focusedRow;
     private int shownRev = -1, drawnRev = -1, changesRev = -1;
-    private List<ReviewRow>? shownCache, drawnCache;
+    private IReadOnlyList<ReviewRow>? shownCache, drawnCache;
     private Dictionary<ReviewRow, int>? shownPos;
     private (IReadOnlyList<ChangeSet> Sets, IReadOnlyList<TableEvent> Events) changesCache;
 
@@ -146,17 +146,8 @@ public sealed class PanelState
         bool child = before is not null && ParentOf(before) is not null;
         if (before is not null && focus is null) focus = KeyOf(before);
         Review = review;
-        shownMemo.Clear();
+        ResetRows();
         shownMemo.EnsureCapacity(review.Rows.Count);
-        shownCache = null;
-        shownPos = null;
-        drawnCache = null;
-        changesCache = default;
-        changesRev = -1;
-        FilterRevision++;
-        StructureRevision++;
-        Revision++;
-        Index();
         // A user-text child is split by whether it needs a look, so a new Scope can move its objects between children of
         // the same change (key, from, to): the focus stays on the child holding the object it was on, even when the old
         // child's key still exists (review rounds 2 and 3).
@@ -262,8 +253,13 @@ public sealed class PanelState
     {
         if (Review is null) return;
         if (focusedRow is not null && focus is null) focus = KeyOf(focusedRow);
-        focusedRow = null;
         Review = null;
+        ResetRows();
+    }
+
+    // A review or restored state can replace every row. Release references as well as invalidating revisions.
+    private void ResetRows()
+    {
         shownMemo.Clear();
         shownCache = null;
         shownPos = null;
@@ -359,12 +355,6 @@ public sealed class PanelState
     {
         hidden.Clear();
         hidden.UnionWith(savedHidden);
-        shownMemo.Clear();
-        shownCache = null;
-        shownPos = null;
-        drawnCache = null;
-        changesCache = default;
-        changesRev = -1;
         Tab = savedTab;
         grouping = savedGrouping;
         showUnchanged = savedUnchanged;
@@ -373,10 +363,7 @@ public sealed class PanelState
         Isolating = false;
         collapsed.Clear();
         expanded.Clear();
-        FilterRevision++;
-        StructureRevision++;
-        Revision++;
-        Index();
+        ResetRows();
     }
 
     /// <summary>
@@ -393,8 +380,6 @@ public sealed class PanelState
 
     /// <summary>The top-level rows each chip counts, in the current grouping: every row of that kind, or every row that needs a look.</summary>
     public int Count(RowFilter filter) => filterCounts[(int)filter];
-
-    private static bool Is(ReviewRow row, RowFilter filter) => filter == RowFilter.NeedsLook ? row.NeedsLook : KindOf(row) == filter;
 
     public bool IsHidden(RowFilter filter) => hidden.Contains(filter);
 
@@ -461,6 +446,7 @@ public sealed class PanelState
     {
         if (row.Filter is { } kind) return !hidden.Contains(kind) && !(row.NeedsLook && hidden.Contains(RowFilter.NeedsLook));
         if (ParentOf(row) is not null) return ShownObjects(row).Count > 0;
+        if (hidden.Count == 0) return row.Sets.Count > 0 || row.Events.Count > 0;
         return AnySetPasses(row) || AnyEventPasses(row);
     }
 
@@ -547,29 +533,10 @@ public sealed class PanelState
         {
             if (Review is not { } review) return [];
             if (shownCache is not null && shownRev == StructureRevision) return shownCache;
-            var shown = new List<ReviewRow>(Total);
-            var groups = review.GroupsOf(grouping);
-            for (int gi = 0; gi < groups.Count; gi++)
-            {
-                var g = groups[gi];
-                if (collapsed.Contains(KeyOf(g.Section)) || collapsed.Contains(KeyOf(g))) continue;
-                var grows = g.Rows;
-                for (int ri = 0; ri < grows.Count; ri++)
-                {
-                    var row = grows[ri];
-                    if (!IsVisible(row)) continue;
-                    shown.Add(row);
-                    if (row.Children.Count > 0 && IsExpanded(row))
-                    {
-                        var children = row.Children;
-                        for (int ci = 0; ci < children.Count; ci++)
-                            if (IsVisible(children[ci])) shown.Add(children[ci]);
-                    }
-                }
-            }
             shownPos = null;
+            shownCache = expanded.Count == 0 ? Drawn : VisibleRows(review, includeChildren: true);
             shownRev = StructureRevision;
-            return shownCache = shown;
+            return shownCache;
         }
     }
 
@@ -583,19 +550,33 @@ public sealed class PanelState
         {
             if (Review is not { } review) return [];
             if (drawnCache is not null && drawnRev == StructureRevision) return drawnCache;
-            var drawn = new List<ReviewRow>(Total);
-            var groups = review.GroupsOf(grouping);
-            for (int gi = 0; gi < groups.Count; gi++)
-            {
-                var g = groups[gi];
-                if (collapsed.Contains(KeyOf(g.Section)) || collapsed.Contains(KeyOf(g))) continue;
-                var grows = g.Rows;
-                for (int ri = 0; ri < grows.Count; ri++)
-                    if (IsVisible(grows[ri])) drawn.Add(grows[ri]);
-            }
+            drawnCache = VisibleRows(review, includeChildren: false);
             drawnRev = StructureRevision;
-            return drawnCache = drawn;
+            return drawnCache;
         }
+    }
+
+    private List<ReviewRow> VisibleRows(Review review, bool includeChildren)
+    {
+        var visible = new List<ReviewRow>(Total);
+        var groups = review.GroupsOf(grouping);
+        for (int gi = 0; gi < groups.Count; gi++)
+        {
+            var group = groups[gi];
+            if (collapsed.Contains(KeyOf(group.Section)) || collapsed.Contains(KeyOf(group))) continue;
+            var groupRows = group.Rows;
+            for (int ri = 0; ri < groupRows.Count; ri++)
+            {
+                var row = groupRows[ri];
+                if (!IsVisible(row)) continue;
+                visible.Add(row);
+                if (!includeChildren || row.Children.Count == 0 || !IsExpanded(row)) continue;
+                var children = row.Children;
+                for (int ci = 0; ci < children.Count; ci++)
+                    if (IsVisible(children[ci])) visible.Add(children[ci]);
+            }
+        }
+        return visible;
     }
 
     /// <summary>

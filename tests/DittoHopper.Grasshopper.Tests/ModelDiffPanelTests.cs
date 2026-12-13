@@ -1,5 +1,3 @@
-using System.Drawing;
-using System.Windows.Forms;
 using DittoHopper.Core;
 using DittoHopper.Rhino;
 using DittoHopper.Rhino.Tests;
@@ -1017,9 +1015,12 @@ public sealed class ModelDiffPanelTests(RhinoHost host, ITestOutputHelper output
         RhinoDoc.ActiveDoc = rhino;
         try
         {
-            var d = Solve(pair.A, null);
+            var d = Minimal(pair.A);
             using var doc = d.Doc;
+            Gh.Solve(doc);
             Assert.True(d.Diff.Watching);
+            Assert.True(d.Diff.Sources.WatchingFiles);
+            int cachedFiles = ModelFiles.Count;
             // The solver off, as Grasshopper's "Disable solver" leaves it: expiring solves nothing.
             GH_Document.EnableSolutions = false;
             d.Doc.Enabled = false;
@@ -1031,6 +1032,8 @@ public sealed class ModelDiffPanelTests(RhinoHost host, ITestOutputHelper output
                 Assert.Equal(solutions, d.Doc.SolutionHistory.Count); // nothing solved
                 Assert.Null(d.Diff.Run);
                 Assert.False(d.Diff.Watching);
+                Assert.False(d.Diff.Sources.WatchingFiles);
+                Assert.Equal(cachedFiles - 1, ModelFiles.Count); // no later solve to release the file
             }
             finally
             {

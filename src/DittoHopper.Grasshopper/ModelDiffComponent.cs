@@ -1,4 +1,3 @@
-using System.Drawing;
 using DittoHopper.Core;
 using DittoHopper.Rhino;
 using GH_IO.Serialization;
@@ -16,7 +15,7 @@ namespace DittoHopper.Grasshopper;
 /// or .3dm paths; an empty B is the open document, live. The panel lists the changes grouped (Needs a look, Table events,
 /// In scope), with filter chips, an Unchanged tab and a card for the focused row; the chips, tab and focus are saved in
 /// the .gh file (<see cref="PanelState"/>). Outputs: the whole Result, the visible rows (Changes), the focused row's
-/// geometry, and Pass: the gate's verdict while the diff is current. The preview draws only the focused row.
+/// geometry, and Pass: the gate's verdict while the diff is current. The preview highlights the focused row.
 /// <para>
 /// Caching: the diff is matched again only when A, B or the settings change (<see cref="MatchRuns"/>); a new Scope only
 /// re-flags and regroups the matched diff (<see cref="FlagRuns"/>); a new Gate only re-checks the gate. Focus, chips,
@@ -29,10 +28,7 @@ public sealed class ModelDiffComponent : DittoComponent, IReviewHost
     public static readonly SizeF DefaultSize = new(466, 548), MinimumSize = new(320, 340), CompactSize = new(300, 164);
 
     private readonly SnapshotSource sources;
-    // Each stage cached on what it depends on. Pattern lists compare item by item: ["A", "B"] and ["A\nB"] differ.
-    private (RhinoSnapshot A, RhinoSnapshot B, DiffSettings Settings, MatchedDiff Matched)? matched;
-    private (MatchedDiff Matched, IReadOnlyList<string> Scope, DiffRun Run)? flagged;
-    private (DiffRun Run, IReadOnlyList<string> Gate, Review Review)? built;
+    private readonly DiffReviewCache diffCache = new();
     // The tally (two or more Models on B), cached on the whole's and the parts' snapshots, the settings and the gate.
     private (RhinoSnapshot Whole, IReadOnlyList<RhinoSnapshot> Parts, string Names, DiffSettings Settings, IReadOnlyList<string> Gate, TallyRun Run, Review Review)? tallied;
     private List<DiffScene.Item> focusItems = [];
@@ -113,9 +109,9 @@ public sealed class ModelDiffComponent : DittoComponent, IReviewHost
     }
 
     /// <summary>How many times the diff was matched (snapshots and settings), flagged (a scope) and reviewed (a gate): for tests of the caching.</summary>
-    public int MatchRuns { get; private set; }
-    public int FlagRuns { get; private set; }
-    public int ReviewBuilds { get; private set; }
+    public int MatchRuns => diffCache.MatchRuns;
+    public int FlagRuns => diffCache.FlagRuns;
+    public int ReviewBuilds => diffCache.ReviewBuilds;
 
     /// <summary>The snapshots this component takes itself (a path, the open document); <see cref="SnapshotSource.Taken"/> counts them.</summary>
     public SnapshotSource Sources => sources;
@@ -251,11 +247,7 @@ public sealed class ModelDiffComponent : DittoComponent, IReviewHost
             && result.PersistentData.IsEmpty)
         {
             // Even with the solver off: nothing will solve, so nothing listens any more.
-            Forget();
-            baseScene = null;
-            subsetCache = null;
-            State.Detach();
-            Watch(null);
+            ClearResult();
             sources.Release();
         }
         base.ClearData();
@@ -280,8 +272,7 @@ public sealed class ModelDiffComponent : DittoComponent, IReviewHost
     protected override void BeforeSolveInstance()
     {
         Message = null;
-        solved = null;
-        solvedTally = null;
+        producedResult = false;
         fromFollowUp = followUpExpired;
         followUpExpired = false;
         sources.Begin();
@@ -292,22 +283,36 @@ public sealed class ModelDiffComponent : DittoComponent, IReviewHost
     protected override void AfterSolveInstance()
     {
         sources.End();
-        if (solved is null && solvedTally is null)
-        {
-            Forget();
-            baseScene = null;
-            subsetCache = null;
-            State.Detach();
-            Watch(null);
-        }
+        if (!producedResult) ClearResult();
         base.AfterSolveInstance();
     }
 
-    /// <summary>The run this solve reviewed; null until (or unless) it reviews one.</summary>
-    private DiffRun? solved;
+    private bool producedResult;
 
-    /// <summary>The tally this solve reviewed, likewise.</summary>
-    private TallyRun? solvedTally;
+    // Unlike starting another solve, losing the result must release the snapshots and preview geometry.
+    private void ClearResult()
+    {
+        Forget();
+        ClearCaches();
+        sceneDoc = null;
+        State.Detach();
+        Watch(null);
+        (Attributes as ReviewAttributes)?.Panel.ReleaseCache();
+    }
+
+    private void ClearCaches()
+    {
+        diffCache.Clear();
+        tallied = null;
+        subsetCache = null;
+        scene = null;
+        sceneKey = default;
+        baseScene = null;
+        baseSceneKey = default;
+        itemsKey = default;
+        rowItems.Clear();
+        unchangedItems = null;
+    }
 
     protected override void SolveInstance(IGH_DataAccess da)
     {
@@ -360,9 +365,10 @@ public sealed class ModelDiffComponent : DittoComponent, IReviewHost
         }
         var scope = new LayerPatterns(Texts(da, 3));
         DiffRun run;
+        Review review;
         try
         {
-            run = Diffed(a, b, settings, scope.Text);
+            (run, review) = diffCache.Get(a, b, settings, scope.Text, gate.Text);
         }
         catch (Exception ex) when (ex is InvalidDataException or ArgumentException or ObjectDisposedException)
         {
@@ -375,9 +381,9 @@ public sealed class ModelDiffComponent : DittoComponent, IReviewHost
         var units = run.OutputUnits(doc);
         if (units.Remark is { } remark) AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, remark);
 
-        var review = Built(run, gate.Text);
         if (!ReferenceEquals(State.Review, review)) State.Attach(review);
-        Run = solved = run;
+        Run = run;
+        producedResult = true;
         Watch(run);
         if (!gate.MatchesAll && Gate.Unmatched(run, gate) is { Count: > 0 } unmatched)
             AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, $"No layer in A or B matches {string.Join(", ", unmatched)}.");
@@ -399,7 +405,7 @@ public sealed class ModelDiffComponent : DittoComponent, IReviewHost
             da.SetDataList(2, State.ShownObjects(focus).Select(p => p.B is Guid id
                 ? Geometry.ToGooOwned(run.B.GeometryOf(id), units.B)
                 : Geometry.ToGooOwned(run.A.GeometryOf(p.A!.Value), units.A)));
-            BuildFocus(run, focus, doc);
+            AddFocus(ShownItems(focus));
         }
         // Pass as of the start of this solution: a model edited since, or during it before B was read, is never a pass.
         staleAtSolve = StaleAtStart(run) || sources.StaleRead;
@@ -481,7 +487,8 @@ public sealed class ModelDiffComponent : DittoComponent, IReviewHost
         if (run.Result.GateUnmatched.Count > 0)
             AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, $"No layer of the whole or a part matches {string.Join(", ", run.Result.GateUnmatched)}.");
         if (!ReferenceEquals(State.Review, review)) State.Attach(review);
-        Tally = solvedTally = run;
+        Tally = run;
+        producedResult = true;
         WatchDocuments(LiveSources(run));
         var doc = sceneDoc = SnapshotSource.OpenDocument(this);
         da.SetData(0, new TallyGoo(run));
@@ -510,7 +517,7 @@ public sealed class ModelDiffComponent : DittoComponent, IReviewHost
         IGH_Goo? goo = null;
         var param = Params.Input[index];
         string name = param.NickName;
-        if (!da.GetData(index, ref goo) || goo is null || goo is GH_String { Value: null or "" } || (goo is GH_String t && string.IsNullOrWhiteSpace(t.Value)))
+        if (!da.GetData(index, ref goo) || goo is null || (goo is GH_String t && string.IsNullOrWhiteSpace(t.Value)))
         {
             if (live && param.SourceCount == 0)
             {
@@ -524,41 +531,10 @@ public sealed class ModelDiffComponent : DittoComponent, IReviewHost
         }
         if (Unwrap<Model>(goo) is { } model) return model.Snapshot;
         if (Unwrap<RhinoSnapshot>(goo) is { } snapshot) return snapshot;
-        if (goo is GH_String text || (goo.ScriptVariable() is string))
-            return sources.File(goo is GH_String s ? s.Value : (string)goo.ScriptVariable(), out _);
+        if (goo is GH_String text) return sources.File(text.Value, out _);
+        if (goo.ScriptVariable() is string path) return sources.File(path, out _);
         AddRuntimeMessage(GH_RuntimeMessageLevel.Error, $"{name} needs a DittoHopper Model or the path of a .3dm file, not {goo.TypeName}.");
         return null;
-    }
-
-    /// <summary>
-    /// The diff, cached in two stages: matched (and compared) again only for other snapshots or settings, flagged again
-    /// only for another Scope. The scope only flags and groups, so it never makes the diff match again.
-    /// </summary>
-    private DiffRun Diffed(RhinoSnapshot a, RhinoSnapshot b, DiffSettings settings, IReadOnlyList<string> scope)
-    {
-        // Scope is this component's input only: whatever a settings object says about it, the matched diff has none.
-        var key = settings with { ScopeGlob = null, ScopeGlobs = null };
-        if (matched is not { } m || !ReferenceEquals(m.A, a) || !ReferenceEquals(m.B, b) || m.Settings != key)
-        {
-            matched = m = (a, b, key, RhinoDiff.Match(a, b, key));
-            MatchRuns++;
-            flagged = null;
-        }
-        if (flagged is not { } f || !ReferenceEquals(f.Matched, m.Matched) || !f.Scope.SequenceEqual(scope, StringComparer.Ordinal))
-        {
-            flagged = f = (m.Matched, [.. scope], new DiffRun(ModelDiff.Flag(m.Matched, scope), a, b));
-            FlagRuns++;
-        }
-        return f.Run;
-    }
-
-    private Review Built(DiffRun run, IReadOnlyList<string> gate)
-    {
-        if (built is { } c && ReferenceEquals(c.Run, run) && c.Gate.SequenceEqual(gate, StringComparer.Ordinal)) return c.Review;
-        var review = Core.Review.Build(run, gate);
-        built = (run, [.. gate], review);
-        ReviewBuilds++;
-        return review;
     }
 
     /// <summary>
@@ -579,8 +555,6 @@ public sealed class ModelDiffComponent : DittoComponent, IReviewHost
         };
         return new DiffRun(result, run.A, run.B);
     }
-
-    private void BuildFocus(DiffRun run, ReviewRow row, RhinoDoc? doc) => AddFocus(ShownItems(row));
 
     /// <summary>The focused row's drawing and its box, for Zoom.</summary>
     private void AddFocus(List<DiffScene.Item> items)
@@ -1363,12 +1337,7 @@ public sealed class ModelDiffComponent : DittoComponent, IReviewHost
         (Attributes as ReviewAttributes)?.Disarm();
         Watch(null);
         sources.Removed();
-        matched = null;
-        flagged = null;
-        built = null;
-        tallied = null;
-        baseScene = null;
-        subsetCache = null;
+        ClearCaches();
         base.RemovedFromDocument(document);
     }
 

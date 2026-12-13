@@ -110,13 +110,12 @@ public sealed class SnapshotSource(GH_Component owner) : FileWatch.IConsumer
         TrackFiles(inContext);
     }
 
-    /// <summary>The owner's result went away (its input cleared, even with the solver off): stop listening.</summary>
+    /// <summary>The input cleared, possibly with the solver off. Release this reader's models and watches now.</summary>
     public void Release()
     {
-        liveDoc = savedDoc = null;
-        files.Clear();
-        Watch(false);
-        TrackFiles(false);
+        // An empty solve drops this reader's references without disturbing other readers.
+        Begin();
+        End();
     }
 
     private void TrackFiles(bool on)
@@ -252,12 +251,6 @@ public sealed class SnapshotSource(GH_Component owner) : FileWatch.IConsumer
     public static string? GhFolder(GH_Component owner) =>
         owner.OnPingDocument()?.FilePath is { Length: > 0 } gh ? Path.GetDirectoryName(gh) : null;
 
-    private void ForgetAll()
-    {
-        cache.Clear();
-        ModelFiles.Release(this);
-    }
-
     private void Watch(bool on)
     {
         if (on == watching) return;
@@ -346,7 +339,8 @@ public sealed class SnapshotSource(GH_Component owner) : FileWatch.IConsumer
     {
         Watch(false);
         TrackFiles(false);
-        ForgetAll();
+        cache.Clear();
+        ModelFiles.Release(this);
     }
 
     public void ContextChanged(GH_DocumentContext context)
@@ -354,9 +348,7 @@ public sealed class SnapshotSource(GH_Component owner) : FileWatch.IConsumer
         switch (context)
         {
             case GH_DocumentContext.Close:
-                Watch(false);
-                TrackFiles(false);
-                ForgetAll();
+                Removed();
                 break;
             case GH_DocumentContext.Unloaded:
                 Watch(false);

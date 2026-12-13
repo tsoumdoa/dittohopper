@@ -1,5 +1,4 @@
 using System.Diagnostics;
-using System.Drawing;
 using DittoHopper.Core;
 using Rhino.DocObjects;
 using Rhino.FileIO;
@@ -78,7 +77,8 @@ public sealed class SplitMergeTests(RhinoHost host, ITestOutputHelper output)
         Assert.True(tally.Result.Pass, string.Join("; ", tally.Result.Why));
         Assert.Equal(whole.Objects.Count, tally.Result.Accounted);
         // Parts keep the whole's ids and share its entries.
-        Assert.All(split.Models, m => Assert.All(m.Objects, o => Assert.Same(o, whole.Objects.Single(w => w.Id == o.Id))));
+        var byId = whole.Objects.ToDictionary(o => o.Id);
+        Assert.All(split.Models, m => Assert.All(m.Objects, o => Assert.Same(byId[o.Id], o)));
         // Every part's layers hold their parents: the tree keeps its shape, and no layer is there for nothing.
         foreach (var part in split.Models)
         {

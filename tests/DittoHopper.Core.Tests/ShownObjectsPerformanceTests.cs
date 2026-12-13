@@ -16,9 +16,9 @@ public sealed class ShownObjectsPerformanceTests(ITestOutputHelper output)
     {
         var a = new SnapshotBuilder();
         var layer = a.Layer("Walls");
-        var ids = Enumerable.Range(0, 10_000).Select(i => a.Object(layer, o => o with { Name = $"W-{i:00000}" })).ToList();
+        for (int i = 0; i < 10_000; i++) a.Object(layer, o => o with { Name = $"W-{i:00000}" });
         var b = a.Clone();
-        foreach (var (id, i) in ids.Select((id, i) => (id, i))) b.Edit(id, o => o with { Name = $"Wall {i:00000}" });
+        for (int i = 0; i < b.Objects.Count; i++) b.Objects[i] = b.Objects[i] with { Name = $"Wall {i:00000}" };
         var (ma, mb) = (a.Build(), b.Build());
         var review = Review.Build(new DiffIndex(ModelDiff.Diff(ma, mb), ma, mb));
         Assert.Equal(10_000, review.Rows.Count);
@@ -51,7 +51,6 @@ public sealed class ShownObjectsPerformanceTests(ITestOutputHelper output)
         var blocks = Enumerable.Range(0, 20).Select(i => a.Block($"Blk-{i:00}", content: (ulong)(i + 1))).ToList();
         var groups = Enumerable.Range(0, 20).Select(i => a.Group($"Grp-{i:00}")).ToList();
 
-        var ids = new List<Guid>(10_000);
         for (int i = 0; i < 10_000; i++)
         {
             var layer = layers[i % layers.Count];
@@ -61,18 +60,17 @@ public sealed class ShownObjectsPerformanceTests(ITestOutputHelper output)
             if (i % 50 == 0)
             {
                 var def = blocks[(i / 50) % blocks.Count];
-                ids.Add(a.Instance(layer, def, Xform.Identity));
+                a.Instance(layer, def);
             }
             else
             {
-                int idx = i;
-                ids.Add(a.Object(layer, o => o with
+                a.Object(layer, o => o with
                 {
-                    Name = $"Obj-{idx:00000}",
+                    Name = $"Obj-{i:00000}",
                     Material = new Sourced<Guid>(mat, ValueSource.ByObject),
                     Linetype = new Sourced<Guid>(lt, ValueSource.ByObject),
                     GroupIds = [grp],
-                }));
+                });
             }
         }
 
@@ -84,20 +82,13 @@ public sealed class ShownObjectsPerformanceTests(ITestOutputHelper output)
         for (int i = 0; i < 5; i++) b.EditBlock(blocks[i], blk => blk with { Name = $"BlkRenamed-{i:00}" });
         for (int i = 0; i < 5; i++) b.Groups[i] = b.Groups[i] with { Name = $"GrpRenamed-{i:00}" };
 
-        // 5,000-object shared color ChangeSet + 4,900 individual name edits + 50 user-text keys.
+        // Edit the cloned records in order so fixture setup stays linear.
         for (int i = 0; i < 5000; i++)
-            b.Edit(ids[i], o => o with { Color = new Sourced<int>(unchecked((int)0xFF112233), ValueSource.ByObject) });
+            b.Objects[i] = b.Objects[i] with { Color = new Sourced<int>(unchecked((int)0xFF112233), ValueSource.ByObject) };
         for (int i = 5000; i < 9900; i++)
-        {
-            int idx = i;
-            if (idx % 50 != 0)
-                b.Edit(ids[i], o => o with { Name = $"Edited-{idx:00000}" });
-        }
-        for (int k = 0; k < 50; k++)
-        {
-            string key = $"ut-{k:00}";
-            b.Edit(ids[k], o => o with { UserText = new Dictionary<string, string>(o.UserText) { [key] = "v2" } });
-        }
+            if (i % 50 != 0) b.Objects[i] = b.Objects[i] with { Name = $"Edited-{i:00000}" };
+        for (int i = 0; i < 50; i++)
+            b.Objects[i] = b.Objects[i] with { UserText = new Dictionary<string, string> { [$"ut-{i:00}"] = "v2" } };
 
         var (ma, mb) = (a.Build(), b.Build());
         var diff = ModelDiff.Diff(ma, mb);

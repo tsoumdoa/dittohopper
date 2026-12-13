@@ -1,14 +1,9 @@
 using System.Diagnostics;
-using System.Drawing;
 using System.Runtime.CompilerServices;
 using DittoHopper.Core;
 using DittoHopper.Core.Tests;
-using DittoHopper.Rhino;
 using DittoHopper.Rhino.Tests;
-using GH_IO.Serialization;
-using Grasshopper.Kernel;
 using Grasshopper.Kernel.Types;
-using Rhino.FileIO;
 using Rhino.Geometry;
 using Xunit;
 using Xunit.Abstractions;
@@ -23,50 +18,6 @@ namespace DittoHopper.Grasshopper.Tests;
 /// </summary>
 public sealed class PanelPerformanceTests(ITestOutputHelper output)
 {
-    [Fact]
-    public void AWarmRepaintOf5000RowsDrawsOnlyWhatIsInView()
-    {
-        var a = new SnapshotBuilder();
-        var layer = a.Layer("Walls");
-        var ids = Enumerable.Range(0, 5000).Select(i => a.Object(layer, o => o with { Name = $"W-{i:0000}" })).ToList();
-        var b = a.Clone();
-        foreach (var (id, i) in ids.Select((id, i) => (id, i))) b.Edit(id, o => o with { Name = $"Wall {i:0000}" });
-        var (ma, mb) = (a.Build(), b.Build());
-        var review = Review.Build(new DiffIndex(ModelDiff.Diff(ma, mb), ma, mb));
-        Assert.Equal(5000, review.Rows.Count);
-        var state = new PanelState();
-        state.Attach(review);
-        state.Focus(review.Rows[3]);
-        var view = new ReviewPanel.View(review, state, state.Verdict(false), "A → B", false, null, state.Revision);
-
-        var panel = new ReviewPanel();
-        using var bitmap = new Bitmap(600, 700);
-        using var g = Graphics.FromImage(bitmap);
-        var body = new RectangleF(20, 20, 466, 548);
-        float scroll = 0;
-        var cold = Stopwatch.StartNew();
-        panel.Paint(g, body, view, ref scroll, null, 1);
-        cold.Stop();
-        Assert.True(panel.MaxScroll > 100_000, $"content {panel.ContentHeight}");
-        int rowHits = panel.Hits.Count(h => h.Part == ReviewPanel.Part.Row);
-        Assert.InRange(rowHits, 1, 40); // the rows in view, not 5,000
-
-        const int repaints = 50;
-        long before = GC.GetAllocatedBytesForCurrentThread();
-        var warm = Stopwatch.StartNew();
-        for (int i = 0; i < repaints; i++)
-        {
-            scroll = i * 997 % panel.MaxScroll; // scrolling around: the layout stays, the visible rows change
-            panel.Paint(g, body, view, ref scroll, review.Rows[i], 1);
-        }
-        warm.Stop();
-        double ms = warm.Elapsed.TotalMilliseconds / repaints;
-        double kb = (GC.GetAllocatedBytesForCurrentThread() - before) / 1024.0 / repaints;
-        output.WriteLine($"cold {cold.Elapsed.TotalMilliseconds:0} ms; warm {ms:0.00} ms and {kb:0} KB per repaint");
-        Assert.True(ms < 25, $"{ms:0.00} ms per warm repaint");
-        Assert.True(kb < 256, $"{kb:0} KB per warm repaint");
-    }
-
     /// <summary>
     /// Sol's repro: the cached layout (the focused row's card included) must not keep the Graphics of the paint that
     /// built it. Repainting the same revision with a fresh Graphics, after the first was disposed, must not throw.
@@ -108,21 +59,17 @@ public sealed class PanelPerformanceTests(ITestOutputHelper output)
         var a = new SnapshotBuilder();
         var walls = a.Layer("Walls");
         var extraLayers = Enumerable.Range(0, 50).Select(i => a.Layer($"Zone-{i:00}::Panels")).ToList();
-        var ids = new List<Guid>(20_000);
         for (int i = 0; i < 20_000; i++)
         {
             var layer = i % 3 == 0 ? walls : extraLayers[i % extraLayers.Count];
-            int idx = i;
-            ids.Add(a.Object(layer, o => o with { Name = $"Item-{idx:00000}" }));
+            a.Object(layer, o => o with { Name = $"Item-{i:00000}" });
         }
         var b = a.Clone();
-        for (int i = 0; i < ids.Count; i++)
+        for (int i = 0; i < b.Objects.Count; i++)
         {
-            int idx = i;
-            string newName = i % 4 == 0
-                ? $"Item-{idx:00000}-Revised-Long-Description-For-Two-Line-Wrapping-In-ReviewPanel"
-                : $"Item-{idx:00000}b";
-            b.Edit(ids[i], o => o with { Name = newName });
+            var item = b.Objects[i];
+            string suffix = i % 4 == 0 ? "-Revised-Long-Description-For-Two-Line-Wrapping-In-ReviewPanel" : "b";
+            b.Objects[i] = item with { Name = item.Name + suffix };
         }
         var (ma, mb) = (a.Build(), b.Build());
         var review = Review.Build(new DiffIndex(ModelDiff.Diff(ma, mb, new DiffSettings { ScopeGlob = "Walls" }), ma, mb));
@@ -143,6 +90,7 @@ public sealed class PanelPerformanceTests(ITestOutputHelper output)
         coldSw.Stop();
 
         // Check visible row hits are non-overlapping and ordered top-to-bottom.
+        Assert.True(panel.MaxScroll > 100_000, $"content {panel.ContentHeight}");
         var initialRows = panel.Hits.Where(h => h.Part == ReviewPanel.Part.Row).ToList();
         Assert.InRange(initialRows.Count, 2, 40);
         for (int i = 0; i < initialRows.Count - 1; i++)
@@ -185,7 +133,7 @@ public sealed class PanelPerformanceTests(ITestOutputHelper output)
         Assert.True(coldSw.Elapsed.TotalMilliseconds < 1000, $"cold {coldSw.Elapsed.TotalMilliseconds:0.0} ms");
         Assert.True(resizeSw.Elapsed.TotalMilliseconds < 1500, $"20 resizes {resizeSw.Elapsed.TotalMilliseconds:0.0} ms");
         Assert.True(focusSw.Elapsed.TotalMilliseconds < 1000, $"20 focuses {focusSw.Elapsed.TotalMilliseconds:0.0} ms");
-        Assert.True(warmMs < 50, $"warm {warmMs:0.00} ms");
+        Assert.True(warmMs < 25, $"warm {warmMs:0.00} ms");
         Assert.True(warmKb < 128, $"warm {warmKb:0.0} KB");
 
         // Scrolling to bottom reaches the last row cleanly.
@@ -295,37 +243,15 @@ public sealed class PanelPerformanceTests(ITestOutputHelper output)
         Assert.Equal(baselineHits.Count, panel.Hits.Count);
     }
 
-    [Fact]
-    public void ReplacingFocusedReviewWithUnfocusedReviewDropsObsoleteReviewWithoutReleaseCache()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void ReleasingOrReplacingTheCacheDropsTheOldReview(bool release)
     {
         var panel = new ReviewPanel();
-        var (weakReview1, view2) = PaintFirstFocusedThenBuildSecondUnfocused(panel);
-
-        float scroll2 = 0;
-        using var bmp = new Bitmap(900, 1200);
-        using var g = Graphics.FromImage(bmp);
-        var body = new RectangleF(20, 20, 466, 548);
-        // Painting with review2 (unfocused) clears cardKey, measured, and promotes review2 into bitmap cache —
-        // deliberately without calling ReleaseCache().
-        panel.Paint(g, body, view2, ref scroll2, null, 1);
-        panel.Paint(g, body, view2, ref scroll2, null, 1);
-
-        for (int i = 0; i < 3; i++)
-        {
-            GC.Collect();
-            GC.WaitForPendingFinalizers();
-        }
-        Assert.False(weakReview1.IsAlive);
-        GC.KeepAlive(panel);
-    }
-
-    [Fact]
-    public void ReleasingCacheDropsCachedReview()
-    {
-        var panel = new ReviewPanel();
-        var weakReview = PaintSingleFocusedIntoBitmapCache(panel);
-
-        panel.ReleaseCache();
+        var weakReview = PaintIntoBitmapCache(panel, focused: true);
+        if (release) panel.ReleaseCache();
+        else PaintIntoBitmapCache(panel, focused: false);
 
         for (int i = 0; i < 3; i++)
         {
@@ -336,19 +262,19 @@ public sealed class PanelPerformanceTests(ITestOutputHelper output)
         GC.KeepAlive(panel);
     }
 
+    // Keep the old review off the test's stack when checking whether the panel still holds it.
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private static WeakReference PaintSingleFocusedIntoBitmapCache(ReviewPanel panel)
+    private static WeakReference PaintIntoBitmapCache(ReviewPanel panel, bool focused)
     {
         var a = new SnapshotBuilder();
-        var layer = a.Layer("Walls");
-        var id = a.Object(layer, o => o with { Name = "Cache-0" });
+        var id = a.Object(a.Layer("Walls"), o => o with { Name = "Cache-0" });
         var b = a.Clone();
         b.Edit(id, o => o with { Name = "Cache-1" });
         var (ma, mb) = (a.Build(), b.Build());
         var review = Review.Build(new DiffIndex(ModelDiff.Diff(ma, mb), ma, mb));
         var state = new PanelState();
         state.Attach(review);
-        state.Focus(review.Rows[0]);
+        if (focused) state.Focus(review.Rows[0]);
         var view = new ReviewPanel.View(review, state, state.Verdict(false), "A → B", false, null, state.Revision);
         using var bmp = new Bitmap(900, 1200);
         using var g = Graphics.FromImage(bmp);
@@ -357,39 +283,6 @@ public sealed class PanelPerformanceTests(ITestOutputHelper output)
         panel.Paint(g, body, view, ref scroll, null, 1);
         panel.Paint(g, body, view, ref scroll, null, 1);
         return new WeakReference(review);
-    }
-
-    [MethodImpl(MethodImplOptions.NoInlining)]
-    private static (WeakReference Review1Ref, ReviewPanel.View View2) PaintFirstFocusedThenBuildSecondUnfocused(ReviewPanel panel)
-    {
-        static Review MakeReview(string prefix)
-        {
-            var a = new SnapshotBuilder();
-            var layer = a.Layer("Walls");
-            var id = a.Object(layer, o => o with { Name = $"{prefix}-0" });
-            var b = a.Clone();
-            b.Edit(id, o => o with { Name = $"{prefix}-1" });
-            var (ma, mb) = (a.Build(), b.Build());
-            return Review.Build(new DiffIndex(ModelDiff.Diff(ma, mb), ma, mb));
-        }
-
-        var review1 = MakeReview("Old");
-        var state1 = new PanelState();
-        state1.Attach(review1);
-        state1.Focus(review1.Rows[0]);
-        var view1 = new ReviewPanel.View(review1, state1, state1.Verdict(false), "OldA → OldB", false, null, state1.Revision);
-        using var bmp = new Bitmap(900, 1200);
-        using var g = Graphics.FromImage(bmp);
-        var body = new RectangleF(20, 20, 466, 548);
-        float scroll1 = 0;
-        panel.Paint(g, body, view1, ref scroll1, null, 1);
-        panel.Paint(g, body, view1, ref scroll1, null, 1); // promoted into bitmap cache + card cached
-
-        var review2 = MakeReview("New");
-        var state2 = new PanelState();
-        state2.Attach(review2); // intentionally no Focused row
-        var view2 = new ReviewPanel.View(review2, state2, state2.Verdict(false), "NewA → NewB", false, null, state2.Revision);
-        return (new WeakReference(review1), view2);
     }
 }
 

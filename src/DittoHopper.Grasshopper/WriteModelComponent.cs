@@ -1,4 +1,3 @@
-using System.Drawing;
 using DittoHopper.Core;
 using DittoHopper.Rhino;
 using GH_IO.Serialization;
@@ -244,6 +243,7 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
     protected override void AfterSolveInstance()
     {
         disk.End();
+        TrimFileCaches();
         // A target that changed during this solution, before it was read: one follow-up plans again (never chained).
         if (disk.StaleRead && !fromFollowUp && !followUp && OnPingDocument() is { } doc)
         {
@@ -269,6 +269,8 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
             Summary = new([], false, hasGate);
             State.Detach();
             disk.Release();
+            ClearFileCaches();
+            (Attributes as ReviewAttributes)?.Panel.ReleaseCache();
         }
         base.ClearData();
     }
@@ -332,7 +334,6 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
 
         var files = new List<FileEntry>(models.Count);
         for (int i = 0; i < models.Count; i++) files.Add(Plan(i, models[i], resolved[i], settings, scope, gate));
-        foreach (var key in diffs.Keys.Where(k => !files.Any(f => string.Equals(f.Path, k, StringComparison.OrdinalIgnoreCase))).ToList()) diffs.Remove(key);
         Files = files;
         Summary = new WriteSummary([.. files.Select(f => f.Plan)], files.Any(f => f.Model.OutOfDate), hasGate);
 
@@ -402,17 +403,28 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
         }
     }
 
-    // Per path: the diff (matched for other snapshots or settings, flagged for another scope) and its review (another gate).
-    private readonly Dictionary<string, (RhinoSnapshot A, RhinoSnapshot B, DiffSettings Settings, MatchedDiff Matched, string Scope, DiffRun Run, string Gate, Review Review)> diffs =
-        new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, DiffReviewCache> diffs = new(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>How many times a review was matched (snapshots and settings): for tests of the caching.</summary>
     public int MatchRuns { get; private set; }
 
     private readonly Dictionary<string, (FileVersion Version, int Archive)> archives = new(StringComparer.OrdinalIgnoreCase);
 
-    /// <summary>Targets whose only difference from the Model is in SubD objects (rewritten every time; not a round-trip loss).</summary>
+    private void ClearFileCaches()
+    {
+        diffs.Clear();
+        archives.Clear();
+        diskPrints.Clear();
+    }
 
+    private void TrimFileCaches()
+    {
+        // The disk reader already indexes the targets of this solve, including missing files.
+        var targets = disk.Files;
+        foreach (var path in diffs.Keys) if (!targets.ContainsKey(path)) diffs.Remove(path);
+        foreach (var (path, entry) in archives) if (targets.GetValueOrDefault(path) != entry.Version) archives.Remove(path);
+        foreach (var (path, entry) in diskPrints) if (targets.GetValueOrDefault(path) != entry.Version) diskPrints.Remove(path);
+    }
 
     private FileEntry Plan(int index, Model model, string path, DiffSettings settings, LayerPatterns scope, LayerPatterns gate)
     {
@@ -473,7 +485,10 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
             {
                 try
                 {
-                    (run, review) = Reviewed(path, onDisk.Snapshot, model.Snapshot, settings, scope, gate);
+                    if (!diffs.TryGetValue(path, out var cache)) diffs[path] = cache = new DiffReviewCache();
+                    int before = cache.MatchRuns;
+                    (run, review) = cache.Get(onDisk.Snapshot, model.Snapshot, settings, scope.Text, gate.Text);
+                    if (cache.MatchRuns != before) MatchRuns++;
                     facts = facts with
                     {
                         Review = new ReviewCounts(run.Added.Count, run.Removed.Count, run.Modified.Count, run.Result.TableEvents.Count, run.Result.UnchangedObjects),
@@ -488,6 +503,7 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
                 }
             }
         }
+        if (review is null) diffs.Remove(path);
         var plan = FilePlan.Decide(facts, version);
         notes.AddRange(plan.Notes);
         if (onDisk is not null && plan.WillWrite)
@@ -497,13 +513,12 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
             notes.Add("not checked: the file on disk's model views (its viewport layout): RhinoCommon's file reader can't list them; a written file opens with Rhino's default views");
             // What the file on disk has that the Model doesn't: named views this write removes.
             if (onDiskPrint is not null)
-                foreach (var (section, kind) in new[] { ("named-view", "named view") })
-                {
-                    var ours = candidate.Section(section);
-                    var gone = onDiskPrint.Section(section).Keys.Where(k => !ours.ContainsKey(k)).ToList();
-                    if (gone.Count > 0)
-                        notes.Add($"warning: the file on disk has {Describe.Plural(gone.Count, kind)}{(section == "named-view" ? $" ({string.Join(", ", gone)})" : "")} this Model doesn't; this write removes {(gone.Count == 1 ? "it" : "them")}");
-                }
+            {
+                var ours = candidate.Section("named-view");
+                var gone = onDiskPrint.Section("named-view").Keys.Where(k => !ours.ContainsKey(k)).ToList();
+                if (gone.Count > 0)
+                    notes.Add($"warning: the file on disk has {Describe.Plural(gone.Count, "named view")} ({string.Join(", ", gone)}) this Model doesn't; this write removes {(gone.Count == 1 ? "it" : "them")}");
+            }
         }
         foreach (var loss in model.LossesFor(version)) notes.Add("warning: " + loss);
         // What Merge Models and Split Model said about this Model (renames, conversions), which travels on it (v3b).
@@ -539,25 +554,6 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
         int archive = File3dm.ReadArchiveVersion(path) / 10;
         archives[path] = (version, archive);
         return archive;
-    }
-
-    private (DiffRun Run, Review Review) Reviewed(string path, RhinoSnapshot a, RhinoSnapshot b, DiffSettings settings, LayerPatterns scope, LayerPatterns gate)
-    {
-        var key = settings with { ScopeGlob = null, ScopeGlobs = null };
-        string scopeKey = string.Join("\n", scope.Text.Select(t => $"{t.Length}:{t}"));
-        string gateText = string.Join("\n", gate.Text.Select(t => $"{t.Length}:{t}"));
-        diffs.TryGetValue(path, out var c);
-        if (c.Matched is null || !ReferenceEquals(c.A, a) || !ReferenceEquals(c.B, b) || c.Settings != key)
-        {
-            c = (a, b, key, RhinoDiff.Match(a, b, key), "\0", null!, "\0", null!);
-            MatchRuns++;
-        }
-        if (c.Run is null || c.Scope != scopeKey)
-            c = c with { Scope = scopeKey, Run = new DiffRun(ModelDiff.Flag(c.Matched, scope.Text), a, b), Gate = "\0" };
-        if (c.Review is null || c.Gate != gateText)
-            c = c with { Gate = gateText, Review = Core.Review.Build(c.Run, gate.Text) };
-        diffs[path] = c;
-        return (c.Run, c.Review);
     }
 
     // ---- Writing: on the UI thread, once every solution has unwound. ----
@@ -924,7 +920,7 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
         (Attributes as ReviewAttributes)?.Disarm();
         generation++;
         disk.Removed();
-        diffs.Clear();
+        ClearFileCaches();
         base.RemovedFromDocument(document);
     }
 

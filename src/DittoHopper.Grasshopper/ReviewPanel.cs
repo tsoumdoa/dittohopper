@@ -1,4 +1,3 @@
-using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
 using System.Drawing.Text;
@@ -412,7 +411,7 @@ public sealed class ReviewPanel
             using (var clip = Round(body, 6)) g.SetClip(clip, CombineMode.Intersect);
             Summary = zoom < DetailZoom || c.Compact;
             if (Summary) PaintSummary(g, body, c, res);
-            else if (c.Files is { Expanded: null } files) PaintFiles(g, body, c, files, ref scroll, hover, res);
+            else if (c.Files is { Expanded: null } files) PaintFiles(g, body, c, files, ref scroll, res);
             else PaintFull(g, body, c, ref scroll, hover, res);
             if (frame.Faded) g.FillRectangle(res.Brush(Color.FromArgb(150, Paper)), body);
             g.Restore(inner);
@@ -658,7 +657,13 @@ public sealed class ReviewPanel
                 EmitCardHits(card!, area, cardTop, scroll);
         }
 
-        // Scrollbar: drag the thumb; click the track to page.
+        PaintScrollbar(g, area, right, scroll, res);
+        Grip(g, body, res);
+    }
+
+    // Drag the thumb or click the track to page, in either the review or the file list.
+    private void PaintScrollbar(Graphics g, RectangleF area, float right, float scroll, PaintResources res)
+    {
         if (MaxScroll > 0)
         {
             var track = new RectangleF(right - 9, area.Y + 4, 6, area.Height - 8);
@@ -672,7 +677,6 @@ public sealed class ReviewPanel
             Hits.Add(new Hit(Part.Thumb, ThumbArea, 0));
         }
         else TrackArea = ThumbArea = RectangleF.Empty;
-        Grip(g, body, res);
     }
 
     /// <summary>The logo, the title, "preview off", and the source on the right; with Write Model's expanded file, "‹ Files" first.</summary>
@@ -753,7 +757,7 @@ public sealed class ReviewPanel
     /// the write does to it, against the file on disk now), the Write bar and the counts. A reviewed file's row expands
     /// into the full review.
     /// </summary>
-    private void PaintFiles(Graphics g, RectangleF body, View c, FileList files, ref float scroll, ReviewRow? hover, PaintResources res)
+    private void PaintFiles(Graphics g, RectangleF body, View c, FileList files, ref float scroll, PaintResources res)
     {
         float x = body.X, w = body.Width, right = body.Right;
         float y = Header(g, c, x, right, body.Y + 8, res);
@@ -806,7 +810,7 @@ public sealed class ReviewPanel
         {
             float ry = area.Y + top - scroll;
             if (ry > area.Bottom || ry + h < area.Y) continue;
-            PaintFileRow(g, files.Rows[i], x, ry, w, h, inner, res);
+            PaintFileRow(g, files.Rows[i], x, ry, h, inner, res);
             var r = new RectangleF(x, ry, w - 10, h);
             r.Intersect(area);
             if (r.Height > 1) Hits.Add(new Hit(Part.File, r, i));
@@ -822,26 +826,13 @@ public sealed class ReviewPanel
             }
         }
         g.Restore(state);
-        if (MaxScroll > 0)
-        {
-            var track = new RectangleF(right - 9, area.Y + 4, 6, area.Height - 8);
-            float th = Math.Max(24, track.Height * area.Height / ContentHeight);
-            var thumb = new RectangleF(track.X, track.Y + (track.Height - th) * scroll / MaxScroll, track.Width, th);
-            Fill(g, Track, track, 3, res);
-            Fill(g, Thumb, thumb, 3, res);
-            TrackArea = RectangleF.Inflate(track, 3, 0);
-            ThumbArea = RectangleF.Inflate(thumb, 3, 0);
-            Hits.Add(new Hit(Part.Track, TrackArea, 0));
-            Hits.Add(new Hit(Part.Thumb, ThumbArea, 0));
-        }
-        else TrackArea = ThumbArea = RectangleF.Empty;
-        _ = hover;
+        PaintScrollbar(g, area, right, scroll, res);
         Grip(g, body, res);
     }
 
     private static float FileRowHeight(Graphics g, FileRow row, float width, PaintResources? res = null) => FileRowLayout(g, null, row, 0, 0, width, res);
 
-    private static void PaintFileRow(Graphics g, FileRow row, float x, float y, float w, float h, float inner, PaintResources? res = null)
+    private static void PaintFileRow(Graphics g, FileRow row, float x, float y, float h, float inner, PaintResources? res = null)
     {
         Fill(g, ColorOf(row.Status), new RectangleF(x + 10, y + 5, 4, h - 10), 2, res);
         FileRowLayout(g, g, row, x + RowText, y, inner, res);
@@ -1057,7 +1048,6 @@ public sealed class ReviewPanel
 
     private sealed class MeasureCache(FontMetrics metrics)
     {
-        public FontMetrics Metrics => metrics;
         public float DpiX => metrics.DpiX;
         public float DpiY => metrics.DpiY;
         public float DescLineHeight => metrics.DescLineHeight;
@@ -1223,7 +1213,6 @@ public sealed class ReviewPanel
             }
             int shown = 0;
             bool anyVisible = false;
-            bool noFilter = list.Hidden.Count == 0;
             var groups = review.GroupsOf(list.Grouping);
             entries.EnsureCapacity(review.Rows.Count + groups.Count + 4);
             for (int sIdx = 0; sIdx < 2; sIdx++)
@@ -1232,141 +1221,68 @@ public sealed class ReviewPanel
                 string key = PanelState.KeyOf(section);
                 bool open = !list.IsCollapsed(key);
                 int sectionCount = 0;
-                int sectionIdx = open ? entries.Count : -1;
-                if (open)
-                {
-                    entries.Add(new ListEntry
-                    {
-                        Kind = EntryKind.SectionHeader,
-                        Measured = true,
-                        Open = true,
-                        Section = section,
-                        Key = key,
-                        Grouping = section == ReviewSection.Objects && review.Groupable ? list.Grouping : null,
-                    });
-                }
+                // Reserve headers before their rows, then fill in counts or discard empty groups.
+                int sectionIdx = entries.Count;
+                entries.Add(default);
                 for (int gi = 0; gi < groups.Count; gi++)
                 {
-                    var gr = groups[gi];
-                    if (gr.Section != section) continue;
-                    var grows = gr.Rows;
-                    if (!open)
+                    var group = groups[gi];
+                    if (group.Section != section) continue;
+                    string groupKey = PanelState.KeyOf(group);
+                    bool groupOpen = open && !list.IsCollapsed(groupKey);
+                    int groupIdx = entries.Count;
+                    if (open) entries.Add(default);
+                    int count = 0, look = 0;
+                    var rows = group.Rows;
+                    for (int ri = 0; ri < rows.Count; ri++)
                     {
-                        if (noFilter)
-                        {
-                            for (int ri = 0; ri < grows.Count; ri++)
-                            {
-                                var r = grows[ri];
-                                if (r.Filter is not null || r.Sets.Count > 0 || r.Events.Count > 0) sectionCount++;
-                            }
-                        }
-                        else
-                        {
-                            for (int ri = 0; ri < grows.Count; ri++)
-                                if (list.IsVisible(grows[ri])) sectionCount++;
-                        }
-                        continue;
+                        var row = rows[ri];
+                        if (!list.IsVisible(row)) continue;
+                        count++;
+                        if (row.NeedsLook) look++;
+                        if (!groupOpen) continue;
+                        AddRowEntry(row, child: false);
+                        shown++;
+                        if (row.Children.Count == 0 || !list.IsExpanded(row)) continue;
+                        var children = row.Children;
+                        for (int ci = 0; ci < children.Count; ci++)
+                            if (list.IsVisible(children[ci])) AddRowEntry(children[ci], child: true);
                     }
-                    string gkey = PanelState.KeyOf(gr);
-                    bool gopen = !list.IsCollapsed(gkey);
-                    if (gopen)
+                    sectionCount += count;
+                    if (!open) continue;
+                    if (count == 0) entries.RemoveAt(groupIdx);
+                    else entries[groupIdx] = new ListEntry
                     {
-                        int groupIdx = entries.Count;
-                        entries.Add(new ListEntry
-                        {
-                            Kind = EntryKind.GroupHeader,
-                            Height = 19f,
-                            Measured = true,
-                            Open = true,
-                            Text = gr.Label,
-                            Key = gkey,
-                        });
-                        int cnt = 0, look = 0;
-                        for (int ri = 0; ri < grows.Count; ri++)
-                        {
-                            var r = grows[ri];
-                            if (noFilter ? (r.Filter is null && r.Sets.Count == 0 && r.Events.Count == 0) : !list.IsVisible(r)) continue;
-                            cnt++;
-                            if (r.NeedsLook) look++;
-                            AddRowEntry(r, child: false);
-                            shown++;
-                            if (r.Children.Count > 0 && list.IsExpanded(r))
-                            {
-                                var kids = r.Children;
-                                for (int ci = 0; ci < kids.Count; ci++)
-                                    if (list.IsVisible(kids[ci])) AddRowEntry(kids[ci], child: true);
-                            }
-                        }
-                        if (cnt == 0) entries.RemoveAt(groupIdx);
-                        else
-                        {
-                            var gh = entries[groupIdx];
-                            gh.Count = cnt;
-                            gh.LookCount = look;
-                            entries[groupIdx] = gh;
-                            sectionCount += cnt;
-                        }
-                    }
-                    else
-                    {
-                        int cnt = 0, look = 0;
-                        for (int ri = 0; ri < grows.Count; ri++)
-                        {
-                            var r = grows[ri];
-                            if (noFilter ? (r.Filter is null && r.Sets.Count == 0 && r.Events.Count == 0) : !list.IsVisible(r)) continue;
-                            cnt++;
-                            if (r.NeedsLook) look++;
-                        }
-                        if (cnt > 0)
-                        {
-                            sectionCount += cnt;
-                            entries.Add(new ListEntry
-                            {
-                                Kind = EntryKind.GroupHeader,
-                                Height = 19f,
-                                Measured = true,
-                                Open = false,
-                                Count = cnt,
-                                LookCount = look,
-                                Text = gr.Label,
-                                Key = gkey,
-                            });
-                        }
-                    }
+                        Kind = EntryKind.GroupHeader,
+                        Height = 19f,
+                        Measured = true,
+                        Open = groupOpen,
+                        Count = count,
+                        LookCount = look,
+                        Text = group.Label,
+                        Key = groupKey,
+                    };
                 }
                 if (sectionCount > 0) anyVisible = true;
-                // Objects keeps its header (and its switch) while it has rows in either grouping; Model only while it has rows shown.
-                bool keepEmptyObjects = section == ReviewSection.Objects && review.ObjectGroups(list.Grouping).Count > 0;
-                if (sectionCount == 0 && !keepEmptyObjects)
+                // Keep the grouping switch available even when the chips hide every object.
+                else if (section != ReviewSection.Objects || review.ObjectGroups(list.Grouping).Count == 0)
                 {
-                    if (open) entries.RemoveAt(sectionIdx);
+                    entries.RemoveAt(sectionIdx);
                     continue;
                 }
-                if (!open)
+                float topGap = sectionIdx > 0 ? 4f : 0f;
+                entries[sectionIdx] = new ListEntry
                 {
-                    float topGap = entries.Count > 0 ? 4f : 0f;
-                    entries.Add(new ListEntry
-                    {
-                        Kind = EntryKind.SectionHeader,
-                        TopGap = topGap,
-                        Height = topGap + 22f,
-                        Measured = true,
-                        Open = false,
-                        Section = section,
-                        Count = sectionCount,
-                        Key = key,
-                        Grouping = section == ReviewSection.Objects && review.Groupable ? list.Grouping : null,
-                    });
-                }
-                else
-                {
-                    float topGap = sectionIdx > 0 ? 4f : 0f;
-                    var sh = entries[sectionIdx];
-                    sh.TopGap = topGap;
-                    sh.Height = topGap + 22f;
-                    sh.Count = sectionCount;
-                    entries[sectionIdx] = sh;
-                }
+                    Kind = EntryKind.SectionHeader,
+                    TopGap = topGap,
+                    Height = topGap + 22f,
+                    Measured = true,
+                    Open = open,
+                    Section = section,
+                    Count = sectionCount,
+                    Key = key,
+                    Grouping = section == ReviewSection.Objects && review.Groupable ? list.Grouping : null,
+                };
             }
             if (shown == 0 && entries.Count > 0 && anyVisible)
                 entries.Add(MakeMessageEntry(g, "Every section is collapsed. Click a section's name to open it.", width));
@@ -2047,7 +1963,7 @@ public sealed class ReviewPanel
         return y + lines.Count * lh;
     }
 
-    private static GraphicsPath Round(RectangleF r, float radius)
+    internal static GraphicsPath Round(RectangleF r, float radius)
     {
         var path = new GraphicsPath();
         float d = Math.Min(2 * radius, Math.Min(r.Width, r.Height));

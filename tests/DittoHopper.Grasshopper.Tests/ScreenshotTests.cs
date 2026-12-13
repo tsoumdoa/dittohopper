@@ -1,4 +1,3 @@
-using System.Drawing;
 using System.Drawing.Imaging;
 using DittoHopper.Core;
 using DittoHopper.Rhino.Tests;
@@ -149,7 +148,7 @@ public sealed class ScreenshotTests(RhinoHost host, ITestOutputHelper output)
         // Without the wire into A (no solve in between), so only the names can be dark there.
         var wired = diff.Params.Input[0].Sources.ToList();
         diff.Params.Input[0].RemoveAllSources();
-        using (var tile = Tile(doc, diff, names, 3f, out _))
+        using (var tile = Tile(doc, diff, names, 3f))
         {
             int dark = 0;
             for (int x = 0; x < tile.Width; x++)
@@ -440,7 +439,7 @@ public sealed class ScreenshotTests(RhinoHost host, ITestOutputHelper output)
         review.Attributes.PerformLayout();
         var extent = region ?? ((ReviewAttributes)review.Attributes).Extent;
         var bounds = RectangleF.FromLTRB(extent.Left - (region is null ? 70 : 24), extent.Top - 24, extent.Right + 24, extent.Bottom + 24);
-        using var tile = Tile(doc, review, bounds, zoom, out var size);
+        using var tile = Tile(doc, review, bounds, zoom);
         string path = Path.Combine(folder, name + ".png");
         tile.Save(path, ImageFormat.Png);
         output.WriteLine($"{path} ({tile.Width}×{tile.Height}, zoom {zoom})");
@@ -448,7 +447,7 @@ public sealed class ScreenshotTests(RhinoHost host, ITestOutputHelper output)
     }
 
     /// <summary>A canvas region drawn by Grasshopper's own canvas at <paramref name="zoom"/>.</summary>
-    private static Bitmap Tile(GH_Document doc, GH_Component review, RectangleF bounds, float zoom, out Size size)
+    private static Bitmap Tile(GH_Document doc, GH_Component review, RectangleF bounds, float zoom)
     {
         review.Attributes.ExpireLayout();
         review.Attributes.PerformLayout();
@@ -465,7 +464,6 @@ public sealed class ScreenshotTests(RhinoHost host, ITestOutputHelper output)
             vp.Ty -= (int)Math.Round(at.Y);
         }
         vp.ComputeProjection();
-        size = vp.Size;
         return canvas.GenerateHiResImageTile(vp, GH_Skin.canvas_back);
     }
 

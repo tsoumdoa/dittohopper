@@ -1,5 +1,3 @@
-using System.Drawing;
-using System.Windows.Forms;
 using DittoHopper.Core;
 using Grasshopper.GUI;
 using Grasshopper.GUI.Canvas;
@@ -332,19 +330,6 @@ public sealed class ReviewAttributes(GH_Component owner) : GH_ComponentAttribute
             message ? string.Join(" · ", c.RuntimeMessages(level)) : null, level == GH_RuntimeMessageLevel.Error, c.Hidden);
     }
 
-    private static System.Drawing.Drawing2D.GraphicsPath RoundedRect(RectangleF r, float radius)
-    {
-        var path = new System.Drawing.Drawing2D.GraphicsPath();
-        float d = Math.Min(2 * radius, Math.Min(r.Width, r.Height));
-        if (d <= 0) { path.AddRectangle(r); return path; }
-        path.AddArc(r.X, r.Y, d, d, 180, 90);
-        path.AddArc(r.Right - d, r.Y, d, d, 270, 90);
-        path.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
-        path.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
-        path.CloseFigure();
-        return path;
-    }
-
     /// <summary>
     /// The grips on the card's edges and, unless zoomed out, the parameter names outside it: right-aligned to the left
     /// of an input grip, left-aligned to the right of an output grip, sitting just above the grip's line.
@@ -373,7 +358,7 @@ public sealed class ReviewAttributes(GH_Component owner) : GH_ComponentAttribute
                 float width = g.MeasureString(p.NickName, font).Width;
                 float x = input ? at.X - NameGap - width + 2 : at.X + NameGap - 2;
                 // A pill in the canvas colour behind the name, so a wire passing under it doesn't strike it through.
-                using (var pill = RoundedRect(new RectangleF(x - 1, at.Y - height - 0.5f, width - 1, height), height / 2))
+                using (var pill = ReviewPanel.Round(new RectangleF(x - 1, at.Y - height - 0.5f, width - 1, height), height / 2))
                     g.FillPath(back, pill);
                 g.DrawString(p.NickName, font, ink, x, at.Y - height - 0.5f);
             }

@@ -1,4 +1,3 @@
-using System.Drawing;
 using DittoHopper.Core;
 using DittoHopper.Rhino;
 using DittoHopper.Rhino.Tests;
@@ -11,7 +10,6 @@ using Rhino.Geometry;
 using Xunit;
 using Xunit.Abstractions;
 using Model = DittoHopper.Rhino.Tests.Model;
-using DModel = DittoHopper.Rhino.Model;
 
 namespace DittoHopper.Grasshopper.Tests;
 
@@ -368,8 +366,14 @@ public sealed class WriteModelTests(RhinoHost host, ITestOutputHelper output)
         Assert.Equal(written, d.Write.FilesWritten);
         Assert.Contains("fails the gate", d.Write.Status);
 
-        // A target open as a document in this Rhino is refused.
+        // Changing only the gate reuses the comparison and updates the verdict.
+        var run = d.Write.Files[0].Run;
         Gh.Set(d.Write.Params.Input[4], new GH_String("Walls"));
+        Gh.Solve(d.Doc);
+        Assert.Same(run, d.Write.Files[0].Run);
+        Assert.True(d.Write.Summary.CanWrite);
+
+        // A target open as a document in this Rhino is refused.
         var rhino = RhinoDoc.OpenHeadless(target);
         try
         {
