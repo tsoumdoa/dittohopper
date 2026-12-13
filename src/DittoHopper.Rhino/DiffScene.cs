@@ -272,7 +272,9 @@ public static class DiffScene
                 var brep = ExtrusionBreps.GetValue(e, static ext =>
                 {
                     var b = ext.ToBrep(true);
-                    if (b is not null)
+                    if (b is null) return null;
+                    bool transferred = false;
+                    try
                     {
                         var em = ext.GetMesh(MeshType.Render) ?? ext.GetMesh(MeshType.Preview);
                         if (em is not null && em.Faces.Count > 0 && em.Vertices.Count > 0)
@@ -287,8 +289,13 @@ public static class DiffScene
                             }
                             finally { dup?.Dispose(); }
                         }
+                        transferred = true;
+                        return b;
                     }
-                    return b;
+                    finally
+                    {
+                        if (!transferred) b.Dispose();
+                    }
                 });
                 if (brep is not null) list.Add(new Item(brep, status, xform, id));
                 return;
@@ -300,15 +307,26 @@ public static class DiffScene
 
     private const int MaxCachedMaterials = 64;
     private static readonly ConcurrentDictionary<(int Argb, double Transparency), DisplayMaterial> Materials = new();
+    private static readonly object MaterialsLock = new();
 
     private static bool TryGetCachedMaterial(Color color, double transparency, out DisplayMaterial material)
     {
         var key = (color.ToArgb(), transparency);
         if (Materials.TryGetValue(key, out material!)) return true;
-        if (Materials.Count < MaxCachedMaterials)
+        lock (MaterialsLock)
         {
-            material = Materials.GetOrAdd(key, static k => new DisplayMaterial(Color.FromArgb(k.Argb), k.Transparency));
-            return true;
+            if (Materials.TryGetValue(key, out material!)) return true;
+            if (Materials.Count < MaxCachedMaterials)
+            {
+                var created = new DisplayMaterial(color, transparency);
+                if (Materials.TryAdd(key, created))
+                {
+                    material = created;
+                    return true;
+                }
+                created.Dispose();
+                if (Materials.TryGetValue(key, out material!)) return true;
+            }
         }
         material = new DisplayMaterial(color, transparency);
         return false;
@@ -318,23 +336,23 @@ public static class DiffScene
     public static void DrawShaded(DisplayPipeline p, Item item, Color color, double transparency)
     {
         if (!item.HasFaces) return;
-        bool pushed = !item.Xform.IsIdentity;
         bool cached = TryGetCachedMaterial(color, transparency, out var material);
-        if (pushed) p.PushModelTransform(item.Xform);
         try
         {
-            switch (item.Geometry)
+            bool pushed = !item.Xform.IsIdentity;
+            if (pushed) p.PushModelTransform(item.Xform);
+            try
             {
-                case Brep b: p.DrawBrepShaded(b, material); break;
-                case Mesh m: p.DrawMeshShaded(m, material); break;
-                case SubD s: p.DrawSubDShaded(s, material); break;
+                switch (item.Geometry)
+                {
+                    case Brep b: p.DrawBrepShaded(b, material); break;
+                    case Mesh m: p.DrawMeshShaded(m, material); break;
+                    case SubD s: p.DrawSubDShaded(s, material); break;
+                }
             }
+            finally { if (pushed) p.PopModelTransform(); }
         }
-        finally
-        {
-            if (pushed) p.PopModelTransform();
-            if (!cached) material.Dispose();
-        }
+        finally { if (!cached) material.Dispose(); }
     }
 
     public static void DrawWires(DisplayPipeline p, Item item, Color color, int width)
@@ -386,7 +404,12 @@ public static class DiffScene
                 {
                     if (!pushed || xf != current)
                     {
-                        if (pushed) display.PopModelTransform();
+                        if (pushed)
+                        {
+                            display.PopModelTransform();
+                            pushed = false;
+                            current = Transform.Identity;
+                        }
                         display.PushModelTransform(xf);
                         pushed = true;
                         current = xf;
@@ -418,44 +441,49 @@ public static class DiffScene
         if (count == 0) return;
 
         bool cached = TryGetCachedMaterial(color, transparency, out var material);
-        bool pushed = false;
-        Transform current = Transform.Identity;
         try
         {
-            for (int vi = 0; vi < count; vi++)
+            bool pushed = false;
+            Transform current = Transform.Identity;
+            try
             {
-                if ((vi & 63) == 63 && display.InterruptDrawing()) break;
-                ref readonly var item = ref items[visible[vi]];
-                var xf = item.Xform;
-                if (!xf.IsIdentity)
+                for (int vi = 0; vi < count; vi++)
                 {
-                    if (!pushed || xf != current)
+                    if ((vi & 63) == 63 && display.InterruptDrawing()) break;
+                    ref readonly var item = ref items[visible[vi]];
+                    var xf = item.Xform;
+                    if (!xf.IsIdentity)
                     {
-                        if (pushed) display.PopModelTransform();
-                        display.PushModelTransform(xf);
-                        pushed = true;
-                        current = xf;
+                        if (!pushed || xf != current)
+                        {
+                            if (pushed)
+                            {
+                                display.PopModelTransform();
+                                pushed = false;
+                                current = Transform.Identity;
+                            }
+                            display.PushModelTransform(xf);
+                            pushed = true;
+                            current = xf;
+                        }
+                    }
+                    else if (pushed)
+                    {
+                        display.PopModelTransform();
+                        pushed = false;
+                        current = Transform.Identity;
+                    }
+                    switch (item.Geometry)
+                    {
+                        case Brep b: display.DrawBrepShaded(b, material); break;
+                        case Mesh m: display.DrawMeshShaded(m, material); break;
+                        case SubD s: display.DrawSubDShaded(s, material); break;
                     }
                 }
-                else if (pushed)
-                {
-                    display.PopModelTransform();
-                    pushed = false;
-                    current = Transform.Identity;
-                }
-                switch (item.Geometry)
-                {
-                    case Brep b: display.DrawBrepShaded(b, material); break;
-                    case Mesh m: display.DrawMeshShaded(m, material); break;
-                    case SubD s: display.DrawSubDShaded(s, material); break;
-                }
             }
+            finally { if (pushed) display.PopModelTransform(); }
         }
-        finally
-        {
-            if (pushed) display.PopModelTransform();
-            if (!cached) material.Dispose();
-        }
+        finally { if (!cached) material.Dispose(); }
     }
 
     /// <summary>Splits ghost polylines into spatially local chunks with bounding boxes for frustum culling.</summary>

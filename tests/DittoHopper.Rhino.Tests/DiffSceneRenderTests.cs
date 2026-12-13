@@ -127,6 +127,15 @@ public sealed class DiffSceneRenderTests(RhinoHost host, ITestOutputHelper outpu
         var mergedMirror = Assert.Single(mirroredChunk.ShadedMeshesForTesting!);
         var center = new Point3d(-200, 100, 100);
         Assert.All(mergedMirror.Vertices, v => Assert.InRange(v.X, -300.1, -99.9));
+        // Stored vertex normals used for GPU shading must point outward before recomputing face normals.
+        Assert.Equal(mergedMirror.Vertices.Count, mergedMirror.Normals.Count);
+        for (int vi = 0; vi < mergedMirror.Vertices.Count; vi++)
+        {
+            var vp = (Point3d)mergedMirror.Vertices[vi];
+            var vn = (Vector3d)mergedMirror.Normals[vi];
+            Assert.True(vn.Length > 0.5, $"Mirrored vertex {vi} stored normal was zero: {vn}");
+            Assert.True(vn * (vp - center) > 0, $"Mirrored vertex {vi} stored normal pointed inward: {vn}");
+        }
         mergedMirror.FaceNormals.ComputeFaceNormals();
         for (int fi = 0; fi < mergedMirror.Faces.Count; fi++)
         {
@@ -135,26 +144,28 @@ public sealed class DiffSceneRenderTests(RhinoHost host, ITestOutputHelper outpu
             Assert.True(fn * (fc - center) > 0, $"Mirrored face {fi} normal pointed inward: {fn}");
         }
 
-        // 3. Keyed ChunkedRender<Guid> identifies affected chunks (single and multi-chunk keys) and excludes cleanly.
+        // 3. Keyed ChunkedRender<Guid> identifies affected chunks across >= 3 chunks with repeated keys per chunk.
         var multiKey = Guid.NewGuid();
-        var spanItems = new List<DiffScene.Item>(270);
-        for (int i = 0; i < 270; i++)
+        var spanItems = new List<DiffScene.Item>(600);
+        for (int i = 0; i < 600; i++)
         {
-            var pos = i == 0 ? new Point3d(0, 0, 0) : i == 269 ? new Point3d(20_000, 20_000, 0) : new Point3d(i * 50, 0, 0);
-            var id = (i == 0 || i == 269) ? multiKey : Guid.NewGuid();
+            var pos = new Point3d(i * 50, 0, 0);
+            bool isMulti = i is 0 or 1 or 260 or 261 or 540 or 541;
+            var id = isMulti ? multiKey : Guid.NewGuid();
             spanItems.Add(new DiffScene.Item(new global::Rhino.Geometry.Point(pos), DiffScene.Status.Modified, Transform.Identity, id));
         }
         var keyed = DiffScene.ChunkedRender<Guid>.Build(spanItems, static it => it, static it => it.Id);
+        Assert.Equal(3, keyed.Chunks.Count);
         var exclude = new HashSet<Guid> { multiKey };
         var affected = keyed.CollectAffectedChunks(exclude);
         Assert.NotNull(affected);
-        Assert.True(affected!.Count >= 2, $"Expected multi-chunk key in >= 2 chunks, got {affected.Count}");
+        Assert.Equal(3, affected!.Count);
         foreach (int ci in affected)
         {
             var filtered = keyed.BuildFilteredChunk(ci, exclude);
             Assert.NotNull(filtered);
             Assert.DoesNotContain(filtered!.Items, it => it.Id == multiKey);
-            Assert.Equal(keyed.Chunks[ci].Items.Count - 1, filtered.Items.Count);
+            Assert.Equal(keyed.Chunks[ci].Items.Count - 2, filtered.Items.Count);
             filtered.EnsureShaded();
             filtered.EnsureWires();
         }

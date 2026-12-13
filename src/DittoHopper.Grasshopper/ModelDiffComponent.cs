@@ -604,24 +604,115 @@ public sealed class ModelDiffComponent : DittoComponent, IReviewHost
     public sealed record Scene(IReadOnlyList<Drawn> Items, IReadOnlyList<Polyline> GhostLines, IReadOnlyList<DiffScene.Item> GhostThin,
         BoundingBox Box, RhinoDoc? Doc)
     {
+        private sealed class SharedGhosts(IReadOnlyList<Polyline> shared)
+        {
+            private IReadOnlyList<Polyline>? cloned;
+            public IReadOnlyList<Polyline> Shared { get; } = shared;
+            public IReadOnlyList<Polyline> Cloned
+            {
+                get
+                {
+                    if (cloned is { } existing) return existing;
+                    var copy = ClonePolylines(Shared);
+                    return Interlocked.CompareExchange(ref cloned, copy, null) ?? copy;
+                }
+            }
+        }
+
+        private IReadOnlyList<Drawn> items = Items;
         private IReadOnlyList<Polyline> passedGhostLines = GhostLines;
-        private IReadOnlyList<Polyline>? clonedGhostLines;
+        private SharedGhosts? sharedGhosts;
+        private IReadOnlyList<Drawn>? bold;
+        private IReadOnlyList<Drawn>? shaded;
         private DiffScene.ChunkedRender? boldRender;
+        private DiffScene.ChunkedRender<(int Source, bool A, Guid Id)>? baseRender;
+        private HashSet<(int Source, bool A, Guid Id)>? dirtyKeys;
+        private HashSet<int>? dirtyChunks;
         private Dictionary<int, DiffScene.RenderChunk?>? cleanFilteredChunks;
         private (int Start, int Count, BoundingBox Box)[]? ghostChunks;
 
-        internal IReadOnlyList<Polyline>? SharedGhostLines { get; init; }
-        internal DiffScene.ChunkedRender<(int Source, bool A, Guid Id)>? BaseRender { get; init; }
-        internal HashSet<(int Source, bool A, Guid Id)>? DirtyKeys { get; init; }
-        internal HashSet<int>? DirtyChunks { get; init; }
-        internal bool Fading { get; init; }
+        private Scene(Scene original)
+        {
+            items = original.items;
+            passedGhostLines = original.passedGhostLines;
+            sharedGhosts = original.sharedGhosts;
+            GhostThin = original.GhostThin;
+            Box = original.Box;
+            Doc = original.Doc;
+            Fading = original.Fading;
+            baseRender = original.baseRender;
+            dirtyKeys = original.dirtyKeys;
+            dirtyChunks = original.dirtyChunks;
+        }
+
+        public IReadOnlyList<Drawn> Items
+        {
+            get => items;
+            init
+            {
+                items = value;
+                bold = null;
+                shaded = null;
+                boldRender = null;
+                baseRender = null;
+                dirtyKeys = null;
+                dirtyChunks = null;
+                cleanFilteredChunks = null;
+            }
+        }
 
         /// <summary>Defensive copies of A's dashed ghost outlines so public callers cannot mutate shared caches.</summary>
         public IReadOnlyList<Polyline> GhostLines
         {
-            get => SharedGhostLines is null ? passedGhostLines : clonedGhostLines ??= ClonePolylines(SharedGhostLines);
-            init { passedGhostLines = value; SharedGhostLines = null; clonedGhostLines = null; }
+            get => sharedGhosts is null ? passedGhostLines : sharedGhosts.Cloned;
+            init
+            {
+                passedGhostLines = value;
+                sharedGhosts = null;
+                ghostChunks = null;
+            }
         }
+
+        internal IReadOnlyList<Polyline>? SharedGhostLines
+        {
+            get => sharedGhosts?.Shared;
+            init
+            {
+                sharedGhosts = value is null ? null : new SharedGhosts(value);
+                ghostChunks = null;
+            }
+        }
+
+        internal DiffScene.ChunkedRender<(int Source, bool A, Guid Id)>? BaseRender
+        {
+            get => baseRender;
+            init { baseRender = value; cleanFilteredChunks = null; }
+        }
+
+        internal HashSet<(int Source, bool A, Guid Id)>? DirtyKeys
+        {
+            get => dirtyKeys;
+            init { dirtyKeys = value; cleanFilteredChunks = null; }
+        }
+
+        internal HashSet<int>? DirtyChunks
+        {
+            get => dirtyChunks;
+            init { dirtyChunks = value; cleanFilteredChunks = null; }
+        }
+
+        internal bool Fading { get; init; }
+
+        public bool Equals(Scene? other) =>
+            other is not null &&
+            EqualityComparer<IReadOnlyList<Drawn>>.Default.Equals(items, other.items) &&
+            EqualityComparer<IReadOnlyList<Polyline>>.Default.Equals(GhostLines, other.GhostLines) &&
+            EqualityComparer<IReadOnlyList<DiffScene.Item>>.Default.Equals(GhostThin, other.GhostThin) &&
+            Box.Equals(other.Box) &&
+            EqualityComparer<RhinoDoc?>.Default.Equals(Doc, other.Doc);
+
+        public override int GetHashCode() =>
+            HashCode.Combine(items, GhostLines, GhostThin, Box, Doc);
 
         private static IReadOnlyList<Polyline> ClonePolylines(IReadOnlyList<Polyline> src)
         {
@@ -632,10 +723,10 @@ public sealed class ModelDiffComponent : DittoComponent, IReviewHost
         }
 
         /// <summary>The bold row's items, cached with the rest: what the isolate wash draws on top each frame.</summary>
-        public IReadOnlyList<Drawn> Bold { get; } = [.. Items.Where(i => i.Bold)];
+        public IReadOnlyList<Drawn> Bold => bold ??= [.. items.Where(i => i.Bold)];
 
         /// <summary>The shaded items (Brep, Mesh, SubD in Added/Modified/Removed), cached for DrawViewportMeshes.</summary>
-        public IReadOnlyList<Drawn> Shaded { get; } = [.. Items.Where(i => i.Item.HasFaces && i.Item.Status is SceneStatus.Added or SceneStatus.Modified or SceneStatus.Removed)];
+        public IReadOnlyList<Drawn> Shaded => shaded ??= [.. items.Where(i => i.Item.HasFaces && i.Item.Status is SceneStatus.Added or SceneStatus.Modified or SceneStatus.Removed)];
 
         private DiffScene.ChunkedRender? GetBoldRender()
         {
@@ -677,7 +768,7 @@ public sealed class ModelDiffComponent : DittoComponent, IReviewHost
                     if (display.InterruptDrawing()) return;
                     if (!d.Bold)
                         DiffScene.DrawShaded(display, d.Item, DiffScene.ColorOf(d.Item.Status),
-                            Fading ? 0.94 : d.Item.Status == SceneStatus.Removed ? 0.75 : 0.6);
+                            d.Faded ? 0.94 : d.Item.Status == SceneStatus.Removed ? 0.75 : 0.6);
                 }
             }
             if (GetBoldRender() is { } boldR)
@@ -713,6 +804,17 @@ public sealed class ModelDiffComponent : DittoComponent, IReviewHost
                     var color = DiffScene.ColorOf(chunk.Status);
                     if (Fading) color = Color.FromArgb(fadedAlpha, color);
                     chunk.DrawWires(display, color, chunk.Status == SceneStatus.Unchanged ? 1 : 2, isBold: false);
+                }
+            }
+            else
+            {
+                foreach (var d in items)
+                {
+                    if (display.InterruptDrawing()) return;
+                    if (d.Bold) continue;
+                    var color = DiffScene.ColorOf(d.Item.Status);
+                    if (d.Faded) color = Color.FromArgb(fadedAlpha, color);
+                    DiffScene.DrawWires(display, d.Item, color, d.Item.Status == SceneStatus.Unchanged ? 1 : 2);
                 }
             }
             var ghost = Color.FromArgb(210, DiffScene.Removed);

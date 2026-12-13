@@ -207,8 +207,7 @@ public sealed class ReviewPanel
     private RectangleF cachedListArea, cachedTrackArea, cachedThumbArea, cachedFocusExtent;
     private readonly List<Hit> cachedHits = [];
 
-    /// <summary>Releases any cached offscreen panel bitmap.</summary>
-    public void ReleaseCache()
+    private void ReleaseBitmapCache()
     {
         panelCache?.Dispose();
         panelCache = null;
@@ -217,6 +216,14 @@ public sealed class ReviewPanel
         hasPanelCache = false;
         hasLastDirectKey = false;
         cachedHits.Clear();
+    }
+
+    /// <summary>Releases any cached offscreen panel bitmap and review layout caches.</summary>
+    public void ReleaseCache()
+    {
+        ReleaseBitmapCache();
+        InvalidateReviewCaches(null);
+        Hits.Clear();
     }
 
     private void InvalidateReviewCaches(Review? review)
@@ -259,7 +266,7 @@ public sealed class ReviewPanel
 
         if (!eligible)
         {
-            if (hasPanelCache || hasLastDirectKey) ReleaseCache();
+            if (hasPanelCache || hasLastDirectKey) ReleaseBitmapCache();
             PaintDirect(g, body, c, ref scroll, hover, zoom);
             return;
         }

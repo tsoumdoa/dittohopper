@@ -296,7 +296,7 @@ public sealed class PanelPerformanceTests(ITestOutputHelper output)
     }
 
     [Fact]
-    public void ReplacingFocusedReviewWithUnfocusedReviewOrReleasingCacheDropsObsoleteReview()
+    public void ReplacingFocusedReviewWithUnfocusedReviewDropsObsoleteReviewWithoutReleaseCache()
     {
         var panel = new ReviewPanel();
         var (weakReview1, view2) = PaintFirstFocusedThenBuildSecondUnfocused(panel);
@@ -305,10 +305,10 @@ public sealed class PanelPerformanceTests(ITestOutputHelper output)
         using var bmp = new Bitmap(900, 1200);
         using var g = Graphics.FromImage(bmp);
         var body = new RectangleF(20, 20, 466, 548);
-        // Painting with review2 (unfocused) clears cardKey, measured, and promotes review2 into bitmap cache.
+        // Painting with review2 (unfocused) clears cardKey, measured, and promotes review2 into bitmap cache —
+        // deliberately without calling ReleaseCache().
         panel.Paint(g, body, view2, ref scroll2, null, 1);
         panel.Paint(g, body, view2, ref scroll2, null, 1);
-        panel.ReleaseCache();
 
         for (int i = 0; i < 3; i++)
         {
@@ -317,6 +317,46 @@ public sealed class PanelPerformanceTests(ITestOutputHelper output)
         }
         Assert.False(weakReview1.IsAlive);
         GC.KeepAlive(panel);
+    }
+
+    [Fact]
+    public void ReleasingCacheDropsCachedReview()
+    {
+        var panel = new ReviewPanel();
+        var weakReview = PaintSingleFocusedIntoBitmapCache(panel);
+
+        panel.ReleaseCache();
+
+        for (int i = 0; i < 3; i++)
+        {
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+        }
+        Assert.False(weakReview.IsAlive);
+        GC.KeepAlive(panel);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static WeakReference PaintSingleFocusedIntoBitmapCache(ReviewPanel panel)
+    {
+        var a = new SnapshotBuilder();
+        var layer = a.Layer("Walls");
+        var id = a.Object(layer, o => o with { Name = "Cache-0" });
+        var b = a.Clone();
+        b.Edit(id, o => o with { Name = "Cache-1" });
+        var (ma, mb) = (a.Build(), b.Build());
+        var review = Review.Build(new DiffIndex(ModelDiff.Diff(ma, mb), ma, mb));
+        var state = new PanelState();
+        state.Attach(review);
+        state.Focus(review.Rows[0]);
+        var view = new ReviewPanel.View(review, state, state.Verdict(false), "A → B", false, null, state.Revision);
+        using var bmp = new Bitmap(900, 1200);
+        using var g = Graphics.FromImage(bmp);
+        var body = new RectangleF(20, 20, 466, 548);
+        float scroll = 0;
+        panel.Paint(g, body, view, ref scroll, null, 1);
+        panel.Paint(g, body, view, ref scroll, null, 1);
+        return new WeakReference(review);
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
@@ -391,7 +431,43 @@ public sealed class ViewportPipelineRegressionTests(RhinoHost host)
         Gh.Solve(doc);
 
         var scene1 = d.Diff.CurrentScene;
+
+        // 3. Record equality, hash stability across lazy cache initialization, and `with` copy invalidation.
+        int hashBefore = scene1.GetHashCode();
+        var sceneSet = new HashSet<ModelDiffComponent.Scene> { scene1 };
+        var sceneCopy = scene1 with { };
+        Assert.Equal(scene1, sceneCopy);
+        Assert.Equal(hashBefore, sceneCopy.GetHashCode());
+
+        // Lazily initialize GhostLines, Bold, and Shaded caches — equality and hash must remain stable.
         Assert.NotEmpty(scene1.GhostLines);
+        Assert.NotEmpty(scene1.Bold);
+        Assert.NotEmpty(scene1.Shaded);
+        Assert.Equal(hashBefore, scene1.GetHashCode());
+        Assert.Equal(scene1, sceneCopy);
+        Assert.Equal(hashBefore, sceneCopy.GetHashCode());
+        Assert.Contains(scene1, sceneSet);
+        Assert.Contains(sceneCopy, sceneSet);
+        Assert.Same(scene1.GhostLines, sceneCopy.GhostLines);
+
+        var withSameGhosts = scene1 with { GhostLines = scene1.GhostLines };
+        Assert.Equal(scene1, withSameGhosts);
+        Assert.Equal(hashBefore, withSameGhosts.GetHashCode());
+
+        var reconstructed = new ModelDiffComponent.Scene(scene1.Items, scene1.GhostLines, scene1.GhostThin, scene1.Box, scene1.Doc);
+        Assert.Equal(scene1, reconstructed);
+        Assert.Equal(hashBefore, reconstructed.GetHashCode());
+
+        var shorterGhosts = scene1 with { GhostLines = [scene1.GhostLines[0]] };
+        Assert.NotEqual(scene1, shorterGhosts);
+        Assert.Single(shorterGhosts.GhostLines);
+        var noGhosts = scene1 with { GhostLines = [] };
+        Assert.Empty(noGhosts.GhostLines);
+        var emptyItems = scene1 with { Items = [] };
+        Assert.NotEqual(scene1, emptyItems);
+        Assert.Empty(emptyItems.Bold);
+        Assert.Empty(emptyItems.Shaded);
+
         int expectedCount = scene1.GhostLines[0].Count;
         Assert.True(expectedCount > 0);
         scene1.GhostLines[0].Clear(); // external mutation of public Scene.GhostLines
