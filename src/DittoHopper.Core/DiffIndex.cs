@@ -93,13 +93,8 @@ public class DiffIndex
         {
             if (e.Table == TableKind.Layer && e.Kind is TableEventKind.Renamed or TableEventKind.Reparented)
             {
-                string? path = paths.GetValueOrDefault(id);
-                foreach (var (lid, p) in paths)
-                    if (IsUnder(p, path))
-                    {
-                        var objs = side.Users(TableKind.Layer, lid);
-                        if (isB) AddB(objs); else AddA(objs);
-                    }
+                var objs = side.UsersInLayerSubtree(paths, paths.GetValueOrDefault(id));
+                if (isB) AddB(objs); else AddA(objs);
                 return;
             }
             var list = side.Users(e.Table, id);
@@ -150,7 +145,7 @@ public class DiffIndex
     public static bool IsUnder(string? path, string? parent) =>
         path is not null && parent is not null &&
         (string.Equals(path, parent, StringComparison.OrdinalIgnoreCase)
-         || (path.Length > parent.Length + 2
+         || (path.Length >= parent.Length + 2
              && path.StartsWith(parent, StringComparison.OrdinalIgnoreCase)
              && path[parent.Length] == ':' && path[parent.Length + 1] == ':'));
 
@@ -172,11 +167,17 @@ public class DiffIndex
         return paths;
     }
 
+    internal sealed class LayerBucket
+    {
+        public readonly List<ObjectRecord> Objects = [];
+        public readonly List<int> Indices = [];
+    }
+
     internal sealed class SideIndex
     {
         private readonly ModelSnapshot model;
         private readonly Lazy<Dictionary<Guid, LayerRecord>> layersById;
-        private readonly Lazy<Dictionary<Guid, List<ObjectRecord>>> onLayer;
+        private readonly Lazy<Dictionary<Guid, LayerBucket>> onLayer;
         private readonly Lazy<Dictionary<Guid, List<ObjectRecord>>> byBlock;
         private readonly Lazy<Dictionary<Guid, List<ObjectRecord>>> byGroup;
         private readonly Lazy<Dictionary<Guid, List<ObjectRecord>>> byMaterial;
@@ -193,7 +194,7 @@ public class DiffIndex
             byLinetype = new(BuildByLinetype, LazyThreadSafetyMode.ExecutionAndPublication);
         }
 
-        public Dictionary<Guid, List<ObjectRecord>> OnLayer => onLayer.Value;
+        public Dictionary<Guid, LayerBucket> OnLayer => onLayer.Value;
 
         private Dictionary<Guid, LayerRecord> BuildLayers()
         {
@@ -202,11 +203,17 @@ public class DiffIndex
             return dict;
         }
 
-        private Dictionary<Guid, List<ObjectRecord>> BuildOnLayer()
+        private Dictionary<Guid, LayerBucket> BuildOnLayer()
         {
-            var map = new Dictionary<Guid, List<ObjectRecord>>();
+            var map = new Dictionary<Guid, LayerBucket>();
             var objects = model.Objects;
-            for (int i = 0; i < objects.Count; i++) Add(map, objects[i].LayerId, objects[i]);
+            for (int i = 0; i < objects.Count; i++)
+            {
+                var o = objects[i];
+                if (!map.TryGetValue(o.LayerId, out var bucket)) map[o.LayerId] = bucket = new LayerBucket();
+                bucket.Objects.Add(o);
+                bucket.Indices.Add(i);
+            }
             return map;
         }
 
@@ -288,13 +295,45 @@ public class DiffIndex
 
         public IReadOnlyList<ObjectRecord> Users(TableKind table, Guid id) => (table switch
         {
-            TableKind.Layer => onLayer.Value.GetValueOrDefault(id),
+            TableKind.Layer => onLayer.Value.TryGetValue(id, out var bucket) ? bucket.Objects : null,
             TableKind.Block => byBlock.Value.GetValueOrDefault(id),
             TableKind.Group => byGroup.Value.GetValueOrDefault(id),
             TableKind.Material => byMaterial.Value.GetValueOrDefault(id),
             TableKind.Linetype => byLinetype.Value.GetValueOrDefault(id),
             _ => null,
         }) ?? [];
+
+        /// <summary>Returns objects on <paramref name="parentPath"/> or any sublayer, preserving snapshot order.</summary>
+        public IReadOnlyList<ObjectRecord> UsersInLayerSubtree(IReadOnlyDictionary<Guid, string> paths, string? parentPath)
+        {
+            if (parentPath is null) return [];
+            LayerBucket? first = null;
+            List<LayerBucket>? many = null;
+            int total = 0;
+            var map = onLayer.Value;
+            foreach (var (lid, p) in paths)
+            {
+                if (!IsUnder(p, parentPath)) continue;
+                if (!map.TryGetValue(lid, out var bucket) || bucket.Objects.Count == 0) continue;
+                total += bucket.Objects.Count;
+                if (first is null) first = bucket;
+                else (many ??= [first]).Add(bucket);
+            }
+            if (first is null) return [];
+            if (many is null) return first.Objects;
+            var merged = new (int Order, ObjectRecord Obj)[total];
+            int k = 0;
+            for (int b = 0; b < many.Count; b++)
+            {
+                var bucket = many[b];
+                for (int j = 0; j < bucket.Objects.Count; j++)
+                    merged[k++] = (bucket.Indices[j], bucket.Objects[j]);
+            }
+            Array.Sort(merged, static (x, y) => x.Order.CompareTo(y.Order));
+            var ordered = new ObjectRecord[total];
+            for (int i = 0; i < total; i++) ordered[i] = merged[i].Obj;
+            return ordered;
+        }
     }
 
     private sealed class Index
@@ -372,18 +411,19 @@ public class DiffIndex
                 {
                     if (e.Kind == TableEventKind.Split)
                         foreach (var share in e.Shares)
-                            if (sideB.OnLayer.TryGetValue(share.B, out var objs)) Paint(objs);
+                            if (sideB.OnLayer.TryGetValue(share.B, out var shareBucket)) Paint(shareBucket.Objects);
                     if (e.B is not Guid lb) continue;
                     switch (e.Kind)
                     {
                         case TableEventKind.Renamed or TableEventKind.Reparented:
                             string? path = paths.GetValueOrDefault(lb);
                             foreach (var (id, p) in paths)
-                                if (IsUnder(p, path) && sideB.OnLayer.TryGetValue(id, out var objs)) Paint(objs);
+                                if (IsUnder(p, path) && sideB.OnLayer.TryGetValue(id, out var subBucket)) Paint(subBucket.Objects);
                             break;
                         case TableEventKind.PropertyChanged:
-                            if (sideB.OnLayer.TryGetValue(lb, out var layerObjs))
+                            if (sideB.OnLayer.TryGetValue(lb, out var layerBucket))
                             {
+                                var layerObjs = layerBucket.Objects;
                                 for (int i = 0; i < layerObjs.Count; i++)
                                 {
                                     var o = layerObjs[i];

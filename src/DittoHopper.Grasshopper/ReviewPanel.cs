@@ -212,9 +212,29 @@ public sealed class ReviewPanel
     {
         panelCache?.Dispose();
         panelCache = null;
+        panelCacheKey = default;
+        lastDirectKey = default;
         hasPanelCache = false;
         hasLastDirectKey = false;
         cachedHits.Clear();
+    }
+
+    private void InvalidateReviewCaches(Review? review)
+    {
+        if (ReferenceEquals(measured, review)) return;
+        measured = review;
+        rowHeights.Clear();
+        measuredWidths.Clear();
+        cachedCard = null;
+        cardKey = default;
+        if (structureKey.Review is not null && !ReferenceEquals(structureKey.Review, review))
+        {
+            structureKey = (null, ReviewTab.Changes, -1);
+            entries.Clear();
+            rowToEntry = null;
+            lastIsolatedRow = null;
+            heightIndex.Build([]);
+        }
     }
 
     /// <summary>
@@ -258,38 +278,50 @@ public sealed class ReviewPanel
         if (hasLastDirectKey && lastDirectKey == key)
         {
             panelCache?.Dispose();
-            panelCache = new Bitmap(pxW, pxH, PixelFormat.Format32bppPArgb);
-            panelCache.SetResolution(g.DpiX, g.DpiY);
-            float rawScroll = scroll;
-            using (var bg = Graphics.FromImage(panelCache))
+            panelCache = null;
+            panelCacheKey = default;
+            hasPanelCache = false;
+            var bmp = new Bitmap(pxW, pxH, PixelFormat.Format32bppPArgb);
+            try
             {
-                bg.Clear(Color.Transparent);
-                bg.ScaleTransform(zoom, zoom);
-                bg.TranslateTransform(CachePad - body.X, CachePad - body.Y);
-                PaintDirect(bg, body, c, ref scroll, hover, zoom);
+                bmp.SetResolution(g.DpiX, g.DpiY);
+                float rawScroll = scroll;
+                using (var bg = Graphics.FromImage(bmp))
+                {
+                    bg.Clear(Color.Transparent);
+                    bg.ScaleTransform(zoom, zoom);
+                    bg.TranslateTransform(CachePad - body.X, CachePad - body.Y);
+                    PaintDirect(bg, body, c, ref scroll, hover, zoom);
+                }
+                panelCache = bmp;
+                bmp = null;
+                cachedHits.Clear();
+                cachedHits.AddRange(Hits);
+                cachedOrigin = body.Location;
+                cachedClampedScroll = scroll;
+                cachedListArea = ListArea;
+                cachedTrackArea = TrackArea;
+                cachedThumbArea = ThumbArea;
+                cachedFocusExtent = FocusExtent;
+                cachedContentHeight = ContentHeight;
+                panelCacheKey = rawScroll == scroll ? key : key with { Scroll = scroll };
+                hasPanelCache = true;
+                Blit(g, panelCache, body, CachePad, zoom);
+                return;
             }
-            cachedHits.Clear();
-            cachedHits.AddRange(Hits);
-            cachedOrigin = body.Location;
-            cachedClampedScroll = scroll;
-            cachedListArea = ListArea;
-            cachedTrackArea = TrackArea;
-            cachedThumbArea = ThumbArea;
-            cachedFocusExtent = FocusExtent;
-            cachedContentHeight = ContentHeight;
-            panelCacheKey = rawScroll == scroll ? key : key with { Scroll = scroll };
-            hasPanelCache = true;
-            Blit(g, panelCache, body, CachePad, zoom);
-            return;
+            finally { bmp?.Dispose(); }
         }
 
         if (hasPanelCache)
         {
             panelCache?.Dispose();
             panelCache = null;
+            panelCacheKey = default;
             hasPanelCache = false;
             cachedHits.Clear();
         }
+        lastDirectKey = default;
+        hasLastDirectKey = false;
         PaintDirect(g, body, c, ref scroll, hover, zoom);
         lastDirectKey = key with { Scroll = scroll };
         hasLastDirectKey = true;
@@ -355,6 +387,7 @@ public sealed class ReviewPanel
 
     private void PaintDirect(Graphics g, RectangleF body, View c, ref float scroll, ReviewRow? hover, float zoom)
     {
+        InvalidateReviewCaches(c.Review);
         var state = g.Save();
         using var res = new PaintResources();
         try
@@ -415,7 +448,6 @@ public sealed class ReviewPanel
         var list = c.State;
         float x = body.X, w = body.Width, right = body.Right;
         float y = body.Y + 8;
-        if (!ReferenceEquals(measured, review)) { rowHeights.Clear(); measuredWidths.Clear(); measured = review; }
         var mc = GetMeasureCache(g);
 
         // Header: the mark, the title and where A and B came from; Write Model's expanded file has a way back to its list.

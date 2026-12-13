@@ -306,7 +306,7 @@ public class PanelStateTests
         var pi = new ObjectPair(inst1, inst1);
         var prem = new ObjectPair(removed, null);
 
-        foreach (var objs in new ObjectPair[][] { [p1], [p1, p2], [p1, p2, p3], [pi], [p1, pi], [prem, p1] })
+        foreach (var objs in new ObjectPair[][] { [prem], [p1], [p1, p2], [p1, p2, p3], [pi], [p1, pi], [prem, p1] })
         {
             var row = new ReviewRow
             {
@@ -317,6 +317,33 @@ public class PanelStateTests
             IReadOnlyList<string> expected = matched.Count == 0 ? [] : matched.Select(review.UnchangedOf).Aggregate((x, y) => [.. x.Intersect(y)]);
             Assert.Equal(expected, review.Card(row).Unchanged);
         }
+
+        // Disabled toggles omit unchecked properties from Card.Unchanged identically to UnchangedOf.
+        var disabledSettings = new DiffSettings { Toggles = new PropertyToggles { Color = false, Name = false } };
+        var reviewDisabled = Review.Build(new DiffIndex(ModelDiff.Diff(ma, mb, disabledSettings), ma, mb));
+        var rowDisabled = new ReviewRow
+        {
+            Id = "test-disabled", Group = ReviewGroupKind.Attributes, Status = ReviewStatus.Modified,
+            Name = "Test", Description = "Desc", Badge = "id", Objects = [p1, pi],
+        };
+        IReadOnlyList<string> expectedDisabled = new[] { p1, pi }.Select(reviewDisabled.UnchangedOf).Aggregate((x, y) => [.. x.Intersect(y)]);
+        Assert.Equal(expectedDisabled, reviewDisabled.Card(rowDisabled).Unchanged);
+        Assert.DoesNotContain("color", reviewDisabled.Card(rowDisabled).Unchanged);
+        Assert.DoesNotContain("name", reviewDisabled.Card(rowDisabled).Unchanged);
+
+        // BlockContent change on nested block excludes both "block" and "shape" from unchanged properties.
+        var (nba, nbb, _, outerInsts) = Fixtures.NestedBlock();
+        var (nma, nmb) = (nba.Build(), nbb.Build());
+        var nbReview = Review.Build(new DiffIndex(ModelDiff.Diff(nma, nmb), nma, nmb));
+        var instPair = new ObjectPair(outerInsts[0], outerInsts[0]);
+        var nbRow = new ReviewRow
+        {
+            Id = "test-block-content", Group = ReviewGroupKind.Blocks, Status = ReviewStatus.Modified,
+            Name = "Block", Description = "Desc", Badge = "id", Objects = [instPair],
+        };
+        Assert.Equal(nbReview.UnchangedOf(instPair), nbReview.Card(nbRow).Unchanged);
+        Assert.DoesNotContain("block", nbReview.Card(nbRow).Unchanged);
+        Assert.DoesNotContain("shape", nbReview.Card(nbRow).Unchanged);
     }
 
     [Fact]
@@ -368,12 +395,10 @@ public class PanelStateTests
 
         // Expand parent row with children.
         var parentWithKids = review.Rows.FirstOrDefault(r => r.Children.Count > 0);
-        if (parentWithKids is not null)
-        {
-            state.ToggleExpanded(parentWithKids);
-            Assert.True(state.IsExpanded(parentWithKids));
-            Assert.True(state.Contains(parentWithKids.Children[0]));
-        }
+        Assert.NotNull(parentWithKids);
+        state.ToggleExpanded(parentWithKids);
+        Assert.True(state.IsExpanded(parentWithKids));
+        Assert.True(state.Contains(parentWithKids.Children[0]));
 
         // Grouping switch maps focus smoothly across ByChange / ByObject.
         state.Focus(row0);

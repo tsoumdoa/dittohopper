@@ -105,28 +105,59 @@ public sealed class DiffSceneRenderTests(RhinoHost host, ITestOutputHelper outpu
         // Curved cylinder + arc stay in fallback wires (exact visual parity)
         Assert.True(totalFallbackWires >= 2);
 
-        // 2. OutlineShared & Outline return identical polyline counts and coordinates on repeat calls.
+        // 2. OutlineShared & Outline return identical polyline counts and mutating returned outlines does not corrupt cache.
         var prevItem = sceneItems.First(i => i.Status == DiffScene.Status.Previous);
         var o1 = DiffScene.Outline(prevItem);
         var o2 = DiffScene.OutlineShared(prevItem);
         Assert.Equal(o1.Count, o2.Count);
         Assert.True(o1.Count > 0);
-        for (int i = 0; i < o1.Count; i++)
+        int origCount = o1[0].Count;
+        o1[0].Clear();
+        Assert.Equal(origCount, DiffScene.Outline(prevItem)[0].Count);
+        Assert.Equal(origCount, DiffScene.OutlineShared(prevItem)[0].Count);
+        for (int i = 1; i < o1.Count; i++)
             Assert.Equal(o1[i].Count, o2[i].Count);
 
-        // 3. Keyed ChunkedRender<Guid> identifies affected chunk and builds clean filtered replacement.
-        var keyed = DiffScene.ChunkedRender<Guid>.Build(sceneItems, static it => it, static it => it.Id);
-        var targetId = sceneItems.First(it => it.Status == DiffScene.Status.Modified).Id;
-        var exclude = new HashSet<Guid> { targetId };
+        // 2b. Negative-determinant (mirrored) block transform computes outward normals & mirrored coordinates.
+        var mirroredBox = Brep.CreateFromBox(new BoundingBox(100, 0, 0, 300, 200, 200));
+        var mirroredItem = new DiffScene.Item(mirroredBox, DiffScene.Status.Added, Transform.Mirror(Plane.WorldYZ), Guid.NewGuid());
+        var mirroredRender = DiffScene.ChunkedRender.Build([mirroredItem]);
+        var mirroredChunk = Assert.Single(mirroredRender.Chunks);
+        mirroredChunk.EnsureShaded();
+        var mergedMirror = Assert.Single(mirroredChunk.ShadedMeshesForTesting!);
+        var center = new Point3d(-200, 100, 100);
+        Assert.All(mergedMirror.Vertices, v => Assert.InRange(v.X, -300.1, -99.9));
+        mergedMirror.FaceNormals.ComputeFaceNormals();
+        for (int fi = 0; fi < mergedMirror.Faces.Count; fi++)
+        {
+            var fc = mergedMirror.Faces.GetFaceCenter(fi);
+            var fn = (Vector3d)mergedMirror.FaceNormals[fi];
+            Assert.True(fn * (fc - center) > 0, $"Mirrored face {fi} normal pointed inward: {fn}");
+        }
+
+        // 3. Keyed ChunkedRender<Guid> identifies affected chunks (single and multi-chunk keys) and excludes cleanly.
+        var multiKey = Guid.NewGuid();
+        var spanItems = new List<DiffScene.Item>(270);
+        for (int i = 0; i < 270; i++)
+        {
+            var pos = i == 0 ? new Point3d(0, 0, 0) : i == 269 ? new Point3d(20_000, 20_000, 0) : new Point3d(i * 50, 0, 0);
+            var id = (i == 0 || i == 269) ? multiKey : Guid.NewGuid();
+            spanItems.Add(new DiffScene.Item(new global::Rhino.Geometry.Point(pos), DiffScene.Status.Modified, Transform.Identity, id));
+        }
+        var keyed = DiffScene.ChunkedRender<Guid>.Build(spanItems, static it => it, static it => it.Id);
+        var exclude = new HashSet<Guid> { multiKey };
         var affected = keyed.CollectAffectedChunks(exclude);
         Assert.NotNull(affected);
-        int targetChunkIdx = Assert.Single(affected!);
-        var filtered = keyed.BuildFilteredChunk(targetChunkIdx, exclude);
-        Assert.NotNull(filtered);
-        Assert.DoesNotContain(filtered!.Items, it => it.Id == targetId);
-        Assert.Equal(keyed.Chunks[targetChunkIdx].Items.Count - 1, filtered.Items.Count);
-        filtered.EnsureShaded();
-        filtered.EnsureWires();
+        Assert.True(affected!.Count >= 2, $"Expected multi-chunk key in >= 2 chunks, got {affected.Count}");
+        foreach (int ci in affected)
+        {
+            var filtered = keyed.BuildFilteredChunk(ci, exclude);
+            Assert.NotNull(filtered);
+            Assert.DoesNotContain(filtered!.Items, it => it.Id == multiKey);
+            Assert.Equal(keyed.Chunks[ci].Items.Count - 1, filtered.Items.Count);
+            filtered.EnsureShaded();
+            filtered.EnsureWires();
+        }
 
         // 4. Verify polyline chunking bounds unconditionally, and exercise real DisplayPipeline when Rhino has a window.
         var ghostPolys = sceneItems.Where(i => i.Status == DiffScene.Status.Previous).SelectMany(DiffScene.OutlineShared).ToList();

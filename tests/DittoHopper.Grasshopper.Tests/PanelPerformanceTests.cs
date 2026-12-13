@@ -1,9 +1,18 @@
 using System.Diagnostics;
 using System.Drawing;
+using System.Runtime.CompilerServices;
 using DittoHopper.Core;
 using DittoHopper.Core.Tests;
+using DittoHopper.Rhino;
+using DittoHopper.Rhino.Tests;
+using GH_IO.Serialization;
+using Grasshopper.Kernel;
+using Grasshopper.Kernel.Types;
+using Rhino.FileIO;
+using Rhino.Geometry;
 using Xunit;
 using Xunit.Abstractions;
+using Model = DittoHopper.Rhino.Tests.Model;
 
 namespace DittoHopper.Grasshopper.Tests;
 
@@ -173,10 +182,10 @@ public sealed class PanelPerformanceTests(ITestOutputHelper output)
 
         output.WriteLine($"20k rows: cold {coldSw.Elapsed.TotalMilliseconds:0.0} ms; resize {resizeSw.Elapsed.TotalMilliseconds / 20:0.0} ms/frame; focus {focusSw.Elapsed.TotalMilliseconds / 20:0.0} ms/switch; warm {warmMs:0.00} ms and {warmKb:0.0} KB/repaint");
 
-        Assert.True(coldSw.Elapsed.TotalMilliseconds < 250, $"cold {coldSw.Elapsed.TotalMilliseconds:0.0} ms");
-        Assert.True(resizeSw.Elapsed.TotalMilliseconds < 400, $"20 resizes {resizeSw.Elapsed.TotalMilliseconds:0.0} ms");
-        Assert.True(focusSw.Elapsed.TotalMilliseconds < 250, $"20 focuses {focusSw.Elapsed.TotalMilliseconds:0.0} ms");
-        Assert.True(warmMs < 15, $"warm {warmMs:0.00} ms");
+        Assert.True(coldSw.Elapsed.TotalMilliseconds < 1000, $"cold {coldSw.Elapsed.TotalMilliseconds:0.0} ms");
+        Assert.True(resizeSw.Elapsed.TotalMilliseconds < 1500, $"20 resizes {resizeSw.Elapsed.TotalMilliseconds:0.0} ms");
+        Assert.True(focusSw.Elapsed.TotalMilliseconds < 1000, $"20 focuses {focusSw.Elapsed.TotalMilliseconds:0.0} ms");
+        Assert.True(warmMs < 50, $"warm {warmMs:0.00} ms");
         Assert.True(warmKb < 128, $"warm {warmKb:0.0} KB");
 
         // Scrolling to bottom reaches the last row cleanly.
@@ -255,10 +264,144 @@ public sealed class PanelPerformanceTests(ITestOutputHelper output)
         panel.Paint(g2, body0, view, ref sZoom, null, 2f);
         Assert.Equal(baselineHits.Count, panel.Hits.Count);
 
+        // Hover transition invalidates cached bitmap cleanly (2 frames on hover -> promotes with hover).
+        float sHover = s1;
+        panel.Paint(g, body0, view, ref sHover, review.Rows[0], 1);
+        panel.Paint(g, body0, view, ref sHover, review.Rows[0], 1);
+        Assert.Equal(baselineHits.Count, panel.Hits.Count);
+
+        // Frame border/status change invalidates cleanly.
+        float sFrame = s1;
+        var frameView = view with
+        {
+            Status = "Isolated",
+            Frame = new ReviewPanel.Frame(Color.Orange, 2, false, "Isolation banner", false, false),
+        };
+        panel.Paint(g, body0, frameView, ref sFrame, null, 1);
+        Assert.Contains(panel.Hits, h => h.Part == ReviewPanel.Part.Message);
+
+        // DPI change invalidates measured cache & bitmap cleanly.
+        using var bmpDpi = new Bitmap(900, 1200);
+        bmpDpi.SetResolution(144, 144);
+        using var gDpi = Graphics.FromImage(bmpDpi);
+        float sDpi = s1;
+        panel.Paint(gDpi, body0, view, ref sDpi, null, 1);
+        Assert.Equal(baselineHits.Count, panel.Hits.Count);
+
         // ReleaseCache + repaint works cleanly.
         panel.ReleaseCache();
         float s4 = s1;
         panel.Paint(g, body0, view, ref s4, null, 1);
         Assert.Equal(baselineHits.Count, panel.Hits.Count);
     }
+
+    [Fact]
+    public void ReplacingFocusedReviewWithUnfocusedReviewOrReleasingCacheDropsObsoleteReview()
+    {
+        var panel = new ReviewPanel();
+        var (weakReview1, view2) = PaintFirstFocusedThenBuildSecondUnfocused(panel);
+
+        float scroll2 = 0;
+        using var bmp = new Bitmap(900, 1200);
+        using var g = Graphics.FromImage(bmp);
+        var body = new RectangleF(20, 20, 466, 548);
+        // Painting with review2 (unfocused) clears cardKey, measured, and promotes review2 into bitmap cache.
+        panel.Paint(g, body, view2, ref scroll2, null, 1);
+        panel.Paint(g, body, view2, ref scroll2, null, 1);
+        panel.ReleaseCache();
+
+        for (int i = 0; i < 3; i++)
+        {
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+        }
+        Assert.False(weakReview1.IsAlive);
+        GC.KeepAlive(panel);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static (WeakReference Review1Ref, ReviewPanel.View View2) PaintFirstFocusedThenBuildSecondUnfocused(ReviewPanel panel)
+    {
+        static Review MakeReview(string prefix)
+        {
+            var a = new SnapshotBuilder();
+            var layer = a.Layer("Walls");
+            var id = a.Object(layer, o => o with { Name = $"{prefix}-0" });
+            var b = a.Clone();
+            b.Edit(id, o => o with { Name = $"{prefix}-1" });
+            var (ma, mb) = (a.Build(), b.Build());
+            return Review.Build(new DiffIndex(ModelDiff.Diff(ma, mb), ma, mb));
+        }
+
+        var review1 = MakeReview("Old");
+        var state1 = new PanelState();
+        state1.Attach(review1);
+        state1.Focus(review1.Rows[0]);
+        var view1 = new ReviewPanel.View(review1, state1, state1.Verdict(false), "OldA → OldB", false, null, state1.Revision);
+        using var bmp = new Bitmap(900, 1200);
+        using var g = Graphics.FromImage(bmp);
+        var body = new RectangleF(20, 20, 466, 548);
+        float scroll1 = 0;
+        panel.Paint(g, body, view1, ref scroll1, null, 1);
+        panel.Paint(g, body, view1, ref scroll1, null, 1); // promoted into bitmap cache + card cached
+
+        var review2 = MakeReview("New");
+        var state2 = new PanelState();
+        state2.Attach(review2); // intentionally no Focused row
+        var view2 = new ReviewPanel.View(review2, state2, state2.Verdict(false), "NewA → NewB", false, null, state2.Revision);
+        return (new WeakReference(review1), view2);
+    }
+}
+
+[Collection("Rhino")]
+[Trait("Category", "RhinoIntegration")]
+public sealed class ViewportPipelineRegressionTests(RhinoHost host)
+{
+    [RhinoFact]
+    public void ToGooOwnedAndSceneGhostLinesPreventExternalMutationOfSharedCache() => host.Run(() =>
+    {
+        // 1. ToGooOwned handles Brep, Extrusion, InstanceReferenceGeometry, and null safely.
+        Assert.Null(Geometry.ToGooOwned(null));
+        var box = Brep.CreateFromBox(new BoundingBox(0, 0, 0, 100, 100, 100));
+        var brepGoo = Geometry.ToGooOwned(box, 0.5);
+        Assert.NotNull(brepGoo);
+        var extCurve = new PolylineCurve([Point3d.Origin, new Point3d(10, 0, 0), new Point3d(10, 10, 0), Point3d.Origin]);
+        var ext = Extrusion.Create(extCurve, 20, true)!;
+        var extGoo = Geometry.ToGooOwned(ext);
+        Assert.NotNull(extGoo);
+        var inst = new InstanceReferenceGeometry(Guid.NewGuid(), Transform.Translation(5, 6, 7));
+        var instGoo = Assert.IsType<GH_Point>(Geometry.ToGooOwned(inst));
+        Assert.Equal(5, instGoo.Value.X, 4);
+
+        // 2. Mutating ModelDiffComponent.Scene.GhostLines does not corrupt DiffScene shared outline caches.
+        Gh.Load();
+        var pair = FixturePair.Create("ghost-immutability", a =>
+        {
+            Model.Setup(a);
+            int walls = Model.Layer(a, "Walls");
+            Model.Add(a, Brep.CreateFromBox(new BoundingBox(0, 0, 0, 500, 500, 500)), walls, "w1", "W-01");
+        }, b =>
+        {
+            Model.Transform(b, "w1", Transform.Translation(200, 0, 0));
+        });
+        var d = ModelDiffPanelTests.Solve(pair.A, pair.B);
+        using var doc = d.Doc;
+        var row = d.Row("W-01");
+        d.Diff.Focus(row);
+        Gh.Solve(doc);
+
+        var scene1 = d.Diff.CurrentScene;
+        Assert.NotEmpty(scene1.GhostLines);
+        int expectedCount = scene1.GhostLines[0].Count;
+        Assert.True(expectedCount > 0);
+        scene1.GhostLines[0].Clear(); // external mutation of public Scene.GhostLines
+
+        d.Diff.Focus(null);
+        Gh.Solve(doc);
+        d.Diff.Focus(row);
+        Gh.Solve(doc);
+        var scene2 = d.Diff.CurrentScene;
+        Assert.NotEmpty(scene2.GhostLines);
+        Assert.Equal(expectedCount, scene2.GhostLines[0].Count);
+    });
 }

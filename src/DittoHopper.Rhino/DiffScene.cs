@@ -225,7 +225,7 @@ public static class DiffScene
     /// <summary>
     /// Returns cached world-space outline polylines for read-only viewport rendering; avoids cloning when <see cref="Item.Xform"/> is identity.
     /// </summary>
-    public static IReadOnlyList<Polyline> OutlineShared(Item item)
+    internal static IReadOnlyList<Polyline> OutlineShared(Item item)
     {
         var cached = GetLocalOutlines(item.Geometry);
         if (cached.Length == 0 || item.Xform.IsIdentity) return cached;
@@ -278,9 +278,14 @@ public static class DiffScene
                         if (em is not null && em.Faces.Count > 0 && em.Vertices.Count > 0)
                         {
                             var dup = em.DuplicateMesh();
-                            if (dup.Normals.Count != dup.Vertices.Count) dup.Normals.ComputeNormals();
-                            dup.Compact();
-                            LocalShadedMeshes.AddOrUpdate(b, new CachedMesh(dup));
+                            try
+                            {
+                                if (dup.Normals.Count != dup.Vertices.Count) dup.Normals.ComputeNormals();
+                                dup.Compact();
+                                LocalShadedMeshes.AddOrUpdate(b, new CachedMesh(dup));
+                                dup = null!;
+                            }
+                            finally { dup?.Dispose(); }
                         }
                     }
                     return b;
@@ -293,17 +298,28 @@ public static class DiffScene
         }
     }
 
+    private const int MaxCachedMaterials = 64;
     private static readonly ConcurrentDictionary<(int Argb, double Transparency), DisplayMaterial> Materials = new();
 
-    private static DisplayMaterial MaterialFor(Color color, double transparency) =>
-        Materials.GetOrAdd((color.ToArgb(), transparency), static k => new DisplayMaterial(Color.FromArgb(k.Argb), k.Transparency));
+    private static bool TryGetCachedMaterial(Color color, double transparency, out DisplayMaterial material)
+    {
+        var key = (color.ToArgb(), transparency);
+        if (Materials.TryGetValue(key, out material!)) return true;
+        if (Materials.Count < MaxCachedMaterials)
+        {
+            material = Materials.GetOrAdd(key, static k => new DisplayMaterial(Color.FromArgb(k.Argb), k.Transparency));
+            return true;
+        }
+        material = new DisplayMaterial(color, transparency);
+        return false;
+    }
 
     /// <summary>Shades a Brep, mesh or SubD item in <paramref name="color"/>; other geometry has no faces.</summary>
     public static void DrawShaded(DisplayPipeline p, Item item, Color color, double transparency)
     {
         if (!item.HasFaces) return;
-        var material = MaterialFor(color, transparency);
         bool pushed = !item.Xform.IsIdentity;
+        bool cached = TryGetCachedMaterial(color, transparency, out var material);
         if (pushed) p.PushModelTransform(item.Xform);
         try
         {
@@ -314,7 +330,11 @@ public static class DiffScene
                 case SubD s: p.DrawSubDShaded(s, material); break;
             }
         }
-        finally { if (pushed) p.PopModelTransform(); }
+        finally
+        {
+            if (pushed) p.PopModelTransform();
+            if (!cached) material.Dispose();
+        }
     }
 
     public static void DrawWires(DisplayPipeline p, Item item, Color color, int width)
@@ -397,7 +417,7 @@ public static class DiffScene
             if (items[i].HasFaces && display.IsVisible(items[i].Box)) visible[count++] = i;
         if (count == 0) return;
 
-        var material = MaterialFor(color, transparency);
+        bool cached = TryGetCachedMaterial(color, transparency, out var material);
         bool pushed = false;
         Transform current = Transform.Identity;
         try
@@ -431,7 +451,11 @@ public static class DiffScene
                 }
             }
         }
-        finally { if (pushed) display.PopModelTransform(); }
+        finally
+        {
+            if (pushed) display.PopModelTransform();
+            if (!cached) material.Dispose();
+        }
     }
 
     /// <summary>Splits ghost polylines into spatially local chunks with bounding boxes for frustum culling.</summary>
@@ -489,48 +513,63 @@ public static class DiffScene
                 }
             }
             Mesh? combined = null;
-            if (allPreMeshed)
+            try
             {
-                combined = new Mesh();
-                for (int i = 0; i < fCount; i++)
+                if (allPreMeshed)
                 {
-                    var fm = faces[i].GetMesh(MeshType.Render) ?? faces[i].GetMesh(MeshType.Preview);
-                    if (fm is not null && fm.Faces.Count > 0) combined.Append(fm);
-                }
-            }
-            else
-            {
-                var parts = Mesh.CreateFromBrep(b, MeshingParameters.FastRenderMesh);
-                if (parts is { Length: > 0 })
-                {
-                    combined = parts[0];
-                    for (int i = 1; i < parts.Length; i++)
+                    combined = new Mesh();
+                    for (int i = 0; i < fCount; i++)
                     {
-                        if (parts[i].Faces.Count > 0) combined.Append(parts[i]);
-                        parts[i].Dispose();
+                        var fm = faces[i].GetMesh(MeshType.Render) ?? faces[i].GetMesh(MeshType.Preview);
+                        if (fm is not null && fm.Faces.Count > 0) combined.Append(fm);
                     }
                 }
+                else
+                {
+                    var parts = Mesh.CreateFromBrep(b, MeshingParameters.FastRenderMesh);
+                    if (parts is { Length: > 0 })
+                    {
+                        combined = parts[0];
+                        int i = 1;
+                        try
+                        {
+                            for (; i < parts.Length; i++)
+                            {
+                                if (parts[i].Faces.Count > 0) combined.Append(parts[i]);
+                                parts[i].Dispose();
+                            }
+                        }
+                        catch
+                        {
+                            for (; i < parts.Length; i++) parts[i]?.Dispose();
+                            throw;
+                        }
+                    }
+                }
+                if (combined is null || combined.Vertices.Count == 0 || combined.Faces.Count == 0)
+                    return null;
+                if (combined.Normals.Count != combined.Vertices.Count) combined.Normals.ComputeNormals();
+                combined.Compact();
+                var result = combined;
+                combined = null;
+                return result;
             }
-            if (combined is null || combined.Vertices.Count == 0 || combined.Faces.Count == 0)
-            {
-                combined?.Dispose();
-                return null;
-            }
-            if (combined.Normals.Count != combined.Vertices.Count) combined.Normals.ComputeNormals();
-            combined.Compact();
-            return combined;
+            finally { combined?.Dispose(); }
         }
         if (g is SubD s)
         {
             var m = Mesh.CreateFromSubD(s, 2);
-            if (m is null || m.Vertices.Count == 0 || m.Faces.Count == 0)
+            if (m is null) return null;
+            try
             {
-                m?.Dispose();
-                return null;
+                if (m.Vertices.Count == 0 || m.Faces.Count == 0) return null;
+                if (m.Normals.Count != m.Vertices.Count) m.Normals.ComputeNormals();
+                m.Compact();
+                var result = m;
+                m = null;
+                return result;
             }
-            if (m.Normals.Count != m.Vertices.Count) m.Normals.ComputeNormals();
-            m.Compact();
-            return m;
+            finally { m?.Dispose(); }
         }
         return null;
     }
@@ -585,6 +624,7 @@ public static class DiffScene
 
         public bool IsShadedBuilt => shadedBuilt;
         public bool IsWiresBuilt => wiresBuilt;
+        internal IReadOnlyList<Mesh>? ShadedMeshesForTesting => shadedMeshes;
         public int ShadedMeshVertexCount { get { if (shadedMeshes is null) return 0; int n = 0; for (int i = 0; i < shadedMeshes.Length; i++) n += shadedMeshes[i].Vertices.Count; return n; } }
         public int FallbackShadedCount => fallbackShaded?.Length ?? 0;
         public int BrepEdgeLineCount => brepEdgeLines?.Length ?? 0;
@@ -596,103 +636,118 @@ public static class DiffScene
         public void EnsureShaded()
         {
             if (shadedBuilt) return;
-            shadedBuilt = true;
             List<Mesh>? meshes = null;
             Mesh? current = null;
             List<Item>? fallback = null;
 
-            for (int i = 0; i < items.Length; i++)
+            try
             {
-                ref readonly var item = ref items[i];
-                if (!item.HasFaces) continue;
+                for (int i = 0; i < items.Length; i++)
+                {
+                    ref readonly var item = ref items[i];
+                    if (!item.HasFaces) continue;
 
-                Mesh? src = null;
-                bool disposeSrc = false;
-                if (item.Geometry is Mesh m)
-                {
-                    if (m.Vertices.Count == 0 || m.Faces.Count == 0) continue;
-                    if (m.Vertices.Count > MaxSingleMeshVertices)
+                    Mesh? src = null;
+                    bool disposeSrc = false;
+                    if (item.Geometry is Mesh m)
                     {
-                        (fallback ??= []).Add(item);
-                        continue;
-                    }
-                    src = m;
-                }
-                else
-                {
-                    src = GetLocalShadedMesh(item.Geometry);
-                    if (src is null)
-                    {
-                        (fallback ??= []).Add(item);
-                        continue;
-                    }
-                }
-
-                if (src.Vertices.Count > MaxSingleMeshVertices)
-                {
-                    (fallback ??= []).Add(item);
-                    continue;
-                }
-
-                if (!item.Xform.IsIdentity)
-                {
-                    var dup = src.DuplicateMesh();
-                    if (dup.Normals.Count != dup.Vertices.Count) dup.Normals.ComputeNormals();
-                    dup.Transform(item.Xform);
-                    if (item.Xform.Determinant < 0) dup.Flip(true, true, true);
-                    src = dup;
-                    disposeSrc = true;
-                }
-
-                try
-                {
-                    if (current is not null && current.Vertices.Count + src.Vertices.Count > MaxChunkMeshVertices)
-                    {
-                        FinalizeMesh(current);
-                        (meshes ??= []).Add(current);
-                        current = null;
-                    }
-                    if (current is null)
-                    {
-                        current = src.DuplicateMesh();
-                        if (current.Normals.Count != current.Vertices.Count) current.Normals.ComputeNormals();
+                        if (m.Vertices.Count == 0 || m.Faces.Count == 0) continue;
+                        if (m.Vertices.Count > MaxSingleMeshVertices)
+                        {
+                            (fallback ??= []).Add(item);
+                            continue;
+                        }
+                        src = m;
                     }
                     else
                     {
-                        if (src.Normals.Count != src.Vertices.Count)
+                        src = GetLocalShadedMesh(item.Geometry);
+                        if (src is null)
                         {
-                            var normalized = src.DuplicateMesh();
-                            normalized.Normals.ComputeNormals();
-                            current.Append(normalized);
-                            normalized.Dispose();
+                            (fallback ??= []).Add(item);
+                            continue;
+                        }
+                    }
+
+                    if (src.Vertices.Count > MaxSingleMeshVertices)
+                    {
+                        (fallback ??= []).Add(item);
+                        continue;
+                    }
+
+                    if (!item.Xform.IsIdentity)
+                    {
+                        src = src.DuplicateMesh();
+                        disposeSrc = true;
+                    }
+
+                    try
+                    {
+                        if (disposeSrc)
+                        {
+                            if (src.Normals.Count != src.Vertices.Count) src.Normals.ComputeNormals();
+                            src.Transform(item.Xform);
+                            if (item.Xform.Determinant < 0) src.Flip(true, true, true);
+                        }
+                        if (current is not null && current.Vertices.Count + src.Vertices.Count > MaxChunkMeshVertices)
+                        {
+                            FinalizeMesh(current);
+                            (meshes ??= []).Add(current);
+                            current = null;
+                        }
+                        if (current is null)
+                        {
+                            current = src.DuplicateMesh();
+                            if (current.Normals.Count != current.Vertices.Count) current.Normals.ComputeNormals();
                         }
                         else
                         {
-                            current.Append(src);
+                            if (src.Normals.Count != src.Vertices.Count)
+                            {
+                                using var normalized = src.DuplicateMesh();
+                                normalized.Normals.ComputeNormals();
+                                current.Append(normalized);
+                            }
+                            else
+                            {
+                                current.Append(src);
+                            }
                         }
                     }
+                    finally
+                    {
+                        if (disposeSrc) src.Dispose();
+                    }
                 }
-                finally
+
+                if (current is not null && current.Vertices.Count > 0 && current.Faces.Count > 0)
                 {
-                    if (disposeSrc) src.Dispose();
+                    FinalizeMesh(current);
+                    (meshes ??= []).Add(current);
+                    current = null;
                 }
-            }
+                else
+                {
+                    current?.Dispose();
+                    current = null;
+                }
 
-            if (current is not null && current.Vertices.Count > 0 && current.Faces.Count > 0)
+                shadedMeshes = meshes is { Count: > 0 } ? [.. meshes] : null;
+                fallbackShaded = fallback is { Count: > 0 } ? [.. fallback] : null;
+                shadedBuilt = true;
+            }
+            catch
             {
-                FinalizeMesh(current);
-                (meshes ??= []).Add(current);
+                current?.Dispose();
+                if (meshes is not null)
+                    foreach (var mesh in meshes) mesh.Dispose();
+                throw;
             }
-            else current?.Dispose();
-
-            shadedMeshes = meshes is { Count: > 0 } ? [.. meshes] : null;
-            fallbackShaded = fallback is { Count: > 0 } ? [.. fallback] : null;
         }
 
         public void EnsureWires()
         {
             if (wiresBuilt) return;
-            wiresBuilt = true;
             List<Line>? brepLines = null;
             List<Line>? cLines = null;
             List<Mesh>? wMeshes = null;
@@ -700,108 +755,123 @@ public static class DiffScene
             List<Point3d>? pts = null;
             List<Item>? fallback = null;
 
-            for (int i = 0; i < items.Length; i++)
+            try
             {
-                ref readonly var item = ref items[i];
-                var xf = item.Xform;
-                bool hasXf = !xf.IsIdentity;
-                switch (item.Geometry)
+                for (int i = 0; i < items.Length; i++)
                 {
-                    case Brep brep:
-                        if (GetLocalLinearBrepEdges(brep) is { } localEdges)
-                        {
-                            brepLines ??= [];
-                            if (!hasXf) brepLines.AddRange(localEdges);
-                            else
+                    ref readonly var item = ref items[i];
+                    var xf = item.Xform;
+                    bool hasXf = !xf.IsIdentity;
+                    switch (item.Geometry)
+                    {
+                        case Brep brep:
+                            if (GetLocalLinearBrepEdges(brep) is { } localEdges)
                             {
-                                for (int k = 0; k < localEdges.Length; k++)
+                                brepLines ??= [];
+                                if (!hasXf) brepLines.AddRange(localEdges);
+                                else
                                 {
-                                    var l = localEdges[k];
-                                    brepLines.Add(new Line(xf * l.From, xf * l.To));
+                                    for (int k = 0; k < localEdges.Length; k++)
+                                    {
+                                        var l = localEdges[k];
+                                        brepLines.Add(new Line(xf * l.From, xf * l.To));
+                                    }
                                 }
                             }
-                        }
-                        else (fallback ??= []).Add(item);
-                        break;
+                            else (fallback ??= []).Add(item);
+                            break;
 
-                    case LineCurve lc:
-                        cLines ??= [];
-                        cLines.Add(hasXf ? new Line(xf * lc.Line.From, xf * lc.Line.To) : lc.Line);
-                        break;
-
-                    case PolylineCurve pc when pc.PointCount >= 2 && pc.PointCount <= MaxPolylinePoints:
-                        cLines ??= [];
-                        AddPolylineSegments(cLines, pc, xf, hasXf);
-                        break;
-
-                    case Curve curve:
-                        if (curve.IsLinear())
-                        {
-                            var p0 = curve.PointAtStart;
-                            var p1 = curve.PointAtEnd;
+                        case LineCurve lc:
                             cLines ??= [];
-                            cLines.Add(hasXf ? new Line(xf * p0, xf * p1) : new Line(p0, p1));
-                        }
-                        else if (curve.TryGetPolyline(out var pl) && pl.Count >= 2 && pl.Count <= MaxPolylinePoints)
-                        {
-                            cLines ??= [];
-                            AddPolylineSegments(cLines, pl, xf, hasXf);
-                        }
-                        else (fallback ??= []).Add(item);
-                        break;
+                            cLines.Add(hasXf ? new Line(xf * lc.Line.From, xf * lc.Line.To) : lc.Line);
+                            break;
 
-                    case Mesh mesh:
-                        if (mesh.Vertices.Count == 0 || mesh.Faces.Count == 0) break;
-                        if (mesh.Vertices.Count > MaxSingleMeshVertices)
-                        {
+                        case PolylineCurve pc when pc.PointCount >= 2 && pc.PointCount <= MaxPolylinePoints:
+                            cLines ??= [];
+                            AddPolylineSegments(cLines, pc, xf, hasXf);
+                            break;
+
+                        case Curve curve:
+                            if (curve.IsLinear())
+                            {
+                                var p0 = curve.PointAtStart;
+                                var p1 = curve.PointAtEnd;
+                                cLines ??= [];
+                                cLines.Add(hasXf ? new Line(xf * p0, xf * p1) : new Line(p0, p1));
+                            }
+                            else if (curve.TryGetPolyline(out var pl) && pl.Count >= 2 && pl.Count <= MaxPolylinePoints)
+                            {
+                                cLines ??= [];
+                                AddPolylineSegments(cLines, pl, xf, hasXf);
+                            }
+                            else (fallback ??= []).Add(item);
+                            break;
+
+                        case Mesh mesh:
+                            if (mesh.Vertices.Count == 0 || mesh.Faces.Count == 0) break;
+                            if (mesh.Vertices.Count > MaxSingleMeshVertices)
+                            {
+                                (fallback ??= []).Add(item);
+                                break;
+                            }
+                            if (currentWireMesh is not null && currentWireMesh.Vertices.Count + mesh.Vertices.Count > MaxChunkMeshVertices)
+                            {
+                                currentWireMesh.Compact();
+                                (wMeshes ??= []).Add(currentWireMesh);
+                                currentWireMesh = null;
+                            }
+                            if (!hasXf)
+                            {
+                                currentWireMesh ??= new Mesh();
+                                currentWireMesh.Append(mesh);
+                            }
+                            else
+                            {
+                                using var copy = mesh.DuplicateMesh();
+                                copy.Transform(xf);
+                                currentWireMesh ??= new Mesh();
+                                currentWireMesh.Append(copy);
+                            }
+                            break;
+
+                        case global::Rhino.Geometry.Point pt:
+                            var p = pt.Location;
+                            if (hasXf) p.Transform(xf);
+                            (pts ??= []).Add(p);
+                            break;
+
+                        default:
                             (fallback ??= []).Add(item);
                             break;
-                        }
-                        if (currentWireMesh is not null && currentWireMesh.Vertices.Count + mesh.Vertices.Count > MaxChunkMeshVertices)
-                        {
-                            currentWireMesh.Compact();
-                            (wMeshes ??= []).Add(currentWireMesh);
-                            currentWireMesh = null;
-                        }
-                        if (!hasXf)
-                        {
-                            currentWireMesh ??= new Mesh();
-                            currentWireMesh.Append(mesh);
-                        }
-                        else
-                        {
-                            var copy = mesh.DuplicateMesh();
-                            copy.Transform(xf);
-                            currentWireMesh ??= new Mesh();
-                            currentWireMesh.Append(copy);
-                            copy.Dispose();
-                        }
-                        break;
-
-                    case global::Rhino.Geometry.Point pt:
-                        var p = pt.Location;
-                        if (hasXf) p.Transform(xf);
-                        (pts ??= []).Add(p);
-                        break;
-
-                    default:
-                        (fallback ??= []).Add(item);
-                        break;
+                    }
                 }
-            }
 
-            if (currentWireMesh is not null && currentWireMesh.Vertices.Count > 0)
+                if (currentWireMesh is not null && currentWireMesh.Vertices.Count > 0)
+                {
+                    currentWireMesh.Compact();
+                    (wMeshes ??= []).Add(currentWireMesh);
+                    currentWireMesh = null;
+                }
+                else
+                {
+                    currentWireMesh?.Dispose();
+                    currentWireMesh = null;
+                }
+
+                brepEdgeLines = brepLines is { Count: > 0 } ? [.. brepLines] : null;
+                curveLines = cLines is { Count: > 0 } ? [.. cLines] : null;
+                wireMeshes = wMeshes is { Count: > 0 } ? [.. wMeshes] : null;
+                points = pts is { Count: > 0 } ? [.. pts] : null;
+                fallbackWires = fallback is { Count: > 0 } ? [.. fallback] : null;
+                wiresBuilt = true;
+            }
+            catch
             {
-                currentWireMesh.Compact();
-                (wMeshes ??= []).Add(currentWireMesh);
+                currentWireMesh?.Dispose();
+                if (wMeshes is not null)
+                    foreach (var mesh in wMeshes) mesh.Dispose();
+                throw;
             }
-            else currentWireMesh?.Dispose();
-
-            brepEdgeLines = brepLines is { Count: > 0 } ? [.. brepLines] : null;
-            curveLines = cLines is { Count: > 0 } ? [.. cLines] : null;
-            wireMeshes = wMeshes is { Count: > 0 } ? [.. wMeshes] : null;
-            points = pts is { Count: > 0 } ? [.. pts] : null;
-            fallbackWires = fallback is { Count: > 0 } ? [.. fallback] : null;
         }
 
         private static void FinalizeMesh(Mesh m)
@@ -838,9 +908,13 @@ public static class DiffScene
             EnsureShaded();
             if (shadedMeshes is { Length: > 0 } meshes)
             {
-                var mat = MaterialFor(color, transparency);
-                for (int i = 0; i < meshes.Length; i++)
-                    display.DrawMeshShaded(meshes[i], mat);
+                bool cached = TryGetCachedMaterial(color, transparency, out var mat);
+                try
+                {
+                    for (int i = 0; i < meshes.Length; i++)
+                        display.DrawMeshShaded(meshes[i], mat);
+                }
+                finally { if (!cached) mat.Dispose(); }
             }
             if (fallbackShaded is { Length: > 0 } fallback)
                 DrawVisibleItemsShaded(display, fallback, color, transparency);
@@ -1046,7 +1120,7 @@ public static class DiffScene
                 else if (existing < 0)
                 {
                     var list = multi![key];
-                    if (!list.Contains(chunkIdx)) list.Add(chunkIdx);
+                    if (list[^1] != chunkIdx) list.Add(chunkIdx);
                 }
             }
 

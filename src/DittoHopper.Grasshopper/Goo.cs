@@ -231,24 +231,33 @@ internal static class Geometry
     public static IGH_GeometricGoo? ToGooOwned(GeometryBase? owned, double scale = 1)
     {
         if (owned is null) return null;
-        GeometryBase? copy;
-        switch (owned)
+        GeometryBase? copy = null;
+        try
         {
-            case InstanceReferenceGeometry i:
-                copy = new global::Rhino.Geometry.Point(InsertionPoint(i));
-                owned.Dispose();
-                break;
-            case Extrusion e:
-                copy = e.ToBrep(true);
-                owned.Dispose();
-                break;
-            default:
-                copy = owned;
-                break;
+            switch (owned)
+            {
+                case InstanceReferenceGeometry i:
+                    copy = new global::Rhino.Geometry.Point(InsertionPoint(i));
+                    break;
+                case Extrusion e:
+                    copy = e.ToBrep(true);
+                    break;
+                default:
+                    copy = owned;
+                    owned = null;
+                    break;
+            }
+            if (copy is null) return null;
+            if (scale != 1) copy.Transform(Transform.Scale(Point3d.Origin, scale));
+            var goo = GH_Convert.ToGeometricGoo(copy);
+            if (goo is not null) copy = null;
+            return goo;
         }
-        if (copy is null) return null;
-        if (scale != 1) copy.Transform(Transform.Scale(Point3d.Origin, scale));
-        return GH_Convert.ToGeometricGoo(copy);
+        finally
+        {
+            owned?.Dispose();
+            copy?.Dispose();
+        }
     }
 
     public static Point3d InsertionPoint(InstanceReferenceGeometry i)
