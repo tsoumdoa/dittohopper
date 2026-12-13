@@ -252,6 +252,8 @@ public sealed class ModelDiffComponent : DittoComponent, IReviewHost
         {
             // Even with the solver off: nothing will solve, so nothing listens any more.
             Forget();
+            baseScene = null;
+            subsetCache = null;
             State.Detach();
             Watch(null);
             sources.Release();
@@ -293,6 +295,8 @@ public sealed class ModelDiffComponent : DittoComponent, IReviewHost
         if (solved is null && solvedTally is null)
         {
             Forget();
+            baseScene = null;
+            subsetCache = null;
             State.Detach();
             Watch(null);
         }
@@ -381,12 +385,20 @@ public sealed class ModelDiffComponent : DittoComponent, IReviewHost
             AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, "B's document was closed, so this diff is out of date. Diff the model again.");
 
         da.SetData(0, new ResultGoo(run));
-        da.SetData(1, new ResultGoo(Subset(run, State.Changes)));
+        DiffRun changes;
+        if (subsetCache is { } sc && ReferenceEquals(sc.Run, run) && sc.FilterRevision == State.FilterRevision)
+            changes = sc.Subset;
+        else
+        {
+            changes = Subset(run, State.Changes);
+            subsetCache = (run, State.FilterRevision, changes);
+        }
+        da.SetData(1, new ResultGoo(changes));
         if (State.Focused is { } focus)
         {
             da.SetDataList(2, State.ShownObjects(focus).Select(p => p.B is Guid id
-                ? Geometry.ToGoo(run.B.GeometryOf(id), units.B)
-                : Geometry.ToGoo(run.A.GeometryOf(p.A!.Value), units.A)));
+                ? Geometry.ToGooOwned(run.B.GeometryOf(id), units.B)
+                : Geometry.ToGooOwned(run.A.GeometryOf(p.A!.Value), units.A)));
             BuildFocus(run, focus, doc);
         }
         // Pass as of the start of this solution: a model edited since, or during it before B was read, is never a pass.
@@ -477,7 +489,7 @@ public sealed class ModelDiffComponent : DittoComponent, IReviewHost
         if (State.Focused is { } focus)
         {
             // What the row shows (PanelState.ShownObjects): a tally's rows show all their objects while their chip is on.
-            if (State.ShownObjects(focus).Count > 0) da.SetDataList(2, run.GeometryOf(focus, doc).Select(g => Geometry.ToGoo(g)));
+            if (State.ShownObjects(focus).Count > 0) da.SetDataList(2, run.GeometryOf(focus, doc).Select(g => Geometry.ToGooOwned(g)));
             AddFocus(ShownItems(focus));
         }
         // Pass as of the start of this solution, as for a live B (v3b review, item 5).
@@ -592,12 +604,132 @@ public sealed class ModelDiffComponent : DittoComponent, IReviewHost
     public sealed record Scene(IReadOnlyList<Drawn> Items, IReadOnlyList<Polyline> GhostLines, IReadOnlyList<DiffScene.Item> GhostThin,
         BoundingBox Box, RhinoDoc? Doc)
     {
+        private DiffScene.ChunkedRender? boldRender;
+        private Dictionary<int, DiffScene.RenderChunk?>? cleanFilteredChunks;
+        private (int Start, int Count, BoundingBox Box)[]? ghostChunks;
+
+        internal DiffScene.ChunkedRender<(int Source, bool A, Guid Id)>? BaseRender { get; init; }
+        internal HashSet<(int Source, bool A, Guid Id)>? DirtyKeys { get; init; }
+        internal HashSet<int>? DirtyChunks { get; init; }
+        internal bool Fading { get; init; }
+
         /// <summary>The bold row's items, cached with the rest: what the isolate wash draws on top each frame.</summary>
         public IReadOnlyList<Drawn> Bold { get; } = [.. Items.Where(i => i.Bold)];
+
+        /// <summary>The shaded items (Brep, Mesh, SubD in Added/Modified/Removed), cached for DrawViewportMeshes.</summary>
+        public IReadOnlyList<Drawn> Shaded { get; } = [.. Items.Where(i => i.Item.HasFaces && i.Item.Status is SceneStatus.Added or SceneStatus.Modified or SceneStatus.Removed)];
+
+        private DiffScene.ChunkedRender? GetBoldRender()
+        {
+            if (boldRender is not null) return boldRender;
+            if (Bold.Count == 0) return null;
+            var raw = new DiffScene.Item[Bold.Count];
+            for (int i = 0; i < Bold.Count; i++) raw[i] = Bold[i].Item;
+            return boldRender = DiffScene.ChunkedRender.Build(raw);
+        }
+
+        private DiffScene.RenderChunk? GetEffectiveChunk(int i)
+        {
+            var baseRender = BaseRender!;
+            if (DirtyChunks is null || !DirtyChunks.Contains(i)) return baseRender.Chunks[i];
+            cleanFilteredChunks ??= new Dictionary<int, DiffScene.RenderChunk?>(DirtyChunks.Count);
+            if (!cleanFilteredChunks.TryGetValue(i, out var filtered))
+                cleanFilteredChunks[i] = filtered = baseRender.BuildFilteredChunk(i, DirtyKeys!);
+            return filtered;
+        }
+
+        internal void DrawMeshes(global::Rhino.Display.DisplayPipeline display)
+        {
+            if (BaseRender is { } br)
+            {
+                for (int i = 0; i < br.Chunks.Count; i++)
+                {
+                    if (display.InterruptDrawing()) return;
+                    var chunk = GetEffectiveChunk(i);
+                    if (chunk is null) continue;
+                    if (chunk.Status is not (SceneStatus.Added or SceneStatus.Modified or SceneStatus.Removed)) continue;
+                    chunk.DrawShaded(display, DiffScene.ColorOf(chunk.Status),
+                        Fading ? 0.94 : chunk.Status == SceneStatus.Removed ? 0.75 : 0.6);
+                }
+            }
+            else
+            {
+                foreach (var d in Shaded)
+                    if (!d.Bold)
+                        DiffScene.DrawShaded(display, d.Item, DiffScene.ColorOf(d.Item.Status),
+                            Fading ? 0.94 : d.Item.Status == SceneStatus.Removed ? 0.75 : 0.6);
+            }
+            if (GetBoldRender() is { } boldR)
+            {
+                for (int i = 0; i < boldR.Chunks.Count; i++)
+                {
+                    var chunk = boldR.Chunks[i];
+                    if (chunk.Status is not (SceneStatus.Added or SceneStatus.Modified or SceneStatus.Removed)) continue;
+                    chunk.DrawShaded(display, DiffScene.ColorOf(chunk.Status), chunk.Status == SceneStatus.Removed ? 0.75 : 0.45);
+                }
+            }
+        }
+
+        internal void DrawWires(global::Rhino.Display.DisplayPipeline display, int boldWidth, int fadedAlpha)
+        {
+            if (GetBoldRender() is { } boldR)
+            {
+                for (int i = 0; i < boldR.Chunks.Count; i++)
+                {
+                    var chunk = boldR.Chunks[i];
+                    chunk.DrawWires(display, DiffScene.ColorOf(chunk.Status), boldWidth, isBold: true);
+                }
+            }
+            if (BaseRender is { } br)
+            {
+                for (int i = 0; i < br.Chunks.Count; i++)
+                {
+                    if (display.InterruptDrawing()) return;
+                    var chunk = GetEffectiveChunk(i);
+                    if (chunk is null) continue;
+                    var color = DiffScene.ColorOf(chunk.Status);
+                    if (Fading) color = Color.FromArgb(fadedAlpha, color);
+                    chunk.DrawWires(display, color, chunk.Status == SceneStatus.Unchanged ? 1 : 2, isBold: false);
+                }
+            }
+            var ghost = Color.FromArgb(210, DiffScene.Removed);
+            if (GhostThin.Count > 0) DiffScene.DrawVisibleItemsWires(display, GhostThin, Color.FromArgb(140, ghost), 1);
+            if (GhostLines.Count > 0)
+            {
+                ghostChunks ??= DiffScene.ChunkPolylines(GhostLines);
+                DiffScene.DrawGhostLines(display, GhostLines, ghostChunks, ghost);
+            }
+        }
+
+        internal void DrawBoldOverlay(global::Rhino.Display.DisplayPipeline display)
+        {
+            if (GetBoldRender() is { } boldR)
+            {
+                for (int i = 0; i < boldR.Chunks.Count; i++)
+                {
+                    var chunk = boldR.Chunks[i];
+                    var color = DiffScene.ColorOf(chunk.Status);
+                    if (chunk.Status is SceneStatus.Added or SceneStatus.Modified or SceneStatus.Removed)
+                        chunk.DrawShaded(display, color, chunk.Status == SceneStatus.Removed ? 0.75 : 0.45);
+                    chunk.DrawWires(display, color, 3, isBold: true);
+                }
+            }
+            if (GhostLines.Count > 0)
+            {
+                ghostChunks ??= DiffScene.ChunkPolylines(GhostLines);
+                DiffScene.DrawGhostLines(display, GhostLines, ghostChunks, Color.FromArgb(210, DiffScene.Removed));
+            }
+        }
     }
+
+    private readonly record struct BaseItem(DiffScene.Item Item, (int Source, bool A, Guid Id) Key);
+    private sealed record BaseScene(IReadOnlyList<BaseItem> Items, BoundingBox Box, DiffScene.ChunkedRender<(int Source, bool A, Guid Id)> Render);
 
     private Scene? scene;
     private (int Revision, object? Shown, global::Rhino.UnitSystem? Units, RhinoDoc? Doc, bool Latest) sceneKey;
+    private (object? Shown, int StructureRevision, bool ShowUnchanged, global::Rhino.UnitSystem? Units, RhinoDoc? Doc) baseSceneKey;
+    private BaseScene? baseScene;
+    private (DiffRun Run, int FilterRevision, DiffRun Subset)? subsetCache;
     private (Review? Review, global::Rhino.UnitSystem? Units) itemsKey;
     private readonly Dictionary<ReviewRow, List<DiffScene.Item>> rowItems = new(ReferenceEqualityComparer.Instance);
     private (DiffRun Run, global::Rhino.UnitSystem? Units, List<DiffScene.Item> Items)? unchangedItems;
@@ -677,50 +809,102 @@ public sealed class ModelDiffComponent : DittoComponent, IReviewHost
         }
     }
 
-    private Scene Build(bool latest)
+    private BaseScene GetBaseScene()
     {
-        var items = new List<Drawn>();
-        var lines = new List<Polyline>();
-        var thin = new List<DiffScene.Item>();
+        var key = ((object?)Run ?? Tally, State.StructureRevision, State.ShowUnchanged, SceneUnits, sceneDoc);
+        if (baseScene is not null && baseSceneKey == key) return baseScene;
+        var items = new List<BaseItem>();
         var box = BoundingBox.Empty;
-        if (Run is null && Tally is null) return new Scene(items, lines, thin, box, sceneDoc);
-        // The focused row bold, unless it shows nothing or is collapsed away (review round 1, item 5).
-        var bold = State.Focused;
-        if (bold is not null && !State.IsDrawn(bold)) bold = null;
-        bool fading = latest && State.Isolating && bold is not null;
         var claimed = new HashSet<(int Source, bool A, Guid Id)>();
-        void Batch(IEnumerable<DiffScene.Item> batch, int source, bool isBold)
+        var mine = new HashSet<(int Source, bool A, Guid Id)>();
+        void Batch(IReadOnlyList<DiffScene.Item> batch, int source)
         {
-            var mine = new HashSet<(int, bool, Guid)>();
-            foreach (var item in batch)
+            mine.Clear();
+            for (int i = 0; i < batch.Count; i++)
             {
+                var item = batch[i];
                 var k = (source, item.Status is SceneStatus.Removed or SceneStatus.Previous, item.Id);
                 if (claimed.Contains(k)) continue;
                 mine.Add(k);
-                if (item.Status == SceneStatus.Previous)
-                {
-                    // A's version of the bold row's modified objects: dashed where it has an outline, thin where not.
-                    if (!isBold) continue;
-                    var outline = DiffScene.Outline(item);
-                    if (outline.Count == 0) thin.Add(item);
-                    lines.AddRange(outline);
-                }
-                else items.Add(new Drawn(item, isBold, fading && !isBold));
+                if (item.Status == SceneStatus.Previous) continue;
+                items.Add(new BaseItem(item, k));
                 box.Union(item.Box);
             }
             claimed.UnionWith(mine);
         }
-        ScenePreparation?.Invoke();
-        if (bold is not null) Batch(ShownItems(bold), bold.Part ?? -1, true);
-        foreach (var row in State.Drawn.OrderBy(r => r.Section == ReviewSection.Model))
-            Batch(ShownItems(row), row.Part ?? -1, false);
+        var drawn = State.Drawn;
+        for (int i = 0; i < drawn.Count; i++)
+            if (drawn[i].Section != ReviewSection.Model) Batch(ShownItems(drawn[i]), drawn[i].Part ?? -1);
+        for (int i = 0; i < drawn.Count; i++)
+            if (drawn[i].Section == ReviewSection.Model) Batch(ShownItems(drawn[i]), drawn[i].Part ?? -1);
         if (State.ShowUnchanged && Run is { } run)
         {
             if (unchangedItems is not { } u || !ReferenceEquals(u.Run, run) || u.Units != SceneUnits)
-                unchangedItems = u = (run, SceneUnits, [.. DiffScene.Build(run, false, sceneDoc).Where(i => i.Status == SceneStatus.Unchanged)]);
-            Batch(u.Items, -1, false);
+                unchangedItems = u = (run, SceneUnits, DiffScene.Unchanged(run, sceneDoc));
+            Batch(u.Items, -1);
         }
-        return new Scene(items, lines, thin, box, sceneDoc);
+        baseSceneKey = key;
+        var render = DiffScene.ChunkedRender<(int Source, bool A, Guid Id)>.Build(items, static b => b.Item, static b => b.Key);
+        return baseScene = new BaseScene(items, box, render);
+    }
+
+    private Scene Build(bool latest)
+    {
+        if (Run is null && Tally is null) return new Scene([], [], [], BoundingBox.Empty, sceneDoc);
+        ScenePreparation?.Invoke();
+        var baseResult = GetBaseScene();
+        // The focused row bold, unless it shows nothing or is collapsed away (review round 1, item 5).
+        var bold = State.Focused;
+        if (bold is not null && !State.IsDrawn(bold)) bold = null;
+        bool fading = latest && State.Isolating && bold is not null;
+        if (bold is null)
+        {
+            var all = new List<Drawn>(baseResult.Items.Count);
+            for (int i = 0; i < baseResult.Items.Count; i++)
+                all.Add(new Drawn(baseResult.Items[i].Item, false, false));
+            return new Scene(all, [], [], baseResult.Box, sceneDoc) { BaseRender = baseResult.Render };
+        }
+
+        var boldBatch = ShownItems(bold);
+        int boldSource = bold.Part ?? -1;
+        var boldClaimed = new HashSet<(int Source, bool A, Guid Id)>(boldBatch.Count);
+        var items = new List<Drawn>(baseResult.Items.Count + boldBatch.Count);
+        var lines = new List<Polyline>();
+        var thin = new List<DiffScene.Item>();
+        var box = baseResult.Box;
+        for (int i = 0; i < boldBatch.Count; i++)
+        {
+            var item = boldBatch[i];
+            var k = (boldSource, item.Status is SceneStatus.Removed or SceneStatus.Previous, item.Id);
+            boldClaimed.Add(k);
+            if (item.Status == SceneStatus.Previous)
+            {
+                // A's version of the bold row's modified objects: dashed where it has an outline, thin where not.
+                var outline = DiffScene.OutlineShared(item);
+                if (outline.Count == 0) thin.Add(item);
+                else lines.AddRange(outline);
+                box.Union(item.Box);
+            }
+            else
+            {
+                items.Add(new Drawn(item, true, false));
+                box.Union(item.Box);
+            }
+        }
+        for (int i = 0; i < baseResult.Items.Count; i++)
+        {
+            var b = baseResult.Items[i];
+            if (!boldClaimed.Contains(b.Key))
+                items.Add(new Drawn(b.Item, false, fading));
+        }
+        var dirtyChunks = baseResult.Render.CollectAffectedChunks(boldClaimed);
+        return new Scene(items, lines, thin, box, sceneDoc)
+        {
+            BaseRender = baseResult.Render,
+            DirtyKeys = dirtyChunks is null ? null : boldClaimed,
+            DirtyChunks = dirtyChunks,
+            Fading = fading,
+        };
     }
 
     // ---- Actions from the panel. Each expires only this component, or only redraws the canvas. ----
@@ -1047,6 +1231,8 @@ public sealed class ModelDiffComponent : DittoComponent, IReviewHost
         flagged = null;
         built = null;
         tallied = null;
+        baseScene = null;
+        subsetCache = null;
         base.RemovedFromDocument(document);
     }
 
@@ -1075,11 +1261,8 @@ public sealed class ModelDiffComponent : DittoComponent, IReviewHost
 
     public override void DrawViewportMeshes(IGH_PreviewArgs args)
     {
-        if (Hidden) return;
-        foreach (var d in CurrentScene.Items)
-            if (d.Item.Status is SceneStatus.Added or SceneStatus.Modified or SceneStatus.Removed)
-                DiffScene.DrawShaded(args.Display, d.Item, DiffScene.ColorOf(d.Item.Status),
-                    d.Faded ? 0.94 : d.Item.Status == SceneStatus.Removed ? 0.75 : d.Bold ? 0.45 : 0.6);
+        if (Hidden || args?.Display is null) return;
+        CurrentScene.DrawMeshes(args.Display);
     }
 
     // ---- Isolation: view state, and the wash a pure function of it, checked every frame (review round 3). ----
@@ -1122,37 +1305,16 @@ public sealed class ModelDiffComponent : DittoComponent, IReviewHost
     }
 
     /// <summary>The bold row in full colour, for the wash to draw on top: shaded, bold, and A's dashed ghost.</summary>
-    internal static void DrawBold(global::Rhino.Display.DisplayPipeline display, Scene scene)
-    {
-        foreach (var d in scene.Bold)
-        {
-            var color = DiffScene.ColorOf(d.Item.Status);
-            if (d.Item.Status is SceneStatus.Added or SceneStatus.Modified or SceneStatus.Removed)
-                DiffScene.DrawShaded(display, d.Item, color, d.Item.Status == SceneStatus.Removed ? 0.75 : 0.45);
-            DiffScene.DrawBold(display, d.Item, color, 3);
-        }
-        var ghost = Color.FromArgb(210, DiffScene.Removed);
-        foreach (var line in scene.GhostLines) display.DrawPatternedPolyline(line, ghost, 0x00FF00FF, 1, line.IsClosed);
-    }
+    internal static void DrawBold(global::Rhino.Display.DisplayPipeline display, Scene scene) =>
+        scene.DrawBoldOverlay(display);
 
     public override void DrawViewportWires(IGH_PreviewArgs args)
     {
-        if (Hidden) return;
+        if (Hidden || args is null) return;
         // Grasshopper drew this preview in this viewport this frame: the isolate wash may paint there (review round 4).
         if (args.Viewport is { } viewport) Isolation.PreviewDrawn(this, viewport.Id);
         if (args.Display is null) return;
-        var s = CurrentScene;
-        int bold = Attributes.Selected ? 4 : 3;
-        foreach (var d in s.Items)
-        {
-            var color = DiffScene.ColorOf(d.Item.Status);
-            if (d.Bold) DiffScene.DrawBold(args.Display, d.Item, color, bold);
-            else DiffScene.DrawWires(args.Display, d.Item, d.Faded ? Color.FromArgb(FadedAlpha, color) : color, d.Item.Status == SceneStatus.Unchanged ? 1 : 2);
-        }
-        var ghost = Color.FromArgb(210, DiffScene.Removed);
-        foreach (var item in s.GhostThin) DiffScene.DrawWires(args.Display, item, Color.FromArgb(140, ghost), 1);
-        foreach (var line in s.GhostLines)
-            args.Display.DrawPatternedPolyline(line, ghost, 0x00FF00FF, 1, line.IsClosed);
+        CurrentScene.DrawWires(args.Display, Attributes.Selected ? 4 : 3, FadedAlpha);
     }
 
     // ---- The menu: Compact. ----

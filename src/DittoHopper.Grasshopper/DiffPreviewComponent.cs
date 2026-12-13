@@ -16,6 +16,7 @@ public sealed class DiffPreviewComponent : DittoComponent
 {
     private readonly List<DiffScene.Item> items = [];
     private BoundingBox box = BoundingBox.Empty;
+    private DiffScene.ChunkedRender? render;
 
     public DiffPreviewComponent()
         : base("Diff Preview", "Preview",
@@ -43,11 +44,15 @@ public sealed class DiffPreviewComponent : DittoComponent
     {
         items.Clear();
         box = BoundingBox.Empty;
+        render = null;
         base.ClearData();
     }
 
+    private DiffScene.ChunkedRender Render => render ??= DiffScene.ChunkedRender.Build(items);
+
     protected override void SolveInstance(IGH_DataAccess da)
     {
+        render = null;
         bool ghost = true;
         da.GetData(1, ref ghost);
         var doc = OnPingDocument()?.RhinoDocument ?? RhinoDoc.ActiveDoc;
@@ -77,15 +82,13 @@ public sealed class DiffPreviewComponent : DittoComponent
 
     public override void DrawViewportMeshes(IGH_PreviewArgs args)
     {
-        foreach (var item in items)
-            if (item.Status is Status.Added or Status.Modified or Status.Removed)
-                DiffScene.DrawShaded(args.Display, item, DiffScene.ColorOf(item.Status), item.Status == Status.Removed ? 0.75 : 0.45);
+        if (args?.Display is null || items.Count == 0) return;
+        Render.DrawShadedPreview(args.Display);
     }
 
     public override void DrawViewportWires(IGH_PreviewArgs args)
     {
-        int bold = Attributes.Selected ? 3 : 2;
-        foreach (var item in items)
-            DiffScene.DrawWires(args.Display, item, DiffScene.ColorOf(item.Status), item.Status is Status.Unchanged or Status.Previous ? 1 : bold);
+        if (args?.Display is null || items.Count == 0) return;
+        Render.DrawWiresPreview(args.Display, Attributes.Selected ? 3 : 2);
     }
 }

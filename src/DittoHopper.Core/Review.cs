@@ -137,11 +137,13 @@ public sealed class Review
     /// <summary>The Model section's sub-groups: one per table with events, then the document.</summary>
     public IReadOnlyList<ReviewGroup> ModelGroups { get; private init; } = [];
 
-    private IReadOnlyList<ReviewGroup> byChange = [], byObject = [];
+    private IReadOnlyList<ReviewGroup> byChange = [];
+    private Lazy<IReadOnlyList<ReviewGroup>> byObject = new(() => []);
     private IReadOnlyList<ReviewRow>? rowsByChange, rowsByObject;
+    private IReadOnlyDictionary<string, TableEvent>? eventsById;
 
     /// <summary>The Objects section's sub-groups, by change (Geometry, Attributes) or by object (Geometry, Attributes only).</summary>
-    public IReadOnlyList<ReviewGroup> ObjectGroups(ObjectGrouping grouping) => grouping == ObjectGrouping.ByObject ? byObject : byChange;
+    public IReadOnlyList<ReviewGroup> ObjectGroups(ObjectGrouping grouping) => grouping == ObjectGrouping.ByObject ? byObject.Value : byChange;
 
     /// <summary>Every sub-group in display order: Model's, then Objects' in <paramref name="grouping"/>.</summary>
     public IReadOnlyList<ReviewGroup> GroupsOf(ObjectGrouping grouping) => [.. ModelGroups, .. ObjectGroups(grouping)];
@@ -197,33 +199,79 @@ public sealed class Review
         var r = run.Result;
         // An instance whose only change comes through an edited definition (nested in its own) is listed under that
         // definition's Model row, as its child, never under Objects.
-        var through = r.ChangeSets.Where(s => s.Change?.Property == PropertyKind.BlockContent && s.RootCauseEventId is not null).ToList();
-        var caused = through.GroupBy(s => s.RootCauseEventId!).ToDictionary(g => g.Key, g => (IReadOnlyList<ChangeSet>)[.. g], StringComparer.Ordinal);
-        var objectSets = r.ChangeSets.Except(through).ToList();
-
-        var model = new List<ReviewRow>();
-        foreach (var e in r.TableEvents.Where(e => !IsDocumentText(e)))
-            model.Add(EventRow(run, e, caused.GetValueOrDefault(e.Id) ?? []));
-        if (r.TableEvents.Where(IsDocumentText).ToList() is { Count: > 0 } text) model.Add(DocumentTextRow(text));
-
-        var byChange = new List<ReviewRow>();
-        var keys = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var s in objectSets)
+        var caused = new Dictionary<string, List<ChangeSet>>(StringComparer.Ordinal);
+        var objectSets = new List<ChangeSet>(r.ChangeSets.Count);
+        for (int i = 0; i < r.ChangeSets.Count; i++)
         {
+            var s = r.ChangeSets[i];
+            if (s.Change?.Property == PropertyKind.BlockContent && s.RootCauseEventId is { } causeId)
+            {
+                if (!caused.TryGetValue(causeId, out var list)) caused[causeId] = list = [];
+                list.Add(s);
+            }
+            else objectSets.Add(s);
+        }
+
+        var eventsById = new Dictionary<string, TableEvent>(r.TableEvents.Count, StringComparer.Ordinal);
+        for (int i = 0; i < r.TableEvents.Count; i++) eventsById.TryAdd(r.TableEvents[i].Id, r.TableEvents[i]);
+        var tableMatches = new Dictionary<(TableKind, Guid), TableMatch>(r.TableMatches.Count);
+        for (int i = 0; i < r.TableMatches.Count; i++)
+        {
+            var m = r.TableMatches[i];
+            tableMatches.TryAdd((m.Table, m.A), m);
+        }
+
+        var model = new List<ReviewRow>(r.TableEvents.Count);
+        List<TableEvent>? docText = null;
+        for (int i = 0; i < r.TableEvents.Count; i++)
+        {
+            var e = r.TableEvents[i];
+            if (IsDocumentText(e)) (docText ??= []).Add(e);
+            else model.Add(EventRow(run, e, caused.GetValueOrDefault(e.Id) ?? (IReadOnlyList<ChangeSet>)[], tableMatches));
+        }
+        if (docText is not null) model.Add(DocumentTextRow(docText));
+
+        var userTextByKey = new Dictionary<string, List<ChangeSet>>(StringComparer.Ordinal);
+        for (int i = 0; i < objectSets.Count; i++)
+        {
+            var s = objectSets[i];
+            if (s.Change is { Property: PropertyKind.UserText, Key: { } key })
+            {
+                if (!userTextByKey.TryGetValue(key, out var list)) userTextByKey[key] = list = [];
+                list.Add(s);
+            }
+        }
+        var byChange = new List<ReviewRow>(objectSets.Count);
+        var keys = new HashSet<string>(userTextByKey.Count, StringComparer.Ordinal);
+        for (int i = 0; i < objectSets.Count; i++)
+        {
+            var s = objectSets[i];
             // User text: one row per key, where its first set was, with a child per value change.
             if (s.Change is { Property: PropertyKind.UserText, Key: { } key })
             {
-                if (keys.Add(key)) byChange.Add(UserTextRow(run, key, [.. objectSets.Where(x => x.Change is { Property: PropertyKind.UserText } c && c.Key == key)]));
+                if (keys.Add(key)) byChange.Add(UserTextRow(run, key, userTextByKey[key]));
             }
-            else byChange.Add(SetRow(run, s));
+            else byChange.Add(SetRow(run, s, eventsById));
         }
 
         var modelGroups = Grouped(r, model);
         var changeGroups = Grouped(r, byChange);
-        int needs = modelGroups.Concat(changeGroups).Sum(g => g.Rows.Count(x => x.NeedsLook));
+        int needs = 0;
+        for (int i = 0; i < modelGroups.Count; i++)
+        {
+            var rows = modelGroups[i].Rows;
+            for (int j = 0; j < rows.Count; j++) if (rows[j].NeedsLook) needs++;
+        }
+        for (int i = 0; i < changeGroups.Count; i++)
+        {
+            var rows = changeGroups[i].Rows;
+            for (int j = 0; j < rows.Count; j++) if (rows[j].NeedsLook) needs++;
+        }
         var patterns = new LayerPatterns(gate ?? []);
+        var (unchangedSummary, unchangedLayers) = BuildUnchanged(run);
         return new Review(run)
         {
+            eventsById = eventsById,
             Header = Describe.Sides(r),
             Sentence = DiffSummary.Sentence(r),
             Chips =
@@ -237,9 +285,9 @@ public sealed class Review
             ],
             ModelGroups = modelGroups,
             byChange = changeGroups,
-            byObject = Grouped(r, ObjectRows(run, objectSets)),
-            UnchangedSummary = UnchangedLine(run),
-            Unchanged = UnchangedLayers(run),
+            byObject = new Lazy<IReadOnlyList<ReviewGroup>>(() => Grouped(r, ObjectRows(run, objectSets))),
+            UnchangedSummary = unchangedSummary,
+            Unchanged = unchangedLayers,
             Gate = patterns.MatchesAll ? null : Core.Gate.Check(run, patterns),
         };
     }
@@ -279,14 +327,37 @@ public sealed class Review
     public static bool IsGeometry(ChangeSet s) => s.Kind != ChangeKind.Modified
         || s.Change?.Property is null or PropertyKind.Transform or PropertyKind.Geometry or PropertyKind.Block or PropertyKind.BlockContent or PropertyKind.Pairing;
 
-    private static ReviewRow EventRow(DiffIndex run, TableEvent e, IReadOnlyList<ChangeSet> caused)
+    private static ReviewRow EventRow(DiffIndex run, TableEvent e, IReadOnlyList<ChangeSet> caused,
+        Dictionary<(TableKind, Guid), TableMatch> tableMatches)
     {
         var objects = run.ObjectsOf(e);
         int count = e.AffectedObjects > 0 ? e.AffectedObjects : objects.Count;
         // An edited definition lists its instances as children: the objects it changes, B's when they are there.
-        IReadOnlyList<ReviewRow> children = e is { Table: TableKind.Block, Property: PropertyKind.Content }
-            ? [.. objects.Select(p => InstanceRow(run, e, p, [.. caused.Where(s => s.Objects.Contains(p))])).OrderBy(x => x.Name, StringComparer.OrdinalIgnoreCase)]
-            : [];
+        IReadOnlyList<ReviewRow> children = [];
+        if (e is { Table: TableKind.Block, Property: PropertyKind.Content })
+        {
+            var byPair = new Dictionary<ObjectPair, List<ChangeSet>>();
+            for (int i = 0; i < caused.Count; i++)
+            {
+                var cs = caused[i];
+                for (int j = 0; j < cs.Objects.Count; j++)
+                {
+                    var p = cs.Objects[j];
+                    if (!byPair.TryGetValue(p, out var list)) byPair[p] = list = [];
+                    list.Add(cs);
+                }
+            }
+            var kids = new List<ReviewRow>(objects.Count);
+            for (int i = 0; i < objects.Count; i++)
+            {
+                var p = objects[i];
+                kids.Add(InstanceRow(run, e, p, byPair.GetValueOrDefault(p) ?? (IReadOnlyList<ChangeSet>)[]));
+            }
+            children = [.. kids.OrderBy(x => x.Name, StringComparer.OrdinalIgnoreCase)];
+        }
+        IReadOnlyList<string> flags;
+        if (e.Flags.Count == 0 && caused.All(s => s.Flags.Count == 0)) flags = [];
+        else flags = [.. e.Flags.Concat(caused.SelectMany(s => s.Flags)).Distinct().Select(Detectors.Label)];
         return new ReviewRow
         {
             Id = e.Id,
@@ -297,10 +368,10 @@ public sealed class Review
             Layer = count > 0 ? Describe.Plural(count, Describe.Affected(e)) : "",
             // The instance changes the definition causes carry their own flags (on a locked layer, say): the row needs a look
             // when the definition or any instance does (review round 1, item 3).
-            Flags = [.. e.Flags.Concat(caused.SelectMany(s => s.Flags)).Distinct().Select(Detectors.Label)],
+            Flags = flags,
             NeedsLook = e.NeedsLook || caused.Any(s => s.NeedsLook),
             Ignorable = Core.Gate.Ignorable(e),
-            Badge = EventBadge(run.Result, e),
+            Badge = EventBadge(tableMatches, e),
             Objects = objects,
             Event = e,
             Events = [e],
@@ -311,13 +382,13 @@ public sealed class Review
 
     private static ReviewRow InstanceRow(DiffIndex run, TableEvent e, ObjectPair p, IReadOnlyList<ChangeSet> sets) => new()
     {
-        Id = StableId.From("instance", e.Id, p.A?.ToString("N"), p.B?.ToString("N")),
+        Id = PairId("instance", p, e.Id),
         Key = $"instance:{e.Id}:{p.A:N}:{p.B:N}",
         Group = ReviewGroupKind.Blocks,
         Status = ReviewStatus.Event,
-        Name = NamesOf(run, [p]),
+        Name = NamesOf(run, p),
         Description = (p.B is Guid b ? run.LayerOfB(b) : run.LayerOfA(p.A!.Value)) ?? "",
-        Badge = Badge(run, [p]),
+        Badge = Badge(run, p),
         Objects = [p],
         Events = [e],
         Sets = sets,
@@ -348,9 +419,8 @@ public sealed class Review
         };
     }
 
-    private static ReviewRow SetRow(DiffIndex run, ChangeSet s)
+    private static ReviewRow SetRow(DiffIndex run, ChangeSet s, IReadOnlyDictionary<string, TableEvent> eventsById)
     {
-        var r = run.Result;
         var status = s.Kind switch
         {
             ChangeKind.Added => ReviewStatus.Added,
@@ -366,7 +436,7 @@ public sealed class Review
             _ => $"{Describe.Plural(s.Objects.Count, "object")} removed",
         };
         string description = Capital(change);
-        if (s.RootCauseEventId is { } id && r.TableEvents.FirstOrDefault(e => e.Id == id) is { } cause)
+        if (s.RootCauseEventId is { } id && eventsById.TryGetValue(id, out var cause))
             description += " · cause: " + Describe.Cause(cause);
         return new ReviewRow
         {
@@ -376,7 +446,7 @@ public sealed class Review
             Name = NamesOf(run, s.Objects),
             Description = description,
             Layer = s.Layer ?? Describe.Layers(run.LayersOf(s)),
-            Flags = FlagsOf([s]),
+            Flags = FlagsOf(s),
             NeedsLook = s.NeedsLook,
             Badge = Badge(run, s.Objects),
             Objects = s.Objects,
@@ -442,37 +512,56 @@ public sealed class Review
     {
         var order = new List<ObjectPair>();
         var of = new Dictionary<ObjectPair, List<ChangeSet>>();
-        foreach (var s in sets)
-            foreach (var p in s.Objects)
+        for (int i = 0; i < sets.Count; i++)
+        {
+            var s = sets[i];
+            var objs = s.Objects;
+            for (int j = 0; j < objs.Count; j++)
             {
+                var p = objs[j];
                 if (!of.TryGetValue(p, out var list)) { of[p] = list = []; order.Add(p); }
                 list.Add(s);
             }
-        foreach (var p in order)
+        }
+        var sb = new System.Text.StringBuilder();
+        for (int i = 0; i < order.Count; i++)
         {
+            var p = order[i];
             var list = of[p];
             var geometry = run.GeometryOf(p);
-            var status = list.Any(s => s.Kind == ChangeKind.Added) ? ReviewStatus.Added
-                : list.Any(s => s.Kind == ChangeKind.Removed) ? ReviewStatus.Removed
-                : list.All(Describe.IsPairing) ? ReviewStatus.Pairing : ReviewStatus.Modified;
-            string text = string.Join(" · ", list.Select(s => s.Kind switch
+            bool hasAdded = false, hasRemoved = false, allPairing = true, anyGeometry = false, anyLook = false;
+            sb.Clear();
+            for (int j = 0; j < list.Count; j++)
             {
-                ChangeKind.Added => "added",
-                ChangeKind.Removed => "removed",
-                _ => s.Change is { } c ? Describe.Change(c, geometry) : "changed",
-            }));
+                var s = list[j];
+                if (s.Kind == ChangeKind.Added) hasAdded = true;
+                else if (s.Kind == ChangeKind.Removed) hasRemoved = true;
+                if (!Describe.IsPairing(s)) allPairing = false;
+                if (IsGeometry(s)) anyGeometry = true;
+                if (s.NeedsLook) anyLook = true;
+                if (j > 0) sb.Append(" · ");
+                sb.Append(s.Kind switch
+                {
+                    ChangeKind.Added => "added",
+                    ChangeKind.Removed => "removed",
+                    _ => s.Change is { } c ? Describe.Change(c, geometry) : "changed",
+                });
+            }
+            var status = hasAdded ? ReviewStatus.Added
+                : hasRemoved ? ReviewStatus.Removed
+                : allPairing ? ReviewStatus.Pairing : ReviewStatus.Modified;
             yield return new ReviewRow
             {
-                Id = StableId.From("object", p.A?.ToString("N"), p.B?.ToString("N")),
+                Id = PairId("object", p),
                 Key = $"object:{p.A:N}:{p.B:N}",
-                Group = list.Any(IsGeometry) ? ReviewGroupKind.Geometry : ReviewGroupKind.AttributesOnly,
+                Group = anyGeometry ? ReviewGroupKind.Geometry : ReviewGroupKind.AttributesOnly,
                 Status = status,
-                Name = NamesOf(run, [p]),
-                Description = Capital(text),
+                Name = NamesOf(run, p),
+                Description = Capital(sb.ToString()),
                 Layer = (p.B is Guid b ? run.LayerOfB(b) : run.LayerOfA(p.A!.Value)) ?? "",
                 Flags = FlagsOf(list),
-                NeedsLook = list.Any(s => s.NeedsLook),
-                Badge = Badge(run, [p]),
+                NeedsLook = anyLook,
+                Badge = Badge(run, p),
                 Objects = [p],
                 Set = list.Count == 1 ? list[0] : null,
                 Sets = list,
@@ -480,30 +569,102 @@ public sealed class Review
         }
     }
 
+    private static string PairId(string prefix, ObjectPair p, string? first = null)
+    {
+        var hash = new System.IO.Hashing.XxHash64();
+        if (first is not null) StableId.AppendPart(hash, first);
+        StableId.AppendGuidN(hash, p.A);
+        StableId.AppendGuidN(hash, p.B);
+        return StableId.Finish(prefix, hash);
+    }
+
     /// <summary>Detector flags as labels, once each; a pairing's fuzzy-match flag is left out (its description says it).</summary>
-    private static List<string> FlagsOf(IEnumerable<ChangeSet> sets) =>
-        [.. sets.SelectMany(s => Describe.IsPairing(s) ? [] : s.Flags).Distinct().Select(Detectors.Label)];
+    private static IReadOnlyList<string> FlagsOf(ChangeSet s)
+    {
+        if (s.Flags.Count == 0 || Describe.IsPairing(s)) return [];
+        if (s.Flags.Count == 1) return [Detectors.Label(s.Flags[0])];
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        var result = new List<string>(s.Flags.Count);
+        for (int i = 0; i < s.Flags.Count; i++)
+            if (seen.Add(s.Flags[i])) result.Add(Detectors.Label(s.Flags[i]));
+        return result;
+    }
+
+    private static IReadOnlyList<string> FlagsOf(IEnumerable<ChangeSet> sets)
+    {
+        if (sets is IReadOnlyList<ChangeSet> list)
+        {
+            bool any = false;
+            for (int i = 0; i < list.Count; i++)
+                if (list[i].Flags.Count > 0 && !Describe.IsPairing(list[i])) { any = true; break; }
+            if (!any) return [];
+        }
+        HashSet<string>? seen = null;
+        List<string>? result = null;
+        foreach (var s in sets)
+        {
+            if (s.Flags.Count == 0 || Describe.IsPairing(s)) continue;
+            for (int i = 0; i < s.Flags.Count; i++)
+            {
+                string f = s.Flags[i];
+                if ((seen ??= new HashSet<string>(StringComparer.Ordinal)).Add(f))
+                    (result ??= []).Add(Detectors.Label(f));
+            }
+        }
+        return result ?? (IReadOnlyList<string>)[];
+    }
+
+    private static string NamesOf(DiffIndex run, ObjectPair p) =>
+        p.B is Guid b ? Describe.Object(run.ObjectB(b), b) : Describe.Object(run.ObjectA(p.A!.Value), p.A.Value);
 
     /// <summary>The objects' names, sorted, or "212 objects" past <see cref="Names"/>; with <paramref name="list"/>, "A, B, C and 2 more".</summary>
     private static string NamesOf(DiffIndex run, IReadOnlyList<ObjectPair> objects, bool list = false)
     {
-        if (objects.Count > Names && !list) return Describe.Plural(objects.Count, "object");
-        var names = objects.Select(p => p.B is Guid b ? Describe.Object(run.ObjectB(b), b) : Describe.Object(run.ObjectA(p.A!.Value), p.A.Value))
-            .Order(StringComparer.OrdinalIgnoreCase).ToList();
-        return names.Count > Names ? string.Join(", ", names.Take(Names)) + $" and {Describe.Count(names.Count - Names)} more" : string.Join(", ", names);
+        int count = objects.Count;
+        if (count == 0) return "";
+        if (count == 1) return NamesOf(run, objects[0]);
+        if (count > Names && !list) return Describe.Plural(count, "object");
+        var cmp = StringComparer.OrdinalIgnoreCase;
+        string? n0 = null, n1 = null, n2 = null;
+        for (int i = 0; i < count; i++)
+        {
+            string s = NamesOf(run, objects[i]);
+            if (n0 is null || cmp.Compare(s, n0) < 0) { n2 = n1; n1 = n0; n0 = s; }
+            else if (n1 is null || cmp.Compare(s, n1) < 0) { n2 = n1; n1 = s; }
+            else if (n2 is null || cmp.Compare(s, n2) < 0) { n2 = s; }
+        }
+        return count switch
+        {
+            2 => $"{n0}, {n1}",
+            3 => $"{n0}, {n1}, {n2}",
+            _ => $"{n0}, {n1}, {n2} and {Describe.Count(count - Names)} more",
+        };
+    }
+
+    private static string Badge(DiffIndex run, ObjectPair p)
+    {
+        var m = p.A is Guid a ? run.MatchOfA(a) : null;
+        return m is null ? "—" : Describe.Evidence(m);
     }
 
     /// <summary>The weakest evidence among the pairs, so a fuzzy pairing never hides behind a certain one.</summary>
-    private static string Badge(DiffIndex run, IEnumerable<ObjectPair> objects)
+    private static string Badge(DiffIndex run, IReadOnlyList<ObjectPair> objects)
     {
-        var weakest = objects.Select(p => p.A is Guid a ? run.MatchOfA(a) : null).OfType<Match>()
-            .OrderByDescending(m => m.By).ThenBy(m => m.Confidence).FirstOrDefault();
+        Match? weakest = null;
+        for (int i = 0; i < objects.Count; i++)
+        {
+            if (objects[i].A is not Guid a) continue;
+            var m = run.MatchOfA(a);
+            if (m is null) continue;
+            if (weakest is null || m.By > weakest.By || (m.By == weakest.By && m.Confidence < weakest.Confidence))
+                weakest = m;
+        }
         return weakest is null ? "—" : Describe.Evidence(weakest);
     }
 
-    private static string EventBadge(DiffResult r, TableEvent e)
+    private static string EventBadge(Dictionary<(TableKind, Guid), TableMatch> tableMatches, TableEvent e)
     {
-        var m = e.A is Guid a ? r.TableMatches.FirstOrDefault(t => t.Table == e.Table && t.A == a) : null;
+        var m = e.A is Guid a && tableMatches.TryGetValue((e.Table, a), out var found) ? found : null;
         return m?.By switch
         {
             null => "—",
@@ -534,8 +695,10 @@ public sealed class Review
         why.AddRange(flags.Select(Detectors.Describe));
         if (row.Event is null)
             foreach (var id in row.Sets.Select(s => s.RootCauseEventId).OfType<string>().Distinct())
-                if (r.TableEvents.FirstOrDefault(x => x.Id == id) is { } cause)
-                    why.Add("Cause: " + Describe.Cause(cause) + ".");
+            {
+                var cause = eventsById is not null ? eventsById.GetValueOrDefault(id) : r.TableEvents.FirstOrDefault(x => x.Id == id);
+                if (cause is not null) why.Add("Cause: " + Describe.Cause(cause) + ".");
+            }
         if (row.Event is { } t)
         {
             if (t is { Table: TableKind.Layer, Kind: TableEventKind.PropertyChanged, AffectedObjects: > 0 }
@@ -558,15 +721,52 @@ public sealed class Review
         else
         {
             // The row's own changes first, then anything else that changed on the same objects.
-            var sets = row.Sets.Concat(row.Objects.SelectMany(Run.SetsOf)).DistinctBy(s => s.Id);
+            var seenIds = new HashSet<string>(StringComparer.Ordinal);
+            var seenChanges = new HashSet<CardChange>();
+            changed = new List<CardChange>(Math.Min(CardChanges, row.Sets.Count + 4));
             var single = row.Objects.Count == 1 ? row.Objects[0] : (ObjectPair?)null;
-            changed = [.. sets.Select(s => SetChange(s, single)).Distinct().Take(CardChanges)];
+            bool AddSet(ChangeSet s)
+            {
+                if (!seenIds.Add(s.Id)) return false;
+                var cc = SetChange(s, single);
+                if (seenChanges.Add(cc))
+                {
+                    changed.Add(cc);
+                    if (changed.Count >= CardChanges) return true;
+                }
+                return false;
+            }
+            bool full = false;
+            for (int i = 0; i < row.Sets.Count && !full; i++) full = AddSet(row.Sets[i]);
+            for (int i = 0; i < row.Objects.Count && !full; i++)
+            {
+                var setsOf = Run.SetsOf(row.Objects[i]);
+                for (int j = 0; j < setsOf.Count && !full; j++) full = AddSet(setsOf[j]);
+            }
         }
 
         IReadOnlyList<string> unchanged = [];
-        var pairs = row.Objects.Where(p => p.A is not null && p.B is not null).ToList();
-        if (row.Events.Count == 0 && pairs.Count > 0)
-            unchanged = pairs.Select(UnchangedOf).Aggregate((x, y) => [.. x.Intersect(y)]);
+        if (row.Events.Count == 0 && row.Objects.Count > 0)
+        {
+            bool anyInstance = false, anyNonInstance = false;
+            uint changedMask = 0;
+            for (int i = 0; i < row.Objects.Count; i++)
+            {
+                var p = row.Objects[i];
+                if (p.A is null || p.B is null) continue;
+                if (Run.ObjectB(p.B.Value)?.Kind == ObjectKind.InstanceReference) anyInstance = true;
+                else anyNonInstance = true;
+                var pairSets = Run.SetsOf(p);
+                for (int j = 0; j < pairSets.Count; j++)
+                {
+                    var s = pairSets[j];
+                    if (s.Kind == ChangeKind.Modified && s.Change is { } c)
+                        changedMask |= 1u << (int)c.Property;
+                }
+            }
+            if (anyInstance || anyNonInstance)
+                unchanged = Vocabulary.UnchangedIntersection(r.Settings.Toggles, anyInstance, anyNonInstance, changedMask);
+        }
         List<DiffLine> notes = row.Event is { Property: PropertyKind.Notes } n ? [.. TextDiff.Lines(n.From, n.To).Where(l => l.Kind != 0)] : [];
         IReadOnlyList<DiffLine> diff = notes.Count > DiffLines
             ? [.. notes.Take(DiffLines - 1), new DiffLine(0, $"… and {Describe.Count(notes.Count - DiffLines + 1)} more lines")]
@@ -574,24 +774,20 @@ public sealed class Review
         return new ReviewCard(status, row.Name, row.Badge, meta, changed, why, unchanged) { Diff = diff };
     }
 
-    private CardChange SetChange(ChangeSet s, ObjectPair? single)
+    private CardChange SetChange(ChangeSet s, ObjectPair? single) => s.Kind switch
     {
-        string layer = Describe.Layers(Run.LayersOf(s));
-        return s.Kind switch
+        ChangeKind.Added => CardChange.Described("object", $"added on {s.Layer ?? Describe.Layers(Run.LayersOf(s))}"),
+        ChangeKind.Removed => CardChange.Described("object", $"removed from {s.Layer ?? Describe.Layers(Run.LayersOf(s))}"),
+        _ => s.Change is not { } c ? CardChange.Described("object", "changed") : c.Property switch
         {
-            ChangeKind.Added => CardChange.Described("object", $"added on {layer}"),
-            ChangeKind.Removed => CardChange.Described("object", $"removed from {layer}"),
-            _ => s.Change is not { } c ? CardChange.Described("object", "changed") : c.Property switch
-            {
-                PropertyKind.Transform or PropertyKind.Geometry =>
-                    CardChange.Described(Describe.Name(c.Property), Describe.Change(c, single is { } p ? Run.GeometryOf(p) : null, full: true)),
-                PropertyKind.UserText => new($"user text {c.Key}", c.From, c.To),
-                PropertyKind.BlockContent => CardChange.Described($"nested block {c.Key}", "edited"),
-                PropertyKind.Pairing => CardChange.Described("pairing", "needs review"),
-                _ => new(Describe.Name(c.Property), Describe.Value(c.From, c.FromSource), Describe.Value(c.To, c.ToSource)),
-            },
-        };
-    }
+            PropertyKind.Transform or PropertyKind.Geometry =>
+                CardChange.Described(Describe.Name(c.Property), Describe.Change(c, single is { } p ? Run.GeometryOf(p) : null, full: true)),
+            PropertyKind.UserText => new($"user text {c.Key}", c.From, c.To),
+            PropertyKind.BlockContent => CardChange.Described($"nested block {c.Key}", "edited"),
+            PropertyKind.Pairing => CardChange.Described("pairing", "needs review"),
+            _ => new(Describe.Name(c.Property), Describe.Value(c.From, c.FromSource), Describe.Value(c.To, c.ToSource)),
+        },
+    };
 
     private static List<CardChange> EventChanges(TableEvent e) => e switch
     {
@@ -628,43 +824,77 @@ public sealed class Review
         return Vocabulary.Unchanged(run.Result.Settings.Toggles, instance, changed);
     }
 
-    private static string UnchangedLine(DiffIndex run)
+    private static (string Summary, List<UnchangedLayer> Layers) BuildUnchanged(DiffIndex run)
     {
         var r = run.Result;
         // Everything switched on: what an ordinary object is compared on, then block, for block instances.
         var compared = Vocabulary.Unchanged(r.Settings.Toggles, instance: false, []).Union(Vocabulary.Unchanged(r.Settings.Toggles, instance: true, []));
-        int through = Identical(run).Count(m => run.ChangedThroughTables.Contains(m.B));
-        string text = $"{Describe.Count(r.UnchangedObjects)} of {Describe.Plural(run.ObjectsInA, "object")} " +
+
+        var onLayer = new Dictionary<Guid, int>(run.ModelA.Layers.Count);
+        for (int i = 0; i < run.ModelA.Objects.Count; i++)
+        {
+            var lid = run.ModelA.Objects[i].LayerId;
+            onLayer[lid] = onLayer.GetValueOrDefault(lid) + 1;
+        }
+
+        int throughTotal = 0;
+        var byLayer = new Dictionary<Guid, List<(Match Match, ObjectRecord Record)>>();
+        var matches = r.Matches;
+        var throughTables = run.ChangedThroughTables;
+        for (int i = 0; i < matches.Count; i++)
+        {
+            var m = matches[i];
+            if (run.SetsOf(new ObjectPair(m.A, m.B)).Count != 0) continue;
+            if (throughTables.Contains(m.B)) throughTotal++;
+            var rec = run.ObjectA(m.A);
+            if (rec is null) continue;
+            if (!byLayer.TryGetValue(rec.LayerId, out var list)) byLayer[rec.LayerId] = list = [];
+            list.Add((m, rec));
+        }
+
+        string summary = $"{Describe.Count(r.UnchangedObjects)} of {Describe.Plural(run.ObjectsInA, "object")} " +
             $"{(r.UnchangedObjects == 1 ? "is" : "are")} identical in every property compared: {string.Join(", ", compared)}.";
-        if (through > 0)
-            text += $" {Describe.Count(through)} of them look different only because a layer, block, material or linetype they use changed.";
-        return text;
+        if (throughTotal > 0)
+            summary += $" {Describe.Count(throughTotal)} of them look different only because a layer, block, material or linetype they use changed.";
+
+        var layers = new List<UnchangedLayer>(byLayer.Count);
+        var layerPathsA = run.LayerPathsA;
+        foreach (var (layerId, items) in byLayer)
+        {
+            int through = 0;
+            for (int i = 0; i < items.Count; i++)
+                if (throughTables.Contains(items[i].Match.B)) through++;
+            layers.Add(new UnchangedLayer(
+                layerPathsA.GetValueOrDefault(layerId) ?? "?",
+                items.Count,
+                onLayer.GetValueOrDefault(layerId),
+                through,
+                TopUnchangedNames(items)));
+        }
+        layers.Sort((x, y) => StringComparer.OrdinalIgnoreCase.Compare(x.Path, y.Path));
+        return (summary, layers);
     }
 
-    /// <summary>Matched pairs in no change set: the identical objects.</summary>
-    private static IEnumerable<Match> Identical(DiffIndex run) =>
-        run.Result.Matches.Where(m => run.SetsOf(new ObjectPair(m.A, m.B)).Count == 0);
-
-    private static List<UnchangedLayer> UnchangedLayers(DiffIndex run)
+    private static string TopUnchangedNames(List<(Match Match, ObjectRecord Record)> items)
     {
-        var onLayer = run.ModelA.Objects.GroupBy(o => o.LayerId).ToDictionary(g => g.Key, g => g.Count());
-        return [.. Identical(run)
-            .Select(m => (Match: m, Record: run.ObjectA(m.A)))
-            .Where(x => x.Record is not null)
-            .GroupBy(x => x.Record!.LayerId)
-            .Select(g =>
-            {
-                var items = g.ToList();
-                var names = items.Select(x => Describe.Object(x.Record, x.Match.A)).Order(StringComparer.OrdinalIgnoreCase).Take(Names).ToList();
-                if (items.Count > Names) names.Add($"and {Describe.Count(items.Count - Names)} more");
-                return new UnchangedLayer(
-                    run.LayerPathsA.GetValueOrDefault(g.Key) ?? "?",
-                    items.Count,
-                    onLayer.GetValueOrDefault(g.Key),
-                    items.Count(x => run.ChangedThroughTables.Contains(x.Match.B)),
-                    string.Join(", ", names));
-            })
-            .OrderBy(l => l.Path, StringComparer.OrdinalIgnoreCase)];
+        int count = items.Count;
+        if (count == 0) return "";
+        if (count == 1) return Describe.Object(items[0].Record, items[0].Match.A);
+        var cmp = StringComparer.OrdinalIgnoreCase;
+        string? n0 = null, n1 = null, n2 = null;
+        for (int i = 0; i < count; i++)
+        {
+            string s = Describe.Object(items[i].Record, items[i].Match.A);
+            if (n0 is null || cmp.Compare(s, n0) < 0) { n2 = n1; n1 = n0; n0 = s; }
+            else if (n1 is null || cmp.Compare(s, n1) < 0) { n2 = n1; n1 = s; }
+            else if (n2 is null || cmp.Compare(s, n2) < 0) { n2 = s; }
+        }
+        return count switch
+        {
+            2 => $"{n0}, {n1}",
+            3 => $"{n0}, {n1}, {n2}",
+            _ => $"{n0}, {n1}, {n2}, and {Describe.Count(count - Names)} more",
+        };
     }
 
     private static string Capital(string s) => s.Length == 0 ? s : char.ToUpperInvariant(s[0]) + s[1..];
@@ -812,7 +1042,7 @@ public sealed class Review
             ],
             ModelGroups = modelGroups,
             byChange = groups,
-            byObject = groups,
+            byObject = new Lazy<IReadOnlyList<ReviewGroup>>(() => groups),
             UnchangedSummary = $"{Describe.Count(t.Accounted)} of {Describe.Plural(t.Checked, "object")} of the whole {(t.Accounted == 1 ? "is" : "are")} each in exactly one part, unchanged." +
                 (t.Notes.Count > 0 ? " " + string.Join(" ", t.Notes) : ""),
             Unchanged = [.. t.Parts.Select(p => new UnchangedLayer(p.Name, p.Matched, p.Objects, 0, Accounted(p)))],
