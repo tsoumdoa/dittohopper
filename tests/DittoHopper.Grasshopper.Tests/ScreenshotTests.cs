@@ -53,6 +53,7 @@ public sealed class ScreenshotTests(RhinoHost host, ITestOutputHelper output)
         path.UserText = pair.A;
         doc.AddObject(path, false);
         var diff = Gh.Add<ModelDiffComponent>(doc);
+        diff.SetCompareWithOpenDoc(true);
         Gh.Wire(path, diff.Params.Input[0]);
         Gh.Set(diff.Params.Input[3], new GH_String("Facade::*"));
         Gh.Set(diff.Params.Input[4], new GH_String("Structure::*"));

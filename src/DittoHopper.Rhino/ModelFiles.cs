@@ -12,6 +12,7 @@ public static class ModelFiles
 {
     private static readonly object gate = new();
     private static readonly Dictionary<string, Model> cache = new(StringComparer.Ordinal);
+    private static readonly Dictionary<string, RhinoSnapshot> snapshots = new(StringComparer.Ordinal);
     private static readonly Dictionary<object, HashSet<string>> retained = new(ReferenceEqualityComparer.Instance);
 
     /// <summary>How many files were actually read: for tests of the sharing.</summary>
@@ -20,6 +21,14 @@ public static class ModelFiles
     /// <summary>The cache key of a file version and label.</summary>
     public static string Key(string fullPath, FileVersion version, string? label) =>
         $"{fullPath.ToUpperInvariant()}|{version.Length}|{version.WrittenTicks}|{label}";
+
+    /// <summary>The cache key of a lean diff-only snapshot, optionally narrowed to layer patterns.</summary>
+    public static string SnapshotKey(string fullPath, FileVersion version, string? label, LayerPatterns? layers = null)
+    {
+        string baseKey = Key(fullPath, version, label);
+        if (layers is null || layers.MatchesAll) return "snap:" + baseKey;
+        return "snap:" + baseKey + "|layers:" + string.Join("\n", layers.Text.Select(t => $"{t.Length}:{t}"));
+    }
 
     /// <summary>
     /// The Model of <paramref name="fullPath"/> at <paramref name="version"/> (checked by the caller just before), read now
@@ -35,10 +44,94 @@ public static class ModelFiles
         // What was read is what the key says, unless the file changed during the read: then key it by what it is now.
         lock (gate)
         {
+            if (cache.TryGetValue(key, out var existing)) return existing;
             cache[key] = model;
             Reads++;
         }
         return model;
+    }
+
+    /// <summary>
+    /// A lean <see cref="RhinoSnapshot"/> of <paramref name="fullPath"/> for diffing (skips authoring copies,
+    /// <see cref="CarriedTables"/> and embedded bitmaps/history, and filters excluded layers before duplicating geometry).
+    /// Reuses an already-cached <see cref="Model"/> for the same file version when one is loaded, so Open Model and
+    /// Model Diff still read a shared file only once. Thread-safe.
+    /// </summary>
+    public static RhinoSnapshot GetSnapshot(string fullPath, FileVersion version, string? label, LayerPatterns? layers,
+        out string key, CancellationToken cancellation = default)
+    {
+        string modelKey = Key(fullPath, version, label);
+        string snapKey = SnapshotKey(fullPath, version, label, layers);
+        lock (gate)
+        {
+            if (cache.TryGetValue(modelKey, out var modelHit))
+            {
+                if (layers is null || layers.MatchesAll)
+                {
+                    key = modelKey;
+                    return modelHit.Snapshot;
+                }
+                // Filter the already-loaded Model without re-reading disk, cached under snapKey.
+                if (snapshots.TryGetValue(snapKey, out var filteredHit))
+                {
+                    key = snapKey;
+                    return filteredHit;
+                }
+                var filtered = ModelFilter.Layers(modelHit, layers).Snapshot;
+                snapshots[snapKey] = filtered;
+                key = snapKey;
+                return filtered;
+            }
+            if (snapshots.TryGetValue(snapKey, out var snapHit))
+            {
+                key = snapKey;
+                return snapHit;
+            }
+        }
+        var snap = RhinoSnapshot.FromFile(fullPath, label, layers, cancellation);
+        lock (gate)
+        {
+            if (snapshots.TryGetValue(snapKey, out var existing))
+            {
+                snap.Dispose();
+                key = snapKey;
+                return existing;
+            }
+            snapshots[snapKey] = snap;
+            Reads++;
+        }
+        key = snapKey;
+        return snap;
+    }
+
+    /// <summary>Returns an already-cached snapshot (or cached Model's snapshot) without touching disk; null on cache miss.</summary>
+    public static RhinoSnapshot? TryGetCachedSnapshot(string fullPath, FileVersion version, string? label, LayerPatterns? layers, out string key)
+    {
+        string modelKey = Key(fullPath, version, label);
+        string snapKey = SnapshotKey(fullPath, version, label, layers);
+        lock (gate)
+        {
+            if (cache.TryGetValue(modelKey, out var modelHit))
+            {
+                if (layers is null || layers.MatchesAll)
+                {
+                    key = modelKey;
+                    return modelHit.Snapshot;
+                }
+                if (snapshots.TryGetValue(snapKey, out var filteredHit))
+                {
+                    key = snapKey;
+                    return filteredHit;
+                }
+            }
+            if (snapshots.TryGetValue(snapKey, out var snapHit))
+            {
+                key = snapKey;
+                return snapHit;
+            }
+        }
+        key = snapKey;
+        return null;
     }
 
     /// <summary><paramref name="reader"/> used exactly these entries in its last solve; entries nobody uses go.</summary>
@@ -59,13 +152,14 @@ public static class ModelFiles
     /// <summary>Entries held now: for tests.</summary>
     public static int Count
     {
-        get { lock (gate) return cache.Count; }
+        get { lock (gate) return cache.Count + snapshots.Count; }
     }
 
     private static void Sweep()
     {
         var used = retained.Values.SelectMany(s => s).ToHashSet(StringComparer.Ordinal);
         foreach (var key in cache.Keys.Where(k => !used.Contains(k)).ToList()) cache.Remove(key);
+        foreach (var key in snapshots.Keys.Where(k => !used.Contains(k)).ToList()) snapshots.Remove(key);
     }
 }
 
@@ -187,8 +281,9 @@ public static class ModelFilter
         builder.Linetypes.RemoveAll(x => !linetypes.Contains(x.Index));
         builder.Groups.RemoveAll(x => !groups.Contains(x.Index));
         // References to objects left out can't be carried: a text field naming one, a clipping plane's participation list.
+        var allIds = m.Objects.Select(o => o.Id).ToHashSet();
         var keptIds = objects.Select(o => o.Id).ToHashSet();
-        int fields = everything.Count(o => References.FieldIds(o.Shared).Any(id => !keptIds.Contains(id) && m.Objects.Any(x => x.Id == id)));
+        int fields = everything.Count(o => References.FieldIds(o.Shared).Any(id => !keptIds.Contains(id) && allIds.Contains(id)));
         int clips = everything.Count(o => References.Participation(o.Shared) is { } p && p.Objects.Any(id => !keptIds.Contains(id)));
         var lost = new List<string>();
         if (fields > 0) lost.Add($"{Describe.Plural(fields, "text")} {(fields == 1 ? "has a field" : "have fields")} naming an object this Model doesn't hold");

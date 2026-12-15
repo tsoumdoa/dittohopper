@@ -26,13 +26,14 @@ internal sealed class Comparer
 
     private Comparer(DiffContext ctx, Dictionary<Guid, GeometryChange> ladder) => (this.ctx, this.ladder) = (ctx, ladder);
 
-    public static Output Run(DiffContext ctx, IReadOnlyList<Pair> pairs, IGeometryService? service)
+    public static Output Run(DiffContext ctx, IReadOnlyList<Pair> pairs, IGeometryService? service, CancellationToken cancellation = default)
     {
-        var c = new Comparer(ctx, Ladder(ctx, pairs, service));
+        var c = new Comparer(ctx, Ladder(ctx, pairs, service, cancellation));
         var matches = new List<Match>(pairs.Count);
         int unchangedObjects = 0;
         foreach (var p in pairs)
         {
+            cancellation.ThrowIfCancellationRequested();
             var (changed, unchanged) = c.Compare(p.A, p.B);
             matches.Add(new Match(p.A.Id, p.B.Id, p.By, p.Confidence, unchanged));
             // A fuzzy pairing is itself unconfirmed: it is never "identical", and with no other change it still
@@ -47,20 +48,36 @@ internal sealed class Comparer
 
     /// <summary>
     /// Geometry ladder steps 2–3 for every pair whose geometry hash differs (step 1), or whose hash is equal but
-    /// its representation differs (Data-only by definition), keyed by A id. Only those
-    /// pairs pay for deviation sampling, and they run in parallel: each geometry belongs to one pair.
+    /// its representation differs (Data-only by definition), keyed by A id. Fast-key equal pairs skip hashing and
+    /// sampling completely; remaining candidates hash and classify in parallel.
     /// </summary>
-    private static Dictionary<Guid, GeometryChange> Ladder(DiffContext ctx, IReadOnlyList<Pair> pairs, IGeometryService? service)
+    private static Dictionary<Guid, GeometryChange> Ladder(DiffContext ctx, IReadOnlyList<Pair> pairs, IGeometryService? service, CancellationToken cancellation)
     {
         var t = ctx.Settings.Toggles;
+        if (!t.Placement && !t.Shape) return [];
         // Equal hashes prove "unchanged" only when the hash grid is no coarser than the shape tolerance;
-        // otherwise a geometry service checks those pairs too.
+        // otherwise a geometry service checks those pairs too (fast-key equality still proves zero deviation).
         bool recheck = service is not null && !ctx.HashProvesUnchanged;
-        var todo = pairs.Where(p => (t.Placement || t.Shape) && !BothInstances(p.A, p.B)
-            && (recheck || !ctx.SameGeometryHash(p.A, p.B) || !SameRepresentation(p.A, p.B))).ToArray();
-        var results = new GeometryChange[todo.Length];
-        Parallel.For(0, todo.Length, i => results[i] = GeometryLadder.Classify(ctx, service, todo[i].A, todo[i].B));
-        return todo.Select((p, i) => (p.A.Id, results[i])).ToDictionary(x => x.Id, x => x.Item2);
+        var candidates = new List<Pair>();
+        for (int i = 0; i < pairs.Count; i++)
+        {
+            var p = pairs[i];
+            if (BothInstances(p.A, p.B) || ctx.SameFastGeometry(p.A, p.B)) continue;
+            candidates.Add(p);
+        }
+        if (candidates.Count == 0) return [];
+        var results = new GeometryChange?[candidates.Count];
+        var options = new ParallelOptions { CancellationToken = cancellation };
+        Parallel.For(0, candidates.Count, options, i =>
+        {
+            var p = candidates[i];
+            if (!recheck && ctx.SameGeometryHash(p.A, p.B) && SameRepresentation(p.A, p.B)) return;
+            results[i] = GeometryLadder.Classify(ctx, service, p.A, p.B);
+        });
+        var map = new Dictionary<Guid, GeometryChange>();
+        for (int i = 0; i < candidates.Count; i++)
+            if (results[i] is { } change) map[candidates[i].A.Id] = change;
+        return map;
     }
 
     private static bool BothInstances(ObjectRecord a, ObjectRecord b) =>

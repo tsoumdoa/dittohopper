@@ -120,6 +120,7 @@ internal static class Measure
     private const int MinSamples = 5;
     /// <summary>Sample budgets: per curve or surface direction, and per face grid. Beyond them a shape isn't measured.</summary>
     private const int MaxPerDirection = 1000, MaxPerFace = 40_000;
+    private static readonly object curveDistanceLock = new();
 
     /// <summary>Two-sided deviation; null for types that aren't sampled or shapes that would exceed the budget.</summary>
     public static ShapeDeviation? Deviation(GeometryBase x, GeometryBase y, double tol) => (x, y) switch
@@ -274,7 +275,11 @@ internal static class Measure
                 double dist = p.DistanceTo(to.PointAt(t));
                 (max, sum, n) = (Math.Max(max, dist), sum + dist, n + 1);
             }
-        if (Curve.GetDistancesBetweenCurves(c, d, tol / 10, out double rhinoMax, out _, out _, out _, out _, out _))
+        bool gotDist;
+        double rhinoMax;
+        lock (curveDistanceLock)
+            gotDist = Curve.GetDistancesBetweenCurves(c, d, tol / 10, out rhinoMax, out _, out _, out _, out _, out _);
+        if (gotDist)
             max = Math.Max(max, rhinoMax);
         return new ShapeDeviation(max, n > 0 ? sum / n : null);
     }

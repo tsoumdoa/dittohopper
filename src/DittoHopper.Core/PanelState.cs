@@ -6,8 +6,8 @@ namespace DittoHopper.Core;
 /// </summary>
 public enum RowFilter { NeedsLook, Modified, Added, Removed, Events, Missing, Doubled, Extra, Changed, Ambiguous }
 
-/// <summary>The panel's two tabs.</summary>
-public enum ReviewTab { Changes, Unchanged }
+/// <summary>The panel's tabs: Changes, Unchanged, and Layers (high-level per-layer drill-down).</summary>
+public enum ReviewTab { Changes, Unchanged, Layers }
 
 /// <summary>What the verdict badge says: the gate passed or failed, there is no gate, or the diff is out of date.</summary>
 public enum VerdictTone { Pass, Fail, NoGate, Stale }
@@ -127,6 +127,29 @@ public sealed class PanelState
 
     private bool showUnchanged;
 
+    /// <summary>Optional active layer drill-down filter in the panel: null shows all layers.</summary>
+    public string? LayerFilter { get; private set; }
+
+    /// <summary>
+    /// Filters the Changes list and viewport preview to rows touching <paramref name="layerPath"/> (or its sublayers),
+    /// or clears the filter when null/empty. Setting a layer switches to the Changes tab for immediate drill-down.
+    /// </summary>
+    public void SetLayerFilter(string? layerPath, bool switchToChanges = true)
+    {
+        string? normalized = string.IsNullOrWhiteSpace(layerPath) ? null : layerPath.Trim();
+        bool changed = !string.Equals(LayerFilter, normalized, StringComparison.OrdinalIgnoreCase);
+        bool tabChanged = switchToChanges && normalized is not null && tab != ReviewTab.Changes;
+        if (!changed && !tabChanged) return;
+        LayerFilter = normalized;
+        if (tabChanged) tab = ReviewTab.Changes;
+        shownMemo.Clear();
+        shownCache = null;
+        shownPos = null;
+        drawnCache = null;
+        StructureRevision++;
+        Revision++;
+    }
+
     /// <summary>
     /// Counts every change to what is shown (a new review, a chip, the tab, the grouping, a collapse, the focus, the
     /// isolation), so a painted panel or a viewport drawing can tell that it is out of date.
@@ -146,6 +169,9 @@ public sealed class PanelState
         bool child = before is not null && ParentOf(before) is not null;
         if (before is not null && focus is null) focus = KeyOf(before);
         Review = review;
+        if (LayerFilter is not null && review.Layers.Count > 0 && !review.Layers.Any(l => DiffIndex.IsUnder(l.Path, LayerFilter)))
+            LayerFilter = null;
+        if (tab == ReviewTab.Layers && review.TallyResult is not null) tab = ReviewTab.Changes;
         ResetRows();
         shownMemo.EnsureCapacity(review.Rows.Count);
         // A user-text child is split by whether it needs a look, so a new Scope can move its objects between children of
@@ -422,14 +448,23 @@ public sealed class PanelState
 
         IReadOnlyList<ObjectPair> Compute()
         {
-            if (row.Filter is not null) return IsVisible(row) ? row.Objects : [];
-            bool eventPasses = AnyEventPasses(row);
-            if (row.Sets.Count == 0) return eventPasses ? row.Objects : [];
-            // One change set and no event: every object of the row is the set's; nothing to allocate.
-            if (row.Sets.Count == 1 && row.Events.Count == 0) return Passes(row, row.Sets[0]) ? row.Objects : [];
-            var passed = row.Sets.Where(s => Passes(row, s)).SelectMany(s => s.Objects).ToHashSet();
-            var bySets = row.Sets.SelectMany(s => s.Objects).ToHashSet();
-            return [.. row.Objects.Where(p => passed.Contains(p) || (eventPasses && !bySets.Contains(p)))];
+            IReadOnlyList<ObjectPair> basePairs;
+            if (row.Filter is not null) basePairs = IsVisible(row) ? row.Objects : [];
+            else
+            {
+                bool eventPasses = AnyEventPasses(row);
+                if (row.Sets.Count == 0) basePairs = eventPasses ? row.Objects : [];
+                // One change set and no event: every object of the row is the set's; nothing to allocate.
+                else if (row.Sets.Count == 1 && row.Events.Count == 0) basePairs = Passes(row, row.Sets[0]) ? row.Objects : [];
+                else
+                {
+                    var passed = row.Sets.Where(s => Passes(row, s)).SelectMany(s => s.Objects).ToHashSet();
+                    var bySets = row.Sets.SelectMany(s => s.Objects).ToHashSet();
+                    basePairs = [.. row.Objects.Where(p => passed.Contains(p) || (eventPasses && !bySets.Contains(p)))];
+                }
+            }
+            if (LayerFilter is null || basePairs.Count == 0 || Review is not { } rev) return basePairs;
+            return [.. basePairs.Where(p => rev.PairTouchesLayer(p, LayerFilter))];
         }
     }
 
@@ -444,6 +479,7 @@ public sealed class PanelState
     /// </summary>
     public bool IsVisible(ReviewRow row)
     {
+        if (LayerFilter is not null && Review is { } rev && !rev.RowTouchesLayer(row, LayerFilter)) return false;
         if (row.Filter is { } kind) return !hidden.Contains(kind) && !(row.NeedsLook && hidden.Contains(RowFilter.NeedsLook));
         if (ParentOf(row) is not null) return ShownObjects(row).Count > 0;
         if (hidden.Count == 0) return row.Sets.Count > 0 || row.Events.Count > 0;

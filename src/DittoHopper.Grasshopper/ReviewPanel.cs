@@ -18,7 +18,7 @@ public sealed class ReviewPanel
     /// <summary>Below this canvas zoom the panel draws only its verdict and counts.</summary>
     public const float DetailZoom = 0.6f;
 
-    public enum Part { None, Chip, Tab, Row, Zoom, Select, Prev, Next, Thumb, Track, Grip, Verdict, Message, File, Write, Open, Back, CleanUp, Section, Grouping, Twisty, Isolate, Unchanged }
+    public enum Part { None, Chip, Tab, Row, Zoom, Select, Prev, Next, Thumb, Track, Grip, Verdict, Message, File, Write, Open, Back, CleanUp, Section, Grouping, Twisty, Isolate, Unchanged, LayerRow, ClearLayer, LiveToggle, CancelRun }
 
     /// <summary>
     /// A clickable part: a chip's <see cref="RowFilter"/> or a tab's <see cref="ReviewTab"/> as <see cref="Index"/>; for a
@@ -54,6 +54,15 @@ public sealed class ReviewPanel
 
         /// <summary>The zoomed-out summary's counts line, instead of the review's.</summary>
         public string? SummaryCounts { get; init; }
+
+        /// <summary>True when A is ready, B is unconnected, and live open-doc comparison is not enabled yet.</summary>
+        public bool NeedsB { get; init; }
+
+        /// <summary>True when comparing an unconnected B against the open Rhino document live.</summary>
+        public bool CompareWithOpenDoc { get; init; }
+
+        /// <summary>Non-null while an async background diff is running (e.g. "Reading A.3dm…").</summary>
+        public string? Progress { get; init; }
     }
 
     /// <summary>One file of Write Model's body: its name and folder, what the write will do, notes, and the last write's outcome.</summary>
@@ -195,7 +204,8 @@ public sealed class ReviewPanel
     private readonly record struct PanelCacheKey(
         Review? Review, int Revision, Verdict Verdict, Frame Frame, string Title, string Source,
         bool CanSelect, string? Status, ReviewRow? Isolated, bool Preview, bool Compact,
-        string? SummaryCounts, float Width, float Height, float Scroll, ReviewRow? Hover,
+        string? SummaryCounts, bool NeedsB, bool CompareWithOpenDoc, string? Progress,
+        float Width, float Height, float Scroll, ReviewRow? Hover,
         float Zoom, float DpiX, float DpiY);
 
     private Bitmap? panelCache;
@@ -273,7 +283,8 @@ public sealed class ReviewPanel
         var key = new PanelCacheKey(
             c.Review, c.Revision, c.Verdict, c.Frame, c.Title, c.Source,
             c.CanSelect, c.Status, c.Isolated, c.Preview, c.Compact,
-            c.SummaryCounts, body.Width, body.Height, scroll, hover, zoom, g.DpiX, g.DpiY);
+            c.SummaryCounts, c.NeedsB, c.CompareWithOpenDoc, c.Progress,
+            body.Width, body.Height, scroll, hover, zoom, g.DpiX, g.DpiY);
 
         if (hasPanelCache && panelCache is not null && panelCacheKey == key)
         {
@@ -468,11 +479,37 @@ public sealed class ReviewPanel
         if (noteWidth > 0) Draw(g, v.Note, Small, Look, right - 10 - noteWidth, y + 1, res);
         y += 21;
 
-        // The summary sentence.
-        if (review is not null)
+        // The summary sentence (or waiting/progress state).
+        if (c.Progress is { } progress)
+        {
+            const string cancelText = "Cancel";
+            float cw = Width(g, cancelText, Small, mc) + 14;
+            var strip = new RectangleF(x + 10, y, w - 20, 24);
+            Fill(g, Band, strip, 4, res);
+            Clip(g, progress, Text11, Ink, strip.X + 8, strip.Y + 5, strip.Width - cw - 20, res, mc);
+            var cancelRect = new RectangleF(strip.Right - cw - 4, strip.Y + 3, cw, 18);
+            Button(g, cancelRect, cancelText, Line, Color.White, Ink, Small, res, mc);
+            Hits.Add(new Hit(Part.CancelRun, cancelRect, 0));
+            y += 30;
+        }
+        else if (review is not null)
             y = Wrapped(g, review.Sentence, Text11, Body, x + 10, y, w - 20, maxLines: 2, res: res, mc: mc) + 6;
+        else if (c.NeedsB)
+        {
+            y = Wrapped(g, "A is ready. Connect a Model or .3dm path to B, or compare with the open Rhino document.", Text11, Body, x + 10, y, w - 20, maxLines: 2, res: res, mc: mc) + 6;
+            const string liveText = "Compare with open doc";
+            var btn = new RectangleF(x + 10, y, Width(g, liveText, TabOn, mc) + 18, 22);
+            using (var path = Round(btn, 4))
+            {
+                g.FillPath(res.Brush(Ink), path);
+                g.DrawPath(res.Pen(Ink, 1), path);
+            }
+            Draw(g, liveText, TabOn, Color.White, btn.X + 9, btn.Y + 4, res);
+            Hits.Add(new Hit(Part.LiveToggle, btn, 0));
+            y += 28;
+        }
         else
-            y = Wrapped(g, "Connect a Model or a .3dm path to A. Leave B empty for the open document.", Text11, Muted, x + 10, y, w - 20, res: res, mc: mc) + 6;
+            y = Wrapped(g, "Connect a Model or a .3dm path to A and B (or enable Compare with open doc).", Text11, Muted, x + 10, y, w - 20, res: res, mc: mc) + 6;
         if (c.Frame.Message is { } message)
         {
             var strip = new RectangleF(x, y, w, 18);
@@ -518,11 +555,25 @@ public sealed class ReviewPanel
 
         // Tabs.
         float tx = x + 8;
-        for (int ti = 0; ti < 2; ti++)
+        bool hasLayersTab = review is null || review.TallyResult is null;
+        ReadOnlySpan<ReviewTab> tabs = hasLayersTab
+            ? [ReviewTab.Changes, ReviewTab.Layers, ReviewTab.Unchanged]
+            : [ReviewTab.Changes, ReviewTab.Unchanged];
+        for (int ti = 0; ti < tabs.Length; ti++)
         {
-            var tab = ti == 0 ? ReviewTab.Changes : ReviewTab.Unchanged;
-            string text = ti == 0 ? (review?.TallyResult is null ? "Changes" : "Rows") : (review?.UnchangedLabel ?? "Unchanged");
-            int n = ti == 0 ? (review is null ? 0 : list.Total) : (review?.UnchangedCount ?? 0);
+            var tab = tabs[ti];
+            string text = tab switch
+            {
+                ReviewTab.Changes => review?.TallyResult is null ? "Changes" : "Rows",
+                ReviewTab.Layers => "Layers",
+                _ => review?.UnchangedLabel ?? "Unchanged",
+            };
+            int n = tab switch
+            {
+                ReviewTab.Changes => review is null ? 0 : list.Total,
+                ReviewTab.Layers => review is null ? 0 : review.Layers.Count(l => l.Touched) is int touched and > 0 ? touched : review.Layers.Count,
+                _ => review?.UnchangedCount ?? 0,
+            };
             bool on = list.Tab == tab;
             var font = on ? TabOn : Text11;
             string count = Describe.Count(n);
@@ -539,6 +590,20 @@ public sealed class ReviewPanel
         }
         y += 24;
         Rule(g, x, right, y, res);
+
+        if (list.LayerFilter is { } activeLayer && review is not null)
+        {
+            var bar = new RectangleF(x, y + 1, w, 22);
+            Fill(g, Band, bar, 0, res);
+            const string clearLabel = "× All layers";
+            float clearW = Width(g, clearLabel, Tiny, mc) + 12;
+            var clearRect = new RectangleF(right - 10 - clearW, y + 4, clearW, 16);
+            Button(g, clearRect, clearLabel, Line, Color.White, Ink, Tiny, res, mc);
+            Hits.Add(new Hit(Part.ClearLayer, clearRect, 0));
+            Clip(g, "Layer: " + activeLayer, Small, Ink, x + 10, y + 5, clearRect.X - 8 - (x + 10), res, mc);
+            y += 23;
+            Rule(g, x, right, y, res);
+        }
 
         // Footer: the counts and ▲ ▼; Write Model's Write bar above it.
         float footer = body.Bottom - 26;
@@ -887,7 +952,7 @@ public sealed class ReviewPanel
         Clip(g, list?.Counts ?? "No result", Small, Muted, x + 10, y + 7, up.X - 4 - pw - 10 - (x + 10), res, mc);
     }
 
-    private enum EntryKind { SectionHeader, GroupHeader, Row, ChildRow, Message, UnchangedHeader, UnchangedSummary, UnchangedLayer }
+    private enum EntryKind { SectionHeader, GroupHeader, Row, ChildRow, Message, UnchangedHeader, UnchangedSummary, UnchangedLayer, LayerOverview }
 
     private const byte FlagLayerExact = 1, FlagDescAllKnownClean = 2, FlagDescAllKnown = 4, FlagDescEmpty = 8;
 
@@ -1286,8 +1351,37 @@ public sealed class ReviewPanel
             }
             if (shown == 0 && entries.Count > 0 && anyVisible)
                 entries.Add(MakeMessageEntry(g, "Every section is collapsed. Click a section's name to open it.", width));
+            else if (shown == 0 && list.LayerFilter is not null)
+                entries.Add(MakeMessageEntry(g, $"No visible changes on layer '{list.LayerFilter}'. Click '× All layers' above to see every layer.", width));
             else if (shown == 0)
                 entries.Add(MakeMessageEntry(g, "Every row is hidden by the chips above. Click a chip to show its rows again.", width));
+        }
+        else if (list.Tab == ReviewTab.Layers)
+        {
+            int touched = review.Layers.Count(l => l.Touched);
+            string heading = touched > 0
+                ? $"LAYERS · {Describe.Count(touched)} CHANGED OF {Describe.Count(review.Layers.Count)}"
+                : $"LAYERS · {Describe.Count(review.Layers.Count)} UNTOUCHED";
+            entries.Add(new ListEntry { Kind = EntryKind.UnchangedHeader, Height = 20f, Measured = true, Text = heading });
+            for (int i = 0; i < review.Layers.Count; i++)
+            {
+                var l = review.Layers[i];
+                string summary = LayerSummaryText(l);
+                string count = Describe.Plural(l.Objects, "object");
+                entries.Add(new ListEntry
+                {
+                    Kind = EntryKind.LayerOverview,
+                    Height = 36f,
+                    Measured = true,
+                    Text = l.Path,
+                    Extra = summary,
+                    Key = count,
+                    Count = l.Touched ? (l.Added > 0 && l.Modified == 0 && l.Removed == 0 && l.Events == 0 ? 1 : l.Removed > 0 && l.Modified == 0 && l.Added == 0 && l.Events == 0 ? 2 : l.Events > 0 && l.Modified == 0 && l.Added == 0 && l.Removed == 0 ? 3 : 4) : 0,
+                    LookCount = l.NeedsLook,
+                });
+            }
+            if (review.Layers.Count == 0)
+                entries.Add(MakeMessageEntry(g, "No layers in this diff.", width));
         }
         else
         {
@@ -1654,7 +1748,40 @@ public sealed class ReviewPanel
                 }
                 break;
             }
+            case EntryKind.LayerOverview:
+            {
+                Color stripe = e.Count switch
+                {
+                    1 => Added,
+                    2 => Removed,
+                    3 => Event,
+                    4 => Modified,
+                    _ => Unchanged,
+                };
+                bool active = state.LayerFilter is not null && string.Equals(state.LayerFilter, e.Text, StringComparison.OrdinalIgnoreCase);
+                if (active) Fill(g, Focused, new RectangleF(x, yy, width, e.Height), 0, res);
+                Fill(g, stripe, new RectangleF(x + 12, yy + 5, 4, e.Height - 10), 2, res);
+                float cw = Width(g, e.Key!, Tiny, mc);
+                Clip(g, e.Text!, TabOn, Ink, x + 24, yy + 4, width - 24 - cw - 20, res, mc);
+                Draw(g, e.Key!, Tiny, Muted, x + width - 10 - cw, yy + 6, res);
+                string lookText = e.LookCount > 0 ? $"{Describe.Count(e.LookCount)} {(e.LookCount == 1 ? "needs" : "need")} a look" : "";
+                float lw = lookText.Length > 0 ? Width(g, lookText, Tiny, mc) : 0;
+                Clip(g, e.Extra!, Tiny, e.Count == 0 ? Muted : Desc, x + 24, yy + 20, width - 34 - (lw > 0 ? lw + 8 : 0), res, mc);
+                if (lw > 0) Draw(g, lookText, Tiny, Look, x + width - 10 - lw, yy + 20, res);
+                break;
+            }
         }
+    }
+
+    private static string LayerSummaryText(LayerOverview l)
+    {
+        if (!l.Touched) return "Unchanged · click to filter";
+        var parts = new List<string>(4);
+        if (l.Modified > 0) parts.Add($"{Describe.Count(l.Modified)} modified");
+        if (l.Added > 0) parts.Add($"{Describe.Count(l.Added)} added");
+        if (l.Removed > 0) parts.Add($"{Describe.Count(l.Removed)} removed");
+        if (l.Events > 0) parts.Add(Describe.Plural(l.Events, "event"));
+        return parts.Count > 0 ? string.Join(" · ", parts) + " · click to inspect" : "Changed · click to inspect";
     }
 
     private void EmitEntryHits(in ListEntry e, RectangleF area, float top, float width, float scroll, MeasureCache mc)
@@ -1700,6 +1827,13 @@ public sealed class ReviewPanel
                     tr.Intersect(area);
                     if (tr.Height > 1) Hits.Add(new Hit(Part.Twisty, tr, 0, row));
                 }
+                break;
+            }
+            case EntryKind.LayerOverview:
+            {
+                var r = new RectangleF(area.X, ry, width, e.Height);
+                r.Intersect(area);
+                if (r.Height > 1) Hits.Add(new Hit(Part.LayerRow, r, 0, null, e.Text));
                 break;
             }
         }

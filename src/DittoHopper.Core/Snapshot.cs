@@ -159,40 +159,203 @@ public sealed record ObjectRecord
 }
 
 /// <summary>
+/// Cheap pre-hash identity computed directly from native geometry without NURBS conversion or mass properties:
+/// equal <see cref="Key"/> values on matching units prove identical geometry and representation (fast-path Step 1),
+/// and <see cref="LooseBox"/> allows spatial pre-filtering (e.g. duplicate detection) without forcing eager hashes.
+/// </summary>
+public readonly record struct GeometryFastKey(ulong Key, BBox LooseBox, bool HasBox);
+
+/// <summary>Position-free and placement measures of a geometry, computed lazily on demand.</summary>
+public readonly record struct GeometryMeasures(
+    double Length,
+    double Area,
+    double Volume,
+    Vec3 Centroid,
+    BBox BBox,
+    bool Closed,
+    int Faces,
+    int BoundaryLoops,
+    double BoundaryLength,
+    int Components);
+
+/// <summary>
 /// The geometry fingerprint: a canonical hash (see <see cref="CanonicalHash"/>) plus position-free and
-/// placement measures. The geometry itself stays with the adapter, which answers the ladder's questions
-/// through <see cref="IGeometryService"/>.
+/// placement measures. Both the canonical hash and the expensive mass/topology measures can be deferred
+/// via <see cref="Lazy"/> so unchanged objects matched by GUID and <see cref="FastKey"/> never pay for them.
+/// The geometry itself stays with the adapter, which answers the ladder's questions through <see cref="IGeometryService"/>.
 /// </summary>
 public sealed record GeometrySignature
 {
+    private readonly Lazy<(ulong Hash, ulong Representation)>? lazyHash;
+    private readonly Lazy<GeometryMeasures>? lazyMeasures;
+    private readonly ulong hash;
+    private readonly ulong representation;
+    private readonly double length, area, volume, boundaryLength;
+    private readonly Vec3 centroid;
+    private readonly BBox bbox;
+    private readonly bool closed;
+    private readonly int faces, boundaryLoops, components;
+
+    public GeometrySignature() { }
+
+    private GeometrySignature(
+        GeometryFastKey? fastKey,
+        Func<(ulong Hash, ulong Representation)> hashFactory,
+        Func<GeometryMeasures> measuresFactory)
+    {
+        FastKey = fastKey;
+        lazyHash = new Lazy<(ulong Hash, ulong Representation)>(hashFactory, LazyThreadSafetyMode.ExecutionAndPublication);
+        lazyMeasures = new Lazy<GeometryMeasures>(measuresFactory, LazyThreadSafetyMode.ExecutionAndPublication);
+    }
+
+    /// <summary>
+    /// Creates a lazy signature whose canonical hash/representation and mass/topology measures are computed
+    /// at most once, on first access (thread-safe).
+    /// </summary>
+    public static GeometrySignature Lazy(
+        GeometryFastKey? fastKey,
+        Func<(ulong Hash, ulong Representation)> hashFactory,
+        Func<GeometryMeasures> measuresFactory) =>
+        new(fastKey, hashFactory, measuresFactory);
+
+    /// <summary>Optional cheap pre-hash identity for same-GUID fast-path checks and spatial filtering.</summary>
+    public GeometryFastKey? FastKey { get; init; }
+
+    /// <summary>True when canonical hash has already been computed (or was supplied eagerly): for tests.</summary>
+    public bool HasComputedHash => lazyHash is null || lazyHash.IsValueCreated;
+
+    /// <summary>True when mass/topology measures have already been computed (or were supplied eagerly): for tests.</summary>
+    public bool HasComputedMeasures => lazyMeasures is null || lazyMeasures.IsValueCreated;
+
+    /// <summary>Forces computation of <see cref="Hash"/> and <see cref="Representation"/> if deferred.</summary>
+    public void EnsureHash()
+    {
+        if (lazyHash is not null) _ = lazyHash.Value;
+    }
+
+    /// <summary>Forces computation of mass/topology measures if deferred.</summary>
+    public void EnsureMeasures()
+    {
+        if (lazyMeasures is not null) _ = lazyMeasures.Value;
+    }
+
     /// <summary>Shape identity only: the same shape hashes equal however it is represented. Matching pass 3 uses it.</summary>
-    public ulong Hash { get; init; }
+    public ulong Hash
+    {
+        get => lazyHash is not null ? lazyHash.Value.Hash : hash;
+        init => hash = value;
+    }
 
     /// <summary>
     /// How the shape is represented, not the shape: e.g. a curve's type and its domain relative to its length.
     /// Equal <see cref="Hash"/> with a different representation is listed as Data-only, never a change. 0 = none.
     /// </summary>
-    public ulong Representation { get; init; }
+    public ulong Representation
+    {
+        get => lazyHash is not null ? lazyHash.Value.Representation : representation;
+        init => representation = value;
+    }
 
-    public double Length { get; init; }
-    public double Area { get; init; }
-    public double Volume { get; init; }
-    public Vec3 Centroid { get; init; }
-    public BBox BBox { get; init; }
+    public double Length
+    {
+        get => lazyMeasures is not null ? lazyMeasures.Value.Length : length;
+        init => length = value;
+    }
+
+    public double Area
+    {
+        get => lazyMeasures is not null ? lazyMeasures.Value.Area : area;
+        init => area = value;
+    }
+
+    public double Volume
+    {
+        get => lazyMeasures is not null ? lazyMeasures.Value.Volume : volume;
+        init => volume = value;
+    }
+
+    public Vec3 Centroid
+    {
+        get => lazyMeasures is not null ? lazyMeasures.Value.Centroid : centroid;
+        init => centroid = value;
+    }
+
+    public BBox BBox
+    {
+        get => lazyMeasures is not null ? lazyMeasures.Value.BBox : bbox;
+        init => bbox = value;
+    }
 
     // The topology summary, position-free and measured once: the adapter's same-shape gate, matching pass 4 and
     // ladder step 5 all compare it. Zero and false for points, text and other types without topology.
 
     /// <summary>A closed curve or mesh, or a solid Brep, extrusion or SubD.</summary>
-    public bool Closed { get; init; }
+    public bool Closed
+    {
+        get => lazyMeasures is not null ? lazyMeasures.Value.Closed : closed;
+        init => closed = value;
+    }
+
     /// <summary>Faces of a Brep (an extrusion as its Brep), mesh or SubD.</summary>
-    public int Faces { get; init; }
+    public int Faces
+    {
+        get => lazyMeasures is not null ? lazyMeasures.Value.Faces : faces;
+        init => faces = value;
+    }
+
     /// <summary>Boundary loops: the naked edges joined into closed or open runs.</summary>
-    public int BoundaryLoops { get; init; }
+    public int BoundaryLoops
+    {
+        get => lazyMeasures is not null ? lazyMeasures.Value.BoundaryLoops : boundaryLoops;
+        init => boundaryLoops = value;
+    }
+
     /// <summary>Total length of the naked edges.</summary>
-    public double BoundaryLength { get; init; }
+    public double BoundaryLength
+    {
+        get => lazyMeasures is not null ? lazyMeasures.Value.BoundaryLength : boundaryLength;
+        init => boundaryLength = value;
+    }
+
     /// <summary>Disconnected pieces of a mesh; 0 for other types.</summary>
-    public int Components { get; init; }
+    public int Components
+    {
+        get => lazyMeasures is not null ? lazyMeasures.Value.Components : components;
+        init => components = value;
+    }
+
+    public bool Equals(GeometrySignature? other) =>
+        other is not null &&
+        Hash == other.Hash &&
+        Representation == other.Representation &&
+        Length.Equals(other.Length) &&
+        Area.Equals(other.Area) &&
+        Volume.Equals(other.Volume) &&
+        Centroid.Equals(other.Centroid) &&
+        BBox.Equals(other.BBox) &&
+        Closed == other.Closed &&
+        Faces == other.Faces &&
+        BoundaryLoops == other.BoundaryLoops &&
+        BoundaryLength.Equals(other.BoundaryLength) &&
+        Components == other.Components;
+
+    public override int GetHashCode()
+    {
+        var hc = new HashCode();
+        hc.Add(Hash);
+        hc.Add(Representation);
+        hc.Add(Length);
+        hc.Add(Area);
+        hc.Add(Volume);
+        hc.Add(Centroid);
+        hc.Add(BBox);
+        hc.Add(Closed);
+        hc.Add(Faces);
+        hc.Add(BoundaryLoops);
+        hc.Add(BoundaryLength);
+        hc.Add(Components);
+        return hc.ToHashCode();
+    }
 }
 
 /// <summary>What a member's reference resolved to (round 5): a table entry, a special index, or nothing.</summary>

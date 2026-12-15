@@ -17,15 +17,20 @@ internal sealed class ObjectMatcher
 
     private ObjectMatcher(DiffContext ctx) => this.ctx = ctx;
 
-    public static List<Pair> Run(DiffContext ctx)
+    public static List<Pair> Run(DiffContext ctx, CancellationToken cancellation = default)
     {
         var m = new ObjectMatcher(ctx);
+        cancellation.ThrowIfCancellationRequested();
         m.ByStableKey();
+        cancellation.ThrowIfCancellationRequested();
         m.ByGuid();
+        cancellation.ThrowIfCancellationRequested();
         if (ctx.Header.HashGridsMatch)
-            m.ByGeometryHash();
-        m.ByShapeSignature();
-        m.ByFuzzyScore();
+            m.ByGeometryHash(cancellation);
+        cancellation.ThrowIfCancellationRequested();
+        m.ByShapeSignature(cancellation);
+        cancellation.ThrowIfCancellationRequested();
+        m.ByFuzzyScore(cancellation);
         return [.. m.pairs.OrderBy(p => p.A.Id)];
     }
 
@@ -97,8 +102,28 @@ internal sealed class ObjectMatcher
     /// Pass 3: an exact canonical geometry hash and the same kind. Only valid when both sides hashed on the same grid.
     /// Two objects that carry different stable keys are different objects, so they never pair here.
     /// </summary>
-    private void ByGeometryHash() =>
-        PairByKey(FreeA, FreeB, o => $"{o.Kind}:{o.Geometry.Hash:x16}", MatchedBy.GeometryHash, 0.99, KeysAllow);
+    private void ByGeometryHash(CancellationToken cancellation = default)
+    {
+        if (claimedA.Count == ctx.A.Objects.Count || claimedB.Count == ctx.B.Objects.Count) return;
+        var freeA = FreeA.ToList();
+        var freeB = FreeB.ToList();
+        if (freeA.Count == 0 || freeB.Count == 0) return;
+        WarmHashes(freeA, cancellation);
+        WarmHashes(freeB, cancellation);
+        PairByKey(freeA, freeB, o => $"{o.Kind}:{o.Geometry.Hash:x16}", MatchedBy.GeometryHash, 0.99, KeysAllow);
+    }
+
+    private static void WarmHashes(List<ObjectRecord> objects, CancellationToken cancellation)
+    {
+        if (objects.Count < 8) return;
+        Parallel.For(0, objects.Count, new ParallelOptions { CancellationToken = cancellation }, i => objects[i].Geometry.EnsureHash());
+    }
+
+    private static void WarmMeasures(List<ObjectRecord> objects, CancellationToken cancellation)
+    {
+        if (objects.Count < 4) return;
+        Parallel.For(0, objects.Count, new ParallelOptions { CancellationToken = cancellation }, i => objects[i].Geometry.EnsureMeasures());
+    }
 
     /// <summary>
     /// Pass 4: the same position-free shape, then the nearest candidate by centroid. The same shape is the same kind
@@ -110,11 +135,17 @@ internal sealed class ObjectMatcher
     /// neighbours. Coincident candidates are told apart by their own attributes, then GUID order. Anything less
     /// certain is left to pass 5 (marked for review) or reported as removed + added.
     /// </summary>
-    private void ByShapeSignature()
+    private void ByShapeSignature(CancellationToken cancellation = default)
     {
-        var groupsB = FreeB.Where(HasShape).GroupBy(b => ShapeKey(b, fromA: false)).ToDictionary(g => g.Key, g => g.ToList());
+        if (claimedA.Count == ctx.A.Objects.Count || claimedB.Count == ctx.B.Objects.Count) return;
+        var freeA = FreeA.ToList();
+        var freeB = FreeB.ToList();
+        if (freeA.Count == 0 || freeB.Count == 0) return;
+        WarmMeasures(freeA, cancellation);
+        WarmMeasures(freeB, cancellation);
+        var groupsB = freeB.Where(HasShape).GroupBy(b => ShapeKey(b, fromA: false)).ToDictionary(g => g.Key, g => g.ToList());
         var found = new List<(ObjectRecord A, ObjectRecord B)>();
-        foreach (var groupA in FreeA.Where(HasShape).GroupBy(a => ShapeKey(a, fromA: true)))
+        foreach (var groupA in freeA.Where(HasShape).GroupBy(a => ShapeKey(a, fromA: true)))
         {
             if (!groupsB.TryGetValue(groupA.Key, out var poolB))
                 continue;
@@ -200,14 +231,20 @@ internal sealed class ObjectMatcher
     /// overlap. Only objects with a shape (as in pass 4) whose boxes overlap are scored, and the best scores claim
     /// first. A pair needs at least <see cref="DiffSettings.FuzzyThreshold"/>, keeps its score as confidence, and needs review.
     /// </summary>
-    private void ByFuzzyScore()
+    private void ByFuzzyScore(CancellationToken cancellation = default)
     {
-        var poolB = FreeB.Where(HasShape).Select(b => (B: b, Box: Padded(b.Geometry.BBox, ctx.Scale)))
+        if (claimedA.Count == ctx.A.Objects.Count || claimedB.Count == ctx.B.Objects.Count) return;
+        var freeA = FreeA.ToList();
+        var freeB = FreeB.ToList();
+        if (freeA.Count == 0 || freeB.Count == 0) return;
+        WarmMeasures(freeA, cancellation);
+        WarmMeasures(freeB, cancellation);
+        var poolB = freeB.Where(HasShape).Select(b => (B: b, Box: Padded(b.Geometry.BBox, ctx.Scale)))
             .OrderBy(x => x.Box.Min.X).ThenBy(x => x.B.Id).ToList();
         // A sweep along X: a B box can overlap A only if it starts no more than the widest B box before A does.
         double widest = poolB.Count == 0 ? 0 : poolB.Max(x => x.Box.Max.X - x.Box.Min.X);
         var candidates = new List<(ObjectRecord A, ObjectRecord B, double Score)>();
-        foreach (var a in FreeA.Where(HasShape))
+        foreach (var a in freeA.Where(HasShape))
         {
             var boxA = Padded(a.Geometry.BBox, 1);
             int start = 0, end = poolB.Count;
@@ -289,9 +326,14 @@ internal sealed class ObjectMatcher
     private void PairByKey(IEnumerable<ObjectRecord> freeA, IEnumerable<ObjectRecord> freeB, Func<ObjectRecord, string?> key,
         MatchedBy by, double confidence, Func<ObjectRecord, ObjectRecord, bool>? allowed = null)
     {
-        var groupsB = freeB.Where(o => key(o) is not null).GroupBy(o => key(o)!, StringComparer.Ordinal)
+        var listA = freeA as IReadOnlyList<ObjectRecord> ?? [.. freeA];
+        if (listA.Count == 0) return;
+        var listB = freeB as IReadOnlyList<ObjectRecord> ?? [.. freeB];
+        if (listB.Count == 0) return;
+        var groupsB = listB.Where(o => key(o) is not null).GroupBy(o => key(o)!, StringComparer.Ordinal)
             .ToDictionary(g => g.Key, g => g.ToList(), StringComparer.Ordinal);
-        var groupsA = freeA.Where(o => key(o) is not null).GroupBy(o => key(o)!, StringComparer.Ordinal)
+        if (groupsB.Count == 0) return;
+        var groupsA = listA.Where(o => key(o) is not null).GroupBy(o => key(o)!, StringComparer.Ordinal)
             .OrderBy(g => g.Key, StringComparer.Ordinal).ToList();
         foreach (var groupA in groupsA)
             if (groupsB.TryGetValue(groupA.Key, out var candidatesB))

@@ -22,17 +22,45 @@ internal sealed class DiffReviewCache
         built = null;
     }
 
+    public bool HasMatch(RhinoSnapshot a, RhinoSnapshot b, DiffSettings settings)
+    {
+        var key = settings with { ScopeGlob = null, ScopeGlobs = null };
+        return matched is { } m && ReferenceEquals(m.A, a) && ReferenceEquals(m.B, b) && m.Settings == key;
+    }
+
     public (DiffRun Run, Review Review) Get(RhinoSnapshot a, RhinoSnapshot b, DiffSettings settings,
+        IReadOnlyList<string> scope, IReadOnlyList<string> gate, CancellationToken cancellation = default)
+    {
+        var key = settings with { ScopeGlob = null, ScopeGlobs = null };
+        if (matched is not { } m || !ReferenceEquals(m.A, a) || !ReferenceEquals(m.B, b) || m.Settings != key)
+        {
+            matched = m = (a, b, key, RhinoDiff.Match(a, b, key, cancellation));
+            MatchRuns++;
+            flagged = null;
+            built = null;
+        }
+        return Finish(m, a, b, scope, gate);
+    }
+
+    /// <summary>Commits a match computed on a background thread into this cache and finishes flagging/reviewing.</summary>
+    public (DiffRun Run, Review Review) Commit(RhinoSnapshot a, RhinoSnapshot b, DiffSettings settings, MatchedDiff result,
         IReadOnlyList<string> scope, IReadOnlyList<string> gate)
     {
         var key = settings with { ScopeGlob = null, ScopeGlobs = null };
         if (matched is not { } m || !ReferenceEquals(m.A, a) || !ReferenceEquals(m.B, b) || m.Settings != key)
         {
-            matched = m = (a, b, key, RhinoDiff.Match(a, b, key));
+            matched = m = (a, b, key, result);
             MatchRuns++;
             flagged = null;
             built = null;
         }
+        return Finish(m, a, b, scope, gate);
+    }
+
+    private (DiffRun Run, Review Review) Finish(
+        (RhinoSnapshot A, RhinoSnapshot B, DiffSettings Settings, MatchedDiff Result) m,
+        RhinoSnapshot a, RhinoSnapshot b, IReadOnlyList<string> scope, IReadOnlyList<string> gate)
+    {
         if (flagged is not { } f || !f.Scope.SequenceEqual(scope, StringComparer.Ordinal))
         {
             flagged = f = ([.. scope], new DiffRun(ModelDiff.Flag(m.Result, scope), a, b));

@@ -126,7 +126,7 @@ public sealed class ObjectEntry
         {
             if (snapshot is { } s && s.Grid == grid && s.Tolerance == tolerance && s.Names == namesKey) return (s.Owned, s.Signature);
             var owned = Copy;
-            var signature = GeometryHasher.Signature(owned, GeometryHasher.Hash(owned, grid, names), tolerance);
+            var signature = GeometryHasher.LazySignature(owned, grid, tolerance, names, gate);
             snapshot = (grid, tolerance, namesKey, owned, signature);
             SnapshotRuns++;
             return (owned, signature);

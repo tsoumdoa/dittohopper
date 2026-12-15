@@ -102,10 +102,167 @@ internal static class GeometryHasher
         AddXform(new CanonicalHash("nested-instance", grid), i.Xform).Finish();
 
     /// <summary>
-    /// Length, area, volume, centroid, tight bounding box and topology summary (<see cref="Measure.Summary"/>,
-    /// naked edges joined within <paramref name="tol"/>), measured once per snapshot.
+    /// True for geometry types whose openNURBS <c>DataCRC(0)</c> hashes their complete geometric state
+    /// (excludes Light, Annotation, Hatch, TextDot, InstanceReference, and unknown types, which are tiny and
+    /// always compared via their canonical hash).
     /// </summary>
-    public static GeometrySignature Signature(GeometryBase g, ulong hash, double tol)
+    internal static bool SupportsDataCrcFastPath(GeometryBase g) =>
+        g is Point or PointCloud or Curve or Brep or Extrusion or Surface or Mesh or SubD;
+
+    /// <summary>
+    /// Cheap pre-hash identity computed directly from native geometry without NURBS conversion or mass properties:
+    /// combines exact runtime type, openNURBS <c>DataCRC(0)</c>, table name dependencies, cheap structural counts,
+    /// and exact loose bounding-box bits. Equal keys on matching units guarantee identical canonical hash and
+    /// representation; returns null for non-geometric/tiny types or when <c>DataCRC(0)</c> is 0.
+    /// </summary>
+    public static GeometryFastKey? FastKey(GeometryBase g, HashNames names)
+    {
+        if (!SupportsDataCrcFastPath(g)) return null;
+        uint crc = g.DataCRC(0);
+        if (crc == 0) return null;
+        var box = g.GetBoundingBox(false);
+        var h = new System.IO.Hashing.XxHash64();
+        static void AddLong(System.IO.Hashing.XxHash64 hash, long v)
+        {
+            Span<byte> buf = stackalloc byte[8];
+            System.Buffers.Binary.BinaryPrimitives.WriteInt64LittleEndian(buf, v);
+            hash.Append(buf);
+        }
+        static void AddDoubleBits(System.IO.Hashing.XxHash64 hash, double v) =>
+            AddLong(hash, BitConverter.DoubleToInt64Bits(v == 0.0 ? 0.0 : v));
+        static void AddPointBits(System.IO.Hashing.XxHash64 hash, Point3d p)
+        {
+            AddDoubleBits(hash, p.X);
+            AddDoubleBits(hash, p.Y);
+            AddDoubleBits(hash, p.Z);
+        }
+        static void AddStr(System.IO.Hashing.XxHash64 hash, string? s)
+        {
+            if (s is null) { AddLong(hash, -1); return; }
+            int max = System.Text.Encoding.UTF8.GetMaxByteCount(s.Length);
+            if (max <= 256)
+            {
+                Span<byte> buf = stackalloc byte[256];
+                int n = System.Text.Encoding.UTF8.GetBytes(s, buf);
+                AddLong(hash, n);
+                hash.Append(buf[..n]);
+                return;
+            }
+            byte[] rented = System.Buffers.ArrayPool<byte>.Shared.Rent(max);
+            try
+            {
+                int n = System.Text.Encoding.UTF8.GetBytes(s, rented);
+                AddLong(hash, n);
+                hash.Append(rented.AsSpan(0, n));
+            }
+            finally { System.Buffers.ArrayPool<byte>.Shared.Return(rented); }
+        }
+
+        AddStr(h, g.GetType().FullName);
+        AddLong(h, crc);
+        AddStr(h, NamesKey(g, names));
+        AddLong(h, box.IsValid ? 1L : 0L);
+        if (box.IsValid)
+        {
+            AddPointBits(h, box.Min);
+            AddPointBits(h, box.Max);
+        }
+
+        switch (g)
+        {
+            case Point p:
+                AddPointBits(h, p.Location);
+                break;
+            case PointCloud pc:
+                AddLong(h, pc.Count);
+                break;
+            case Curve c:
+                AddLong(h, c.Degree);
+                AddLong(h, c.SpanCount);
+                AddLong(h, c.IsClosed ? 1L : 0L);
+                AddDoubleBits(h, c.Domain.T0);
+                AddDoubleBits(h, c.Domain.T1);
+                break;
+            case Brep b:
+                AddLong(h, b.Vertices.Count);
+                AddLong(h, b.Edges.Count);
+                AddLong(h, b.Faces.Count);
+                AddLong(h, b.Loops.Count);
+                AddLong(h, b.Trims.Count);
+                break;
+            case Extrusion e:
+                AddPointBits(h, e.PathStart);
+                AddPointBits(h, e.PathEnd);
+                AddLong(h, e.ProfileCount);
+                AddLong(h, (e.IsCappedAtBottom ? 1L : 0L) | (e.IsCappedAtTop ? 2L : 0L) | (e.IsMiteredAtStart ? 4L : 0L) | (e.IsMiteredAtEnd ? 8L : 0L));
+                break;
+            case Surface s:
+                AddLong(h, s.Degree(0));
+                AddLong(h, s.Degree(1));
+                AddDoubleBits(h, s.Domain(0).T0);
+                AddDoubleBits(h, s.Domain(0).T1);
+                AddDoubleBits(h, s.Domain(1).T0);
+                AddDoubleBits(h, s.Domain(1).T1);
+                break;
+            case Mesh m:
+                AddLong(h, m.Vertices.Count);
+                AddLong(h, m.Faces.Count);
+                break;
+            case SubD s:
+                AddLong(h, s.Vertices.Count);
+                AddLong(h, s.Edges.Count);
+                AddLong(h, s.Faces.Count);
+                break;
+        }
+
+        var loose = box.IsValid ? new BBox(Vec(box.Min), Vec(box.Max)) : default;
+        return new GeometryFastKey(h.GetCurrentHashAsUInt64(), loose, box.IsValid);
+    }
+
+    /// <summary>
+    /// Creates a lazy <see cref="GeometrySignature"/>: computes only <see cref="FastKey"/> eagerly and defers
+    /// canonical NURBS/mesh hashing and expensive mass/topology measures until first needed.
+    /// </summary>
+    public static GeometrySignature LazySignature(GeometryBase g, double grid, double tol, HashNames names, object? sync = null)
+    {
+        var fastKey = FastKey(g, names);
+        (ulong Hash, ulong Representation) ComputeHash()
+        {
+            if (sync is not null)
+            {
+                lock (sync)
+                {
+                    ulong h = Hash(g, grid, names);
+                    ulong rep = g is Curve curve ? Representation(curve, CurveLength(curve)) : 0;
+                    return (h, rep);
+                }
+            }
+            ulong hash = Hash(g, grid, names);
+            ulong representation = g is Curve c ? Representation(c, CurveLength(c)) : 0;
+            return (hash, representation);
+        }
+        GeometryMeasures ComputeMeasures()
+        {
+            if (sync is not null)
+            {
+                lock (sync) return Measures(g, tol);
+            }
+            return Measures(g, tol);
+        }
+        return GeometrySignature.Lazy(fastKey, ComputeHash, ComputeMeasures);
+    }
+
+    private static double CurveLength(Curve c)
+    {
+        using var lp = LengthMassProperties.Compute(c, true, false, false, false);
+        return lp?.Length ?? c.GetLength();
+    }
+
+    /// <summary>
+    /// Length, area, volume, centroid, tight bounding box and topology summary (<see cref="Measure.Summary"/>,
+    /// naked edges joined within <paramref name="tol"/>), measured on demand.
+    /// </summary>
+    public static GeometryMeasures Measures(GeometryBase g, double tol)
     {
         var box = g.GetBoundingBox(true);
         double length = 0, area = 0, volume = 0;
@@ -143,20 +300,40 @@ internal static class GeometryHasher
                     if (ap is not null) (area, centroid) = (ap.Area, ap.Centroid);
                 break;
         }
+        return new GeometryMeasures(
+            Length: length,
+            Area: area,
+            Volume: volume,
+            Centroid: Vec(centroid ?? (box.IsValid ? box.Center : Point3d.Origin)),
+            BBox: box.IsValid ? new BBox(Vec(box.Min), Vec(box.Max)) : default,
+            Closed: summary?.Closed ?? false,
+            Faces: summary?.Faces ?? 0,
+            BoundaryLoops: summary?.Loops ?? 0,
+            BoundaryLength: summary?.Boundary ?? 0,
+            Components: summary?.Components ?? 0);
+    }
+
+    /// <summary>
+    /// Length, area, volume, centroid, tight bounding box and topology summary (<see cref="Measure.Summary"/>,
+    /// naked edges joined within <paramref name="tol"/>), measured once per snapshot.
+    /// </summary>
+    public static GeometrySignature Signature(GeometryBase g, ulong hash, double tol)
+    {
+        var m = Measures(g, tol);
         return new GeometrySignature
         {
             Hash = hash,
-            Representation = g is Curve curve ? Representation(curve, length) : 0,
-            Length = length,
-            Area = area,
-            Volume = volume,
-            Centroid = Vec(centroid ?? (box.IsValid ? box.Center : Point3d.Origin)),
-            BBox = box.IsValid ? new BBox(Vec(box.Min), Vec(box.Max)) : default,
-            Closed = summary?.Closed ?? false,
-            Faces = summary?.Faces ?? 0,
-            BoundaryLoops = summary?.Loops ?? 0,
-            BoundaryLength = summary?.Boundary ?? 0,
-            Components = summary?.Components ?? 0,
+            Representation = g is Curve curve ? Representation(curve, m.Length) : 0,
+            Length = m.Length,
+            Area = m.Area,
+            Volume = m.Volume,
+            Centroid = m.Centroid,
+            BBox = m.BBox,
+            Closed = m.Closed,
+            Faces = m.Faces,
+            BoundaryLoops = m.BoundaryLoops,
+            BoundaryLength = m.BoundaryLength,
+            Components = m.Components,
         };
     }
 
@@ -240,33 +417,52 @@ internal static class GeometryHasher
 
     private static void AddCurve(CanonicalHash h, Curve c)
     {
-        using var n = c.ToNurbsCurve();
-        if (n is null) { h.Add("no-nurbs"); return; }
-        h.Add((long)n.Degree).Add((long)n.Points.Count).Add(n.IsRational ? 1L : 0L);
-        for (int i = 0; i < n.Points.Count; i++)
+        NurbsCurve? owned = c is NurbsCurve ? null : c.ToNurbsCurve();
+        var n = c as NurbsCurve ?? owned;
+        try
         {
-            var cp = n.Points[i];
-            Add(h, cp.Location);
-            if (n.IsRational) h.Add(Exact(cp.Weight));
+            if (n is null) { h.Add("no-nurbs"); return; }
+            int count = n.Points.Count;
+            bool rational = n.IsRational;
+            h.Add((long)n.Degree).Add((long)count).Add(rational ? 1L : 0L);
+            for (int i = 0; i < count; i++)
+            {
+                var cp = n.Points[i];
+                Add(h, cp.Location);
+                if (rational) h.Add(Exact(cp.Weight));
+            }
+            AddKnots(h, n.Knots.Count, i => n.Knots[i]);
         }
-        AddKnots(h, n.Knots.Count, i => n.Knots[i]);
+        finally
+        {
+            owned?.Dispose();
+        }
     }
 
     private static void AddSurface(CanonicalHash h, Surface s)
     {
-        using var n = s.ToNurbsSurface();
-        if (n is null) { h.Add("no-nurbs"); return; }
-        int cu = n.Points.CountU, cv = n.Points.CountV;
-        h.Add((long)n.Degree(0)).Add((long)n.Degree(1)).Add((long)cu).Add((long)cv).Add(n.IsRational ? 1L : 0L);
-        for (int u = 0; u < cu; u++)
-            for (int v = 0; v < cv; v++)
-            {
-                var cp = n.Points.GetControlPoint(u, v);
-                Add(h, cp.Location);
-                if (n.IsRational) h.Add(Exact(cp.Weight));
-            }
-        AddKnots(h, n.KnotsU.Count, i => n.KnotsU[i]);
-        AddKnots(h, n.KnotsV.Count, i => n.KnotsV[i]);
+        NurbsSurface? owned = s is NurbsSurface ? null : s.ToNurbsSurface();
+        var n = s as NurbsSurface ?? owned;
+        try
+        {
+            if (n is null) { h.Add("no-nurbs"); return; }
+            int cu = n.Points.CountU, cv = n.Points.CountV;
+            bool rational = n.IsRational;
+            h.Add((long)n.Degree(0)).Add((long)n.Degree(1)).Add((long)cu).Add((long)cv).Add(rational ? 1L : 0L);
+            for (int u = 0; u < cu; u++)
+                for (int v = 0; v < cv; v++)
+                {
+                    var cp = n.Points.GetControlPoint(u, v);
+                    Add(h, cp.Location);
+                    if (rational) h.Add(Exact(cp.Weight));
+                }
+            AddKnots(h, n.KnotsU.Count, i => n.KnotsU[i]);
+            AddKnots(h, n.KnotsV.Count, i => n.KnotsV[i]);
+        }
+        finally
+        {
+            owned?.Dispose();
+        }
     }
 
     /// <summary>Vertices, edges (3D curves and their vertices), and faces with their loops and trims (by edge).</summary>
@@ -309,9 +505,11 @@ internal static class GeometryHasher
 
     private static void AddMesh(CanonicalHash h, Mesh m)
     {
-        h.Add((long)m.Vertices.Count).Add((long)m.Faces.Count);
-        for (int i = 0; i < m.Vertices.Count; i++) Add(h, m.Vertices.Point3dAt(i));
-        foreach (var f in m.Faces) h.Add((long)f.A).Add((long)f.B).Add((long)f.C).Add((long)f.D);
+        var vertices = m.Vertices.ToPoint3dArray();
+        var faces = m.Faces.ToIntArray(false);
+        h.Add((long)vertices.Length).Add((long)(faces.Length / 4));
+        for (int i = 0; i < vertices.Length; i++) Add(h, vertices[i]);
+        for (int i = 0; i < faces.Length; i++) h.Add((long)faces[i]);
     }
 
     /// <summary>A SubD's vertices in list order (the 8.20 vertex list is a linked list, not enumerable).</summary>

@@ -42,6 +42,51 @@ public sealed class ModelDiffComponent : DittoComponent, IReviewHost
     private bool subscribed;
     private SizeF size = DefaultSize;
 
+    // Layers-filtered Model cache per side (avoids re-filtering the same Model on re-solve).
+    private (Model Source, string LayersKey, Model Filtered)? filteredA, filteredB;
+
+    // Async background execution state (active in interactive Rhino; headless runs synchronously unless AsyncOverride is set).
+    private readonly object jobGate = new();
+    private CancellationTokenSource? activeCts;
+    private Task? activeTask;
+    private string? activeJobKey;
+    private string? progressText;
+    private CompletedJob? completedJob;
+    private bool needsB, inProgress;
+
+    private sealed record CompletedJob(
+        string Key,
+        RhinoSnapshot? A,
+        RhinoSnapshot? B,
+        MatchedDiff? Matched,
+        string? AFileKey,
+        bool ADidRead,
+        string? BFileKey,
+        bool BDidRead,
+        Exception? Error);
+
+    private sealed record PreparedSide(
+        string Identity,
+        string Label,
+        RhinoSnapshot? Snapshot,
+        Model? Model,
+        SnapshotSource.PreparedFile? File,
+        bool IsLiveDoc);
+
+    /// <summary>When set in tests, forces async (true) or synchronous (false) diffing; null uses async in interactive Rhino and sync headless.</summary>
+    internal bool? AsyncOverride { get; set; }
+
+    /// <summary>The currently running background diff task, if any (for tests).</summary>
+    internal Task? ActiveTask { get { lock (jobGate) return activeTask; } }
+
+    /// <summary>True while a background diff is running.</summary>
+    public bool IsRunning { get { lock (jobGate) return activeCts is not null; } }
+
+    /// <summary>Whether an unconnected B compares against the open Rhino document live. Saved with the component.</summary>
+    public bool CompareWithOpenDoc { get; private set; }
+
+    private bool UseBackground => AsyncOverride ?? !RhinoApp.IsRunningHeadless;
+
     public ModelDiffComponent()
         : base("Model Diff", "Diff",
             "Compares model A (before) with model B (after) and shows the result as a review panel on the canvas. A and B are " +
@@ -70,9 +115,9 @@ public sealed class ModelDiffComponent : DittoComponent, IReviewHost
         // Optional so that a connected A with no model still solves: it says so, and Pass is False rather than absent.
         p[0].Optional = true;
         p.AddGenericParameter("B", "B",
-            "The model after: a DittoHopper Model, or the path of a .3dm file. Nothing connected: the open Rhino document, live; the " +
-            "diff follows your edits shortly after you make them. Connected but empty (an Open Model that failed, say) is an " +
-            "error, never the open document.", GH_ParamAccess.item);
+            "The model after: a DittoHopper Model, or the path of a .3dm file. Leave unconnected and click 'Compare with open doc' " +
+            "(or enable it in the menu) to diff against the open Rhino document, live. Connected but empty (an Open Model that failed, " +
+            "say) is an error, never the open document.", GH_ParamAccess.item);
         p[1].Optional = true;
         p.AddGenericParameter("Settings", "Settings", "Optional Diff Settings. Empty: the defaults.", GH_ParamAccess.item);
         p[2].Optional = true;
@@ -87,6 +132,11 @@ public sealed class ModelDiffComponent : DittoComponent, IReviewHost
             LayerPatterns.Help.Replace("Empty: every layer.", "Empty: no gate."),
             GH_ParamAccess.list);
         p[4].Optional = true;
+        p.AddTextParameter("Layers", "Layers",
+            "Only compare these layers (and the block definitions they use): other layers are skipped before hashing and matching " +
+            "for much faster diffs on large models. " + LayerPatterns.Help,
+            GH_ParamAccess.list);
+        p[5].Optional = true;
     }
 
     protected override void RegisterOutputParams(GH_OutputParamManager p)
@@ -228,11 +278,27 @@ public sealed class ModelDiffComponent : DittoComponent, IReviewHost
     public int PanelRevision => unchecked(State.Revision * 397 + revision);
 
     /// <summary>What the panel paints: everything it reads from this component, in one place.</summary>
-    public ReviewPanel.View View => new(
-        Review, State, Verdict,
-        Run is { } run ? $"{Source(run.Result.A.Source)} → {(run.B.DocumentSerialNumber is null ? Source(run.Result.B.Source) : "this document")}"
-            : Tally is { } t ? $"{Source(t.Result.Whole.Source)} → {Describe.Plural(t.Parts.Count, "part")}" : "",
-        BDocument is not null, Status, PanelRevision) { Compact = Compact, Preview = true, Isolated = IsolationDraws ? State.Focused : null };
+    public ReviewPanel.View View
+    {
+        get
+        {
+            string? progress;
+            lock (jobGate) progress = progressText;
+            return new(
+                Review, State, Verdict,
+                Run is { } run ? $"{Source(run.Result.A.Source)} → {(run.B.DocumentSerialNumber is null ? Source(run.Result.B.Source) : "this document")}"
+                    : Tally is { } t ? $"{Source(t.Result.Whole.Source)} → {Describe.Plural(t.Parts.Count, "part")}" : "",
+                BDocument is not null, Status, PanelRevision)
+            {
+                Compact = Compact,
+                Preview = true,
+                Isolated = IsolationDraws ? State.Focused : null,
+                NeedsB = needsB,
+                CompareWithOpenDoc = CompareWithOpenDoc,
+                Progress = progress,
+            };
+        }
+    }
 
     private static string Source(string s) => string.IsNullOrEmpty(s) ? "(unnamed)" : s;
 
@@ -247,6 +313,7 @@ public sealed class ModelDiffComponent : DittoComponent, IReviewHost
             && result.PersistentData.IsEmpty)
         {
             // Even with the solver off: nothing will solve, so nothing listens any more.
+            CancelActiveJob();
             ClearResult();
             sources.Release();
         }
@@ -273,6 +340,8 @@ public sealed class ModelDiffComponent : DittoComponent, IReviewHost
     {
         Message = null;
         producedResult = false;
+        needsB = false;
+        inProgress = false;
         fromFollowUp = followUpExpired;
         followUpExpired = false;
         sources.Begin();
@@ -283,7 +352,11 @@ public sealed class ModelDiffComponent : DittoComponent, IReviewHost
     protected override void AfterSolveInstance()
     {
         sources.End();
-        if (!producedResult) ClearResult();
+        if (!producedResult && !inProgress)
+        {
+            ClearResult();
+            if (needsB) Message = "Connect B";
+        }
         base.AfterSolveInstance();
     }
 
@@ -304,6 +377,8 @@ public sealed class ModelDiffComponent : DittoComponent, IReviewHost
     {
         diffCache.Clear();
         tallied = null;
+        filteredA = null;
+        filteredB = null;
         subsetCache = null;
         scene = null;
         sceneKey = default;
@@ -312,6 +387,26 @@ public sealed class ModelDiffComponent : DittoComponent, IReviewHost
         itemsKey = default;
         rowItems.Clear();
         unchangedItems = null;
+    }
+
+    private void CancelActiveJob()
+    {
+        CancellationTokenSource? cts;
+        lock (jobGate)
+        {
+            cts = activeCts;
+            activeCts = null;
+            activeTask = null;
+            activeJobKey = null;
+            progressText = null;
+            completedJob = null;
+        }
+        if (cts is not null)
+        {
+            try { cts.Cancel(); }
+            catch (ObjectDisposedException) { }
+            revision++;
+        }
     }
 
     protected override void SolveInstance(IGH_DataAccess da)
@@ -327,9 +422,11 @@ public sealed class ModelDiffComponent : DittoComponent, IReviewHost
         Forget();
         liveB = false;
         var gate = new LayerPatterns(Texts(da, 4));
+        var layers = Params.Input.Count > 5 ? new LayerPatterns(Texts(da, 5)) : new LayerPatterns([]);
         // A with nothing connected or stored: nothing to diff, and no verdict.
         if (Params.Input[0].SourceCount == 0 && Params.Input[0].VolatileDataCount == 0)
         {
+            CancelActiveJob();
             AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, "Connect a Model (Open Model) or the path of a .3dm file to A.");
             return;
         }
@@ -337,6 +434,7 @@ public sealed class ModelDiffComponent : DittoComponent, IReviewHost
         var onB = Params.Input[1].VolatileData.AllData(true).ToList();
         if (onB.Count >= 2)
         {
+            CancelActiveJob();
             da.SetData(3, false);
             SolveTally(da, onB, gate);
             return;
@@ -347,34 +445,242 @@ public sealed class ModelDiffComponent : DittoComponent, IReviewHost
             if (Params.Input[index].VolatileDataCount is int count and > 1)
                 AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, $"Model Diff compares one A with one B; {name} has {count} items. Using the first.");
 
-        RhinoSnapshot? a, b;
+        // Do not read A or snapshot the open Rhino document when B is unconnected and live comparison wasn't opted into.
+        if (Params.Input[1].SourceCount == 0 && Params.Input[1].VolatileDataCount == 0 && !CompareWithOpenDoc)
+        {
+            CancelActiveJob();
+            needsB = true;
+            revision++;
+            return;
+        }
+
+        PreparedSide? prepA, prepB;
         DiffSettings settings;
         try
         {
-            a = Side(da, 0, live: false);
-            if (a is null) return;
-            b = Side(da, 1, live: true);
-            if (b is null) return;
-            if (ReadDiffSettings(da, 2) is not { } given) return;
+            prepA = PrepareSide(da, 0, live: false, layers, ref filteredA);
+            if (prepA is null) { CancelActiveJob(); return; }
+            prepB = PrepareSide(da, 1, live: true, layers, ref filteredB);
+            if (prepB is null) { CancelActiveJob(); return; }
+            if (ReadDiffSettings(da, 2) is not { } given) { CancelActiveJob(); return; }
             settings = given;
         }
         catch (Exception ex) when (ex is IOException or InvalidOperationException or InvalidDataException or UnauthorizedAccessException)
         {
+            CancelActiveJob();
             AddRuntimeMessage(GH_RuntimeMessageLevel.Error, ex.Message);
             return;
         }
+
         var scope = new LayerPatterns(Texts(da, 3));
+        var matchKey = settings with { ScopeGlob = null, ScopeGlobs = null };
+        string jobKey = $"{prepA.Identity}|{prepB.Identity}|{matchKey.GetHashCode()}|{matchKey.StableKey}|{matchKey.ShapeTolerance}|{matchKey.NudgeFactor}|{matchKey.FuzzyThreshold}|{matchKey.LayerInferShare}|{matchKey.Toggles}|{LayersKey(layers)}";
+
         DiffRun run;
         Review review;
-        try
+
+        // Fast path 1: both snapshots are already materialized and matched in diffCache (Scope/Gate/Focus/chip change).
+        if (prepA.Snapshot is { } readyA && prepB.Snapshot is { } readyB && diffCache.HasMatch(readyA, readyB, settings))
         {
-            (run, review) = diffCache.Get(a, b, settings, scope.Text, gate.Text);
-        }
-        catch (Exception ex) when (ex is InvalidDataException or ArgumentException or ObjectDisposedException)
-        {
-            AddRuntimeMessage(GH_RuntimeMessageLevel.Error, ex.Message);
+            CancelActiveJob();
+            try { (run, review) = diffCache.Get(readyA, readyB, settings, scope.Text, gate.Text); }
+            catch (Exception ex) when (ex is InvalidDataException or ArgumentException or ObjectDisposedException)
+            {
+                AddRuntimeMessage(GH_RuntimeMessageLevel.Error, ex.Message);
+                return;
+            }
+            PublishDiff(da, run, review, gate);
             return;
         }
+
+        // Fast path 2: a background worker already finished this exact job.
+        CompletedJob? done;
+        lock (jobGate)
+        {
+            done = completedJob is { } cj && cj.Key == jobKey ? cj : null;
+            if (done is not null)
+            {
+                completedJob = null;
+                activeCts = null;
+                activeTask = null;
+                activeJobKey = null;
+                progressText = null;
+            }
+        }
+        if (done is not null)
+        {
+            if (done.Error is { } err)
+            {
+                AddRuntimeMessage(GH_RuntimeMessageLevel.Error, err.Message);
+                return;
+            }
+            if (done.AFileKey is not null) sources.NoteBackgroundRead(done.AFileKey, done.ADidRead);
+            if (done.BFileKey is not null) sources.NoteBackgroundRead(done.BFileKey, done.BDidRead);
+            try { (run, review) = diffCache.Commit(done.A!, done.B!, settings, done.Matched!, scope.Text, gate.Text); }
+            catch (Exception ex) when (ex is InvalidDataException or ArgumentException or ObjectDisposedException)
+            {
+                AddRuntimeMessage(GH_RuntimeMessageLevel.Error, ex.Message);
+                return;
+            }
+            PublishDiff(da, run, review, gate);
+            return;
+        }
+
+        // Synchronous path (headless Rhino / Rhino.Compute / synchronous tests).
+        if (!UseBackground)
+        {
+            CancelActiveJob();
+            RhinoSnapshot a, b;
+            try
+            {
+                a = MaterializeSync(prepA);
+                b = MaterializeSync(prepB);
+                (run, review) = diffCache.Get(a, b, settings, scope.Text, gate.Text);
+            }
+            catch (Exception ex) when (ex is IOException or InvalidOperationException or InvalidDataException or UnauthorizedAccessException or ArgumentException or ObjectDisposedException)
+            {
+                AddRuntimeMessage(GH_RuntimeMessageLevel.Error, ex.Message);
+                return;
+            }
+            PublishDiff(da, run, review, gate);
+            return;
+        }
+
+        // Background async path (interactive Rhino/Grasshopper): never freeze the UI thread.
+        StartBackgroundDiff(jobKey, prepA, prepB, matchKey);
+        inProgress = true;
+        Message = "Diffing…";
+    }
+
+    private void StartBackgroundDiff(string jobKey, PreparedSide prepA, PreparedSide prepB, DiffSettings matchKey)
+    {
+        lock (jobGate)
+        {
+            if (activeJobKey == jobKey && activeCts is not null) return;
+        }
+        CancelActiveJob();
+        var cts = new CancellationTokenSource();
+        var token = cts.Token;
+        var ownerDoc = OnPingDocument();
+
+        void ReportProgress(string text)
+        {
+            lock (jobGate)
+            {
+                if (!ReferenceEquals(activeCts, cts)) return;
+                progressText = text;
+            }
+            revision++;
+            RhinoApp.InvokeOnUiThread(new Action(() => global::Grasshopper.Instances.InvalidateCanvas()));
+        }
+
+        void NotifyReady()
+        {
+            RhinoApp.InvokeOnUiThread(new Action(() =>
+            {
+                global::Grasshopper.Instances.InvalidateCanvas();
+                if (OnPingDocument() is { } d && ReferenceEquals(d, ownerDoc) && !Locked && InContext(d))
+                    d.ScheduleSolution(1, _ => ExpireSolution(false));
+            }));
+        }
+
+        var task = Task.Run(async () =>
+        {
+            try
+            {
+                token.ThrowIfCancellationRequested();
+                string? aKey = null, bKey = null;
+                bool aRead = false, bRead = false;
+
+                RhinoSnapshot snapA;
+                if (prepA.Snapshot is { } sa) snapA = sa;
+                else if (prepA.Model is { } ma)
+                {
+                    ReportProgress($"Preparing {prepA.Label}…");
+                    snapA = ma.Snapshot;
+                }
+                else
+                {
+                    ReportProgress($"Reading {prepA.Label}…");
+                    int readsBefore = ModelFiles.Reads;
+                    snapA = ModelFiles.GetSnapshot(prepA.File!.FullPath, prepA.File.Version, null, prepA.File.Layers, out aKey, token);
+                    aRead = ModelFiles.Reads != readsBefore;
+                }
+
+                token.ThrowIfCancellationRequested();
+                RhinoSnapshot snapB;
+                if (prepB.Snapshot is { } sb) snapB = sb;
+                else if (prepB.Model is { } mb)
+                {
+                    ReportProgress($"Preparing {prepB.Label}…");
+                    snapB = mb.Snapshot;
+                }
+                else
+                {
+                    ReportProgress($"Reading {prepB.Label}…");
+                    int readsBefore = ModelFiles.Reads;
+                    snapB = ModelFiles.GetSnapshot(prepB.File!.FullPath, prepB.File.Version, null, prepB.File.Layers, out bKey, token);
+                    bRead = ModelFiles.Reads != readsBefore;
+                }
+
+                token.ThrowIfCancellationRequested();
+                ReportProgress("Comparing models…");
+                var matched = await RhinoDiff.MatchBackgroundAsync(snapA, snapB, matchKey, token).ConfigureAwait(false);
+                token.ThrowIfCancellationRequested();
+
+                lock (jobGate)
+                {
+                    if (!ReferenceEquals(activeCts, cts)) return;
+                    completedJob = new CompletedJob(jobKey, snapA, snapB, matched, aKey, aRead, bKey, bRead, null);
+                    progressText = null;
+                }
+                NotifyReady();
+            }
+            catch (OperationCanceledException)
+            {
+                // Cancelled by newer solve, disconnect or Cancel button.
+            }
+            catch (Exception ex) when (ex is IOException or InvalidOperationException or InvalidDataException or UnauthorizedAccessException or ArgumentException or ObjectDisposedException)
+            {
+                lock (jobGate)
+                {
+                    if (!ReferenceEquals(activeCts, cts)) return;
+                    completedJob = new CompletedJob(jobKey, null, null, null, null, false, null, false, ex);
+                    progressText = null;
+                }
+                NotifyReady();
+            }
+            finally
+            {
+                cts.Dispose();
+            }
+        }, token);
+
+        lock (jobGate)
+        {
+            activeCts = cts;
+            activeTask = task;
+            activeJobKey = jobKey;
+            progressText = prepA.Snapshot is null ? $"Reading {prepA.Label}…"
+                : prepB.Snapshot is null ? $"Reading {prepB.Label}…"
+                : "Comparing models…";
+        }
+        revision++;
+    }
+
+    private RhinoSnapshot MaterializeSync(PreparedSide side)
+    {
+        if (side.Snapshot is { } snap) return snap;
+        if (side.Model is { } model) return model.Snapshot;
+        var f = side.File!;
+        int before = ModelFiles.Reads;
+        var loaded = ModelFiles.GetSnapshot(f.FullPath, f.Version, null, f.Layers, out string key);
+        sources.NoteBackgroundRead(key, ModelFiles.Reads != before);
+        return loaded;
+    }
+
+    private void PublishDiff(IGH_DataAccess da, DiffRun run, Review review, LayerPatterns gate)
+    {
         foreach (string note in run.Result.Header.Notes)
             AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, note);
         var doc = sceneDoc = SnapshotSource.OpenDocument(this);
@@ -417,6 +723,57 @@ public sealed class ModelDiffComponent : DittoComponent, IReviewHost
         if (staleAtSolve && (liveB || sources.StaleRead) && OnPingDocument() is { } owner) FollowUp(owner);
         if (review.Gate is not null) da.SetData(3, lastPass);
         Message = review.Gate is null ? null : lastPass ? "Pass" : "Fail";
+    }
+
+    private static string LayersKey(LayerPatterns layers) =>
+        layers.MatchesAll ? "" : string.Join("\n", layers.Text.Select(t => $"{t.Length}:{t}"));
+
+    private static Model FilterCached(Model model, LayerPatterns layers, ref (Model Source, string LayersKey, Model Filtered)? slot)
+    {
+        if (layers.MatchesAll) return model;
+        string key = LayersKey(layers);
+        if (slot is { } c && ReferenceEquals(c.Source, model) && c.LayersKey == key) return c.Filtered;
+        var filtered = ModelFilter.Layers(model, layers);
+        slot = (model, key, filtered);
+        return filtered;
+    }
+
+    private PreparedSide? PrepareSide(IGH_DataAccess da, int index, bool live, LayerPatterns layers, ref (Model Source, string LayersKey, Model Filtered)? filterSlot)
+    {
+        IGH_Goo? goo = null;
+        var param = Params.Input[index];
+        string name = param.NickName;
+        if (!da.GetData(index, ref goo) || goo is null || (goo is GH_String t && string.IsNullOrWhiteSpace(t.Value)))
+        {
+            if (live && param.SourceCount == 0 && CompareWithOpenDoc)
+            {
+                liveB = true;
+                var liveSnap = sources.Document(saved: false, out _, layers);
+                return new PreparedSide($"snap:{System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(liveSnap)}", "this document", liveSnap, null, null, IsLiveDoc: true);
+            }
+            AddRuntimeMessage(GH_RuntimeMessageLevel.Error, param.SourceCount > 0
+                ? $"{name} is connected but gets no model: check what feeds it (an Open Model of a missing file, say)."
+                : $"{name} holds no model: give it a Model (Open Model) or the path of a .3dm file.");
+            return null;
+        }
+        if (Unwrap<Model>(goo) is { } model)
+        {
+            var effective = FilterCached(model, layers, ref filterSlot);
+            var existingSnap = effective.HasSnapshot ? effective.Snapshot : null;
+            return new PreparedSide($"model:{System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(effective)}", effective.Label.Length > 0 ? effective.Label : name, existingSnap, effective, null, IsLiveDoc: false);
+        }
+        if (Unwrap<RhinoSnapshot>(goo) is { } snapshot)
+        {
+            return new PreparedSide($"snap:{System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(snapshot)}", snapshot.Model.Info.Source, snapshot, null, null, IsLiveDoc: false);
+        }
+        string? rawPath = goo is GH_String text ? text.Value : goo.ScriptVariable() as string;
+        if (rawPath is not null)
+        {
+            var prepared = sources.PrepareFile(rawPath, layers);
+            return new PreparedSide($"file:{prepared.CacheKey}", prepared.Label, prepared.Cached, null, prepared, IsLiveDoc: false);
+        }
+        AddRuntimeMessage(GH_RuntimeMessageLevel.Error, $"{name} needs a DittoHopper Model or the path of a .3dm file, not {goo.TypeName}.");
+        return null;
     }
 
     /// <summary>
@@ -1110,6 +1467,36 @@ public sealed class ModelDiffComponent : DittoComponent, IReviewHost
         RedrawViews();
     }
 
+    /// <summary>Drills into a layer in the panel (or clears the filter when null); updates the list and viewport without re-diffing.</summary>
+    public void SetLayerFilter(string? layerPath)
+    {
+        State.SetLayerFilter(layerPath);
+        Changed(expire: false);
+        RedrawViews();
+    }
+
+    /// <summary>Toggles comparing an unconnected B against the open Rhino document live.</summary>
+    public void ToggleCompareWithOpenDoc() => SetCompareWithOpenDoc(!CompareWithOpenDoc);
+
+    /// <summary>Enables or disables comparing an unconnected B against the open Rhino document live. Undoable.</summary>
+    public void SetCompareWithOpenDoc(bool enabled)
+    {
+        if (CompareWithOpenDoc == enabled) return;
+        RecordUndoEvent(enabled ? "Compare with open doc" : "Stop comparing with open doc");
+        CompareWithOpenDoc = enabled;
+        revision++;
+        Changed(expire: true);
+    }
+
+    /// <summary>Cancels an active background diff.</summary>
+    public void CancelDiff()
+    {
+        CancelActiveJob();
+        inProgress = false;
+        Message = "Cancelled";
+        global::Grasshopper.Instances.InvalidateCanvas();
+    }
+
     /// <summary>The preview follows the panel without a solve: redraw the Rhino views.</summary>
     private void RedrawViews() => (OnPingDocument()?.RhinoDocument ?? RhinoDoc.ActiveDoc)?.Views.Redraw();
 
@@ -1334,6 +1721,7 @@ public sealed class ModelDiffComponent : DittoComponent, IReviewHost
 
     public override void RemovedFromDocument(GH_Document document)
     {
+        CancelActiveJob();
         (Attributes as ReviewAttributes)?.Disarm();
         Watch(null);
         sources.Removed();
@@ -1344,7 +1732,11 @@ public sealed class ModelDiffComponent : DittoComponent, IReviewHost
     public override void DocumentContextChanged(GH_Document document, GH_DocumentContext context)
     {
         sources.ContextChanged(context);
-        if (context is GH_DocumentContext.Close or GH_DocumentContext.Unloaded) Watch(null);
+        if (context is GH_DocumentContext.Close or GH_DocumentContext.Unloaded)
+        {
+            CancelActiveJob();
+            Watch(null);
+        }
         else if (context == GH_DocumentContext.Loaded && (Run is not null || Tally is not null))
         {
             // Edits (or a close) while this definition was in the background weren't heard: check now.
@@ -1427,6 +1819,7 @@ public sealed class ModelDiffComponent : DittoComponent, IReviewHost
     public override void AppendAdditionalMenuItems(System.Windows.Forms.ToolStripDropDown menu)
     {
         base.AppendAdditionalMenuItems(menu);
+        Menu_AppendItem(menu, "Compare with open doc", (_, _) => SetCompareWithOpenDoc(!CompareWithOpenDoc), true, CompareWithOpenDoc);
         Menu_AppendItem(menu, "Compact", (_, _) => SetCompact(!Compact), true, Compact);
     }
 
@@ -1448,9 +1841,9 @@ public sealed class ModelDiffComponent : DittoComponent, IReviewHost
     /// <summary>
     /// The saved state's format. 1 and 2 (never released) also stored ticks; their tick items are ignored on read, and the
     /// rest (size, tab, chips, focus, Compact) loads as before. 4 (0.3.0-beta.3) adds Grouping and Unchanged; a format 3
-    /// chunk reads them as By change and off.
+    /// chunk reads them as By change and off. 5 adds LiveB (explicit opt-in to compare unconnected B with the open doc).
     /// </summary>
-    public const int SavedVersion = 4;
+    public const int SavedVersion = 5;
 
     public override bool Write(GH_IWriter writer)
     {
@@ -1464,6 +1857,7 @@ public sealed class ModelDiffComponent : DittoComponent, IReviewHost
         if (State.FocusKey is { } focus) chunk.SetString("Focus", focus);
         chunk.SetInt32("Grouping", (int)State.Grouping);
         chunk.SetBoolean("Unchanged", State.ShowUnchanged);
+        chunk.SetBoolean("LiveB", CompareWithOpenDoc);
         return base.Write(writer);
     }
 
@@ -1472,6 +1866,7 @@ public sealed class ModelDiffComponent : DittoComponent, IReviewHost
         var saved = SavedState.Read(reader.FindChunk(Chunk));
         PanelSize = saved.Size;
         Compact = saved.Compact;
+        CompareWithOpenDoc = saved.CompareWithOpenDoc;
         State.Restore(saved.Hidden, saved.Tab, saved.Focus, saved.Grouping, saved.ShowUnchanged);
         Attributes?.ExpireLayout();
         return base.Read(reader);
@@ -1494,6 +1889,9 @@ public sealed record SavedState(SizeF Size, ReviewTab Tab, IReadOnlyList<RowFilt
     /// <summary>The Unchanged chip: unchanged objects drawn as context (format 4); off before.</summary>
     public bool ShowUnchanged { get; init; }
 
+    /// <summary>Explicit opt-in to compare an unconnected B with the open Rhino document live (format 5); off by default.</summary>
+    public bool CompareWithOpenDoc { get; init; }
+
     public static SavedState Defaults => new(ModelDiffComponent.DefaultSize, ReviewTab.Changes, [], null);
 
     public static SavedState Read(GH_IReader? chunk)
@@ -1514,7 +1912,8 @@ public sealed record SavedState(SizeF Size, ReviewTab Tab, IReadOnlyList<RowFilt
             bool compact = Find("Compact") is { Type: GH_IO.Types.GH_Types.gh_bool } c && c._bool;
             var grouping = Find("Grouping") is { Type: GH_IO.Types.GH_Types.gh_int32 } gr && Enum.IsDefined(typeof(ObjectGrouping), gr._int32) ? (ObjectGrouping)gr._int32 : ObjectGrouping.ByChange;
             bool unchanged = Find("Unchanged") is { Type: GH_IO.Types.GH_Types.gh_bool } u && u._bool;
-            return new SavedState(size, tab, hidden, focus) { Compact = compact, Grouping = grouping, ShowUnchanged = unchanged };
+            bool liveB = Find("LiveB") is { Type: GH_IO.Types.GH_Types.gh_bool } lb && lb._bool;
+            return new SavedState(size, tab, hidden, focus) { Compact = compact, Grouping = grouping, ShowUnchanged = unchanged, CompareWithOpenDoc = liveB };
         }
         catch (Exception ex) when (ex is not OutOfMemoryException)
         {

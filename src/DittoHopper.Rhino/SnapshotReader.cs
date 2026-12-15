@@ -8,7 +8,13 @@ namespace DittoHopper.Rhino;
 
 /// <summary>One object as read from a file or document. Geometry is null when the object has none.</summary>
 /// <remarks>From a <see cref="Model"/>, <paramref name="Entry"/> is the Model's entry, whose cached records the snapshot shares.</remarks>
-internal sealed record SourceObject(Guid Id, GeometryBase? Geometry, ObjectAttributes Attributes, ObjectEntry? Entry = null);
+internal sealed record SourceObject(
+    Guid Id,
+    GeometryBase? Geometry,
+    ObjectAttributes Attributes,
+    ObjectEntry? Entry = null,
+    bool Owned = false,
+    GeometrySignature? CachedSignature = null);
 
 /// <summary>A block definition and its member objects. Linked definitions keep their name but not their content.</summary>
 internal sealed record SourceBlock(Guid Id, string Name, bool Linked, IReadOnlyList<SourceObject> Members);
@@ -44,7 +50,8 @@ internal sealed class ModelSource
 /// </summary>
 internal static class SnapshotReader
 {
-    public static RhinoSnapshot Read(ModelSource src) => Read(src, shared: false);
+    public static RhinoSnapshot Read(ModelSource src, CancellationToken cancellation = default, bool disposeTopLevelGeometry = true) =>
+        Read(src, shared: false, cancellation, disposeTopLevelGeometry);
 
     /// <summary>
     /// A snapshot of a <see cref="Model"/>: every object and block member carries its <see cref="ObjectEntry"/>. Each entry
@@ -52,12 +59,14 @@ internal static class SnapshotReader
     /// every snapshot of every Model holding the entry, so a Model made by copy-on-write hashes only the entries it changed;
     /// the copies are released with their entries, by the garbage collector. The snapshot itself holds no copies of its
     /// own (members' attributes are the entries' own, only read), so disposing it releases nothing. A snapshot of a file or
-    /// a document (<see cref="Read(ModelSource)"/>) owns its copies instead, top-level and members, and disposes them.
+    /// a document (<see cref="Read(ModelSource, CancellationToken, bool)"/>) owns its copies instead, top-level and members, and disposes them.
     /// </summary>
-    public static RhinoSnapshot ReadShared(ModelSource src) => Read(src, shared: true);
+    public static RhinoSnapshot ReadShared(ModelSource src, CancellationToken cancellation = default) =>
+        Read(src, shared: true, cancellation, disposeTopLevelGeometry: false);
 
-    private static RhinoSnapshot Read(ModelSource src, bool shared)
+    private static RhinoSnapshot Read(ModelSource src, bool shared, CancellationToken cancellation = default, bool disposeTopLevelGeometry = true)
     {
+        cancellation.ThrowIfCancellationRequested();
         if (!(src.Tolerance > 0 && double.IsFinite(src.Tolerance)))
             throw new InvalidDataException($"'{src.Label}' has no usable absolute tolerance ({src.Tolerance}).");
         double grid = src.Tolerance;
@@ -71,23 +80,39 @@ internal static class SnapshotReader
         if (objects.Count < src.Objects.Count)
             src.Skipped.Add($"{src.Objects.Count - objects.Count} objects without geometry");
         var owned = new GeometryBase[objects.Count];
+        var options = new ParallelOptions { CancellationToken = cancellation };
         if (shared)
         {
             var signatures = new GeometrySignature[objects.Count];
-            Parallel.For(0, objects.Count, i => (owned[i], signatures[i]) = objects[i].Entry!.Snapshot(grid, src.Tolerance, names));
-            return Read(src, grid, objects, owned, signatures, names, layerIds, materialIds, linetypeIds, groupIds, shared: true);
+            Parallel.For(0, objects.Count, options, i => (owned[i], signatures[i]) = objects[i].Entry!.Snapshot(grid, src.Tolerance, names));
+            return Read(src, grid, objects, owned, signatures, names, layerIds, materialIds, linetypeIds, groupIds, shared: true, disposeTopLevelGeometry: false, cancellation);
         }
         try
         {
-            for (int i = 0; i < objects.Count; i++) owned[i] = Owned(objects[i].Geometry!);
+            for (int i = 0; i < objects.Count; i++)
+            {
+                cancellation.ThrowIfCancellationRequested();
+                owned[i] = objects[i].Owned ? objects[i].Geometry! : Owned(objects[i].Geometry!);
+            }
             var signatures = new GeometrySignature[owned.Length];
-            Parallel.For(0, owned.Length, i => signatures[i] = GeometryHasher.Signature(owned[i], GeometryHasher.Hash(owned[i], grid, names), src.Tolerance));
-            return Read(src, grid, objects, owned, signatures, names, layerIds, materialIds, linetypeIds, groupIds, shared: false);
+            Parallel.For(0, owned.Length, options, i =>
+            {
+                if (objects[i].CachedSignature is { } cached)
+                {
+                    signatures[i] = cached;
+                    return;
+                }
+                var sync = new object();
+                signatures[i] = GeometryHasher.LazySignature(owned[i], grid, src.Tolerance, names, sync);
+            });
+            return Read(src, grid, objects, owned, signatures, names, layerIds, materialIds, linetypeIds, groupIds, shared: false, disposeTopLevelGeometry, cancellation);
         }
         catch
         {
-            // Nothing owns the copies until the snapshot exists.
-            foreach (var g in owned) g?.Dispose();
+            // Nothing owns the copies we freshly made until the snapshot exists.
+            if (disposeTopLevelGeometry)
+                for (int i = 0; i < owned.Length; i++)
+                    if (!objects[i].Owned) owned[i]?.Dispose();
             throw;
         }
     }
@@ -95,14 +120,14 @@ internal static class SnapshotReader
     /// <param name="shared">A Model's snapshot: its entries' cached records and private copies, never their own geometry.</param>
     private static RhinoSnapshot Read(ModelSource src, double grid, List<SourceObject> objects, GeometryBase[] owned, GeometrySignature[] signatures,
         HashNames names, Dictionary<int, Guid> layerIds, Dictionary<int, Guid> materialIds, Dictionary<int, Guid> linetypeIds,
-        Dictionary<int, Guid> groupIds, bool shared)
+        Dictionary<int, Guid> groupIds, bool shared, bool disposeTopLevelGeometry, CancellationToken cancellation = default)
     {
         var records = objects.Select((o, i) => ObjectRecord(o, owned[i], signatures[i], layerIds, materialIds, linetypeIds, groupIds)).ToList();
         var geometry = new Dictionary<Guid, RhinoSnapshot.Entry>(objects.Count);
         for (int i = 0; i < objects.Count; i++)
             geometry[objects[i].Id] = new RhinoSnapshot.Entry(owned[i], signatures[i]);
 
-        var blocks = Blocks(src, grid, names, layerIds, shared); // may add to Skipped
+        var blocks = Blocks(src, grid, names, layerIds, shared, cancellation); // may add to Skipped
         var model = new ModelSnapshot
         {
             Info = new SnapshotInfo
@@ -170,7 +195,7 @@ internal static class SnapshotReader
                     (m.Geometry as InstanceReferenceGeometry)?.ParentIdefId, style,
                     m.Geometry is Hatch h ? Pattern(h.PatternIndex) : null, font);
             })]);
-        return new RhinoSnapshot(model, geometry, names, definitions, owns: !shared) { DefinitionAttributes = attributes, DefinitionReferences = references, UnverifiableDefinitions = unverifiable };
+        return new RhinoSnapshot(model, geometry, names, definitions, owns: !shared, disposeTopLevel: disposeTopLevelGeometry) { DefinitionAttributes = attributes, DefinitionReferences = references, UnverifiableDefinitions = unverifiable };
     }
 
     private static Dictionary<int, Guid> IndexToId(IEnumerable<ModelComponent> items)
@@ -247,12 +272,12 @@ internal static class SnapshotReader
     /// instance contributes only its placement (transform and attributes), computed once and also recorded in
     /// <see cref="BlockRecord.Nested"/>.
     /// </summary>
-    private static List<BlockRecord> Blocks(ModelSource src, double grid, HashNames names, Dictionary<int, Guid> layers, bool shared)
+    private static List<BlockRecord> Blocks(ModelSource src, double grid, HashNames names, Dictionary<int, Guid> layers, bool shared, CancellationToken cancellation = default)
     {
         var members = src.Blocks.Where(b => !b.Linked).SelectMany(b => b.Members.Where(m => m.Geometry is not null)).ToArray();
         var hashes = new ulong[members.Length];
         var (materials, linetypes) = (Names(src.Materials), Names(src.Linetypes));
-        Parallel.For(0, members.Length, i =>
+        Parallel.For(0, members.Length, new ParallelOptions { CancellationToken = cancellation }, i =>
         {
             var m = members[i];
             ulong Geometry() => m.Geometry is InstanceReferenceGeometry nested

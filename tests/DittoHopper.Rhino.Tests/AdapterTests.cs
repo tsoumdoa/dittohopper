@@ -142,4 +142,51 @@ public sealed class AdapterTests(RhinoHost host)
             Model.Add(f, Brep.CreateFromBox(new BoundingBox(new Point3d(i * 5000, 0, 0), new Point3d(i * 5000 + 4000, 200, 3000))), walls, $"wall-{i}");
         Samples.AddAll(f, Model.Layer(f, "Samples"));
     }
+
+    [RhinoFact]
+    public void LazySignaturesSkipHashingAndMeasuresForUnchangedObjectsAndLiveCacheReusesUnchanged() => host.Run(() =>
+    {
+        var pair = FixturePair.Create("lazy-sig", f =>
+        {
+            Model.Setup(f);
+            int walls = Model.Layer(f, "Walls");
+            int cols = Model.Layer(f, "Columns");
+            for (int i = 0; i < 10; i++)
+                Model.Add(f, Brep.CreateFromBox(new BoundingBox(new Point3d(i * 2000, 0, 0), new Point3d(i * 2000 + 1000, 500, 3000))), walls, $"wall-{i}");
+            for (int i = 0; i < 5; i++)
+                Model.Add(f, Mesh.CreateFromBox(new BoundingBox(new Point3d(i * 2000, 3000, 0), new Point3d(i * 2000 + 500, 3500, 3000)), 4, 4, 4), cols, $"col-{i}");
+        }, b =>
+        {
+            Model.Transform(b, "wall-0", Transform.Translation(250, 0, 0));
+        });
+
+        // 1. Full diff: unchanged objects never compute canonical hash OR mass/topology measures.
+        using var a = RhinoSnapshot.FromFile(pair.A);
+        using var b = RhinoSnapshot.FromFile(pair.B);
+        var result = RhinoDiff.Diff(a, b);
+        Assert.Single(result.ChangeSets);
+        Assert.Equal(14, result.UnchangedObjects);
+
+        int hashedA = a.Model.Objects.Count(o => o.Geometry.HasComputedHash);
+        int measuredA = a.Model.Objects.Count(o => o.Geometry.HasComputedMeasures);
+        Assert.Equal(1, hashedA); // only wall-0 needed canonical hashing
+        Assert.Equal(1, measuredA); // only wall-0 needed mass/topology measures
+
+        // 2. Read-time layer filtering skips non-matching layers before duplicating/hashing.
+        using var filtered = RhinoSnapshot.FromFile(pair.A, layers: new LayerPatterns(["Columns"]));
+        Assert.Equal(5, filtered.Model.Objects.Count);
+
+        // 3. Incremental live-doc cache reuses geometry copies and signatures for untouched objects across edits.
+        using var doc = RhinoDoc.OpenHeadless(pair.A) ?? throw new InvalidOperationException("Could not open A.");
+        using var live1 = RhinoSnapshot.FromDocument(doc);
+        var untouchedId = live1.Model.Objects.First(o => o.Name != "wall-0").Id;
+        var geom1 = live1.SharedGeometryOf(untouchedId);
+
+        // Move one object and re-snapshot: untouched objects keep the exact same cached GeometryBase instance.
+        foreach (var o in doc.Objects)
+            if (o.Attributes.GetUserString(Model.TruthKey) == "wall-0")
+                doc.Objects.Transform(o, Transform.Translation(100, 0, 0), true);
+        using var live2 = RhinoSnapshot.FromDocument(doc);
+        Assert.Same(geom1, live2.SharedGeometryOf(untouchedId));
+    });
 }

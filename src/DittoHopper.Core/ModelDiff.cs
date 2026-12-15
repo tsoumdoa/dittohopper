@@ -23,20 +23,22 @@ public static class ModelDiff
     /// The scope-free part of a diff: tables and objects matched, table events built, pairs compared (the geometry
     /// ladder included). The expensive part, and what a new scope doesn't change.
     /// </summary>
-    public static MatchedDiff Match(ModelSnapshot a, ModelSnapshot b, DiffSettings? settings = null, IGeometryService? geometry = null)
+    public static MatchedDiff Match(ModelSnapshot a, ModelSnapshot b, DiffSettings? settings = null, IGeometryService? geometry = null, CancellationToken cancellation = default)
     {
+        cancellation.ThrowIfCancellationRequested();
         var ctx = new DiffContext(a, b, settings ?? new DiffSettings(), geometry is not null);
         TableDiff.MatchTables(ctx);
-        return Finish(ctx, a, b, ObjectMatcher.Run(ctx), geometry);
+        return Finish(ctx, a, b, ObjectMatcher.Run(ctx, cancellation), geometry, cancellation);
     }
 
     /// <summary>The rest of <see cref="Match"/> once the tables are matched and the objects paired (the tally pairs its own).</summary>
-    internal static MatchedDiff Finish(DiffContext ctx, ModelSnapshot a, ModelSnapshot b, List<Pair> pairs, IGeometryService? geometry)
+    internal static MatchedDiff Finish(DiffContext ctx, ModelSnapshot a, ModelSnapshot b, List<Pair> pairs, IGeometryService? geometry, CancellationToken cancellation = default)
     {
+        cancellation.ThrowIfCancellationRequested();
         TableDiff.InferLayers(ctx, pairs);
         TableDiff.MatchGroups(ctx, pairs);
         TableDiff.BuildEvents(ctx);
-        var compared = Comparer.Run(ctx, pairs, geometry);
+        var compared = Comparer.Run(ctx, pairs, geometry, cancellation);
         var events = ctx.Events
             .OrderBy(e => e.Table).ThenBy(e => e.Label, StringComparer.Ordinal).ThenBy(e => e.Kind)
             .ThenBy(e => e.Property).ThenBy(e => e.Id, StringComparer.Ordinal).ToList();
@@ -164,9 +166,18 @@ internal sealed class DiffContext
     /// </summary>
     public readonly bool HashProvesUnchanged;
 
+    /// <summary>
+    /// Fast-path equality from exact native geometry keys (DataCRC + exact type + loose bounds + counts + table names)
+    /// when both models share the same units. Guarantees zero geometric deviation and identical representation.
+    /// </summary>
+    public bool SameFastGeometry(ObjectRecord a, ObjectRecord b) =>
+        Scale == 1 && a.Kind == b.Kind
+        && a.Geometry.FastKey is { } fa && b.Geometry.FastKey is { } fb
+        && fa.Key == fb.Key;
+
     /// <summary>Ladder step 1: the same kind and the same canonical hash, on matching grids.</summary>
     public bool SameGeometryHash(ObjectRecord a, ObjectRecord b) =>
-        Header.HashGridsMatch && a.Kind == b.Kind && a.Geometry.Hash == b.Geometry.Hash;
+        Header.HashGridsMatch && a.Kind == b.Kind && (SameFastGeometry(a, b) || a.Geometry.Hash == b.Geometry.Hash);
 
     public IEnumerable<TableMap> AllTableMaps => [Layers, Blocks, Materials, Linetypes, Groups];
 
