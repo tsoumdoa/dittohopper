@@ -54,6 +54,12 @@ public interface IReviewHost
     void Isolate(ReviewRow? row);
     /// <summary>The Unchanged chip: draws the unchanged objects too, or not.</summary>
     void ToggleUnchanged() { }
+    /// <summary>Drills into a specific layer (or clears the filter when null).</summary>
+    void SetLayerFilter(string? layerPath);
+    /// <summary>Toggles comparing an unconnected B against the open Rhino document live.</summary>
+    void ToggleCompareWithOpenDoc() { }
+    /// <summary>Cancels an in-flight background diff.</summary>
+    void CancelDiff() { }
     /// <summary>A file row's or the verdict's tooltip; null for the review's own.</summary>
     (string Title, string Text)? Tooltip(ReviewPanel.Part part, int index);
 }
@@ -389,7 +395,8 @@ public sealed class ReviewAttributes(GH_Component owner) : GH_ComponentAttribute
         // A row as painted. If the component solved since that paint (a new result, a new focus), the row under the
         // mouse may be another one now: the click only repaints, and the next click acts on what is shown.
         // So is a file row, and the Write button: what it would write is what was painted, or nothing.
-        if ((hit.Row is not null || hit.Part is Part.File or Part.Write or Part.Open or Part.CleanUp) && Panel.PaintedRevision != Host.PanelRevision)
+        if ((hit.Row is not null || hit.Part is Part.File or Part.Write or Part.Open or Part.CleanUp
+            or Part.LayerRow or Part.ClearLayer or Part.LiveToggle or Part.CancelRun) && Panel.PaintedRevision != Host.PanelRevision)
         {
             sender.Invalidate();
             return GH_ObjectResponse.Handled;
@@ -416,6 +423,20 @@ public sealed class ReviewAttributes(GH_Component owner) : GH_ComponentAttribute
                 return GH_ObjectResponse.Handled;
             case Part.Unchanged:
                 Host.ToggleUnchanged();
+                return GH_ObjectResponse.Handled;
+            case Part.LayerRow when hit.Key is { } layerPath:
+                Scroll = 0;
+                Host.SetLayerFilter(layerPath);
+                return GH_ObjectResponse.Handled;
+            case Part.ClearLayer:
+                Scroll = 0;
+                Host.SetLayerFilter(null);
+                return GH_ObjectResponse.Handled;
+            case Part.LiveToggle:
+                Host.ToggleCompareWithOpenDoc();
+                return GH_ObjectResponse.Handled;
+            case Part.CancelRun:
+                Host.CancelDiff();
                 return GH_ObjectResponse.Handled;
             case Part.Grip:
                 Owner.RecordUndoEvent("Resize Review");
@@ -535,7 +556,7 @@ public sealed class ReviewAttributes(GH_Component owner) : GH_ComponentAttribute
     }
 
     public override bool IsTooltipRegion(PointF canvasPoint) =>
-        Body.Contains(canvasPoint) ? Panel.HitAt(canvasPoint).Part is Part.Row or Part.Verdict or Part.Select or Part.Message or Part.File or Part.Write or Part.CleanUp or Part.Unchanged or Part.Grouping
+        Body.Contains(canvasPoint) ? Panel.HitAt(canvasPoint).Part is Part.Row or Part.Verdict or Part.Select or Part.Message or Part.File or Part.Write or Part.CleanUp or Part.Unchanged or Part.Grouping or Part.LayerRow or Part.ClearLayer or Part.LiveToggle or Part.CancelRun
         : NameAt(canvasPoint) is not null || base.IsTooltipRegion(canvasPoint);
 
     /// <summary>The parameter whose name, outside the card, is under a canvas point.</summary>
@@ -586,6 +607,22 @@ public sealed class ReviewAttributes(GH_Component owner) : GH_ComponentAttribute
             case Part.Select:
                 e.Title = "Select in Rhino";
                 e.Text = Host.BDocument is null ? "B is a file: there is nothing in the document to select." : "Selects the focused row's objects in the open document.";
+                return;
+            case Part.LayerRow when hit.Key is { } lp:
+                e.Title = lp;
+                e.Text = "Click to drill into changes on this layer (and its sublayers).";
+                return;
+            case Part.ClearLayer:
+                e.Title = "Clear layer filter";
+                e.Text = "Show changes across all layers.";
+                return;
+            case Part.LiveToggle:
+                e.Title = "Compare with open document";
+                e.Text = "Diff A against the active Rhino document, live (updated shortly after you edit).";
+                return;
+            case Part.CancelRun:
+                e.Title = "Cancel diff";
+                e.Text = "Stop the running background diff.";
                 return;
         }
         base.SetupTooltip(canvasPoint, e);

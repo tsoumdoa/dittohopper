@@ -14,20 +14,18 @@ namespace DittoHopper.Core;
 public sealed class CanonicalHash
 {
     private const byte CoordTag = 1, IntTag = 2, TextTag = 3, NullTag = 4;
+    private const int BufferSize = 4096;
     private readonly XxHash64 hash = new();
     private readonly double grid;
-    private readonly byte[] buffer = new byte[9];
+    private readonly byte[] buffer = new byte[BufferSize];
+    private int buffered;
 
     public CanonicalHash(string typeTag, double grid)
     {
         if (!(grid > 0) || double.IsInfinity(grid))
             throw new ArgumentOutOfRangeException(nameof(grid), "The hash grid must be a positive number.");
         this.grid = grid;
-        Span<byte> length = stackalloc byte[4];
-        byte[] tag = Encoding.UTF8.GetBytes(typeTag);
-        BinaryPrimitives.WriteInt32LittleEndian(length, tag.Length);
-        hash.Append(length);
-        hash.Append(tag);
+        AppendUtf8LengthPrefixed(typeTag, withTag: false);
     }
 
     /// <summary>Adds a coordinate, snapped to the grid.</summary>
@@ -48,20 +46,72 @@ public sealed class CanonicalHash
     {
         if (text is null)
             return Write(NullTag, 0);
-        byte[] bytes = Encoding.UTF8.GetBytes(text);
-        Write(TextTag, bytes.Length);
-        hash.Append(bytes);
+        AppendUtf8LengthPrefixed(text, withTag: true);
         return this;
     }
 
-    public ulong Finish() => hash.GetCurrentHashAsUInt64();
+    public ulong Finish()
+    {
+        Flush();
+        return hash.GetCurrentHashAsUInt64();
+    }
+
+    private void Flush()
+    {
+        if (buffered > 0)
+        {
+            hash.Append(buffer.AsSpan(0, buffered));
+            buffered = 0;
+        }
+    }
 
     private CanonicalHash Write(byte tag, long value)
     {
-        buffer[0] = tag;
-        BinaryPrimitives.WriteInt64LittleEndian(buffer.AsSpan(1), value);
-        hash.Append(buffer);
+        if (buffered + 9 > BufferSize) Flush();
+        buffer[buffered] = tag;
+        BinaryPrimitives.WriteInt64LittleEndian(buffer.AsSpan(buffered + 1, 8), value);
+        buffered += 9;
         return this;
+    }
+
+    private void AppendUtf8LengthPrefixed(string text, bool withTag)
+    {
+        int maxBytes = Encoding.UTF8.GetMaxByteCount(text.Length);
+        int header = withTag ? 9 : 4;
+        if (header + maxBytes <= BufferSize)
+        {
+            if (buffered + header + maxBytes > BufferSize) Flush();
+            int written = Encoding.UTF8.GetBytes(text, buffer.AsSpan(buffered + header));
+            if (withTag)
+            {
+                buffer[buffered] = TextTag;
+                BinaryPrimitives.WriteInt64LittleEndian(buffer.AsSpan(buffered + 1, 8), written);
+            }
+            else
+            {
+                BinaryPrimitives.WriteInt32LittleEndian(buffer.AsSpan(buffered, 4), written);
+            }
+            buffered += header + written;
+            return;
+        }
+        byte[] rented = ArrayPool<byte>.Shared.Rent(maxBytes);
+        try
+        {
+            int written = Encoding.UTF8.GetBytes(text, rented);
+            if (withTag) Write(TextTag, written);
+            else
+            {
+                if (buffered + 4 > BufferSize) Flush();
+                BinaryPrimitives.WriteInt32LittleEndian(buffer.AsSpan(buffered, 4), written);
+                buffered += 4;
+            }
+            Flush();
+            hash.Append(rented.AsSpan(0, written));
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(rented);
+        }
     }
 }
 

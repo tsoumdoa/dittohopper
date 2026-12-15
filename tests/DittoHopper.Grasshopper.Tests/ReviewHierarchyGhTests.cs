@@ -285,9 +285,10 @@ public sealed class ReviewHierarchyGhTests(RhinoHost host, ITestOutputHelper out
         diff.CreateAttributes();
         diff.SetGrouping(ObjectGrouping.ByObject);
         diff.ToggleUnchanged();
+        diff.SetCompareWithOpenDoc(true);
         var chunk = new GH_LooseChunk("review");
         Assert.True(diff.Write(chunk));
-        Assert.Equal(4, chunk.FindChunk("DittoReview").GetInt32("Version"));
+        Assert.Equal(ModelDiffComponent.SavedVersion, chunk.FindChunk("DittoReview").GetInt32("Version"));
         var read = new GH_LooseChunk("review");
         read.Deserialize_Binary(chunk.Serialize_Binary());
         var copy = new ModelDiffComponent();
@@ -295,6 +296,7 @@ public sealed class ReviewHierarchyGhTests(RhinoHost host, ITestOutputHelper out
         Assert.True(copy.Read(read));
         Assert.Equal(ObjectGrouping.ByObject, copy.State.Grouping);
         Assert.True(copy.State.ShowUnchanged);
+        Assert.True(copy.CompareWithOpenDoc);
         Assert.Null(copy.State.Isolated);
 
         // Format 3 (0.3.0-beta.2): no grouping, no Unchanged chip. By change and off.

@@ -302,7 +302,7 @@ public sealed class ModelDiffPanelTests(RhinoHost host, ITestOutputHelper output
         Assert.All(d.Diff.Params.Input, p => Assert.Equal(body.Left, p.Attributes.InputGrip.X));
         Assert.All(d.Diff.Params.Output, p => Assert.Equal(body.Right, p.Attributes.OutputGrip.X));
         Assert.All(d.Diff.Params.Input.Concat(d.Diff.Params.Output), p =>
-            Assert.InRange((p.Attributes is EdgeParamAttributes e ? e.Grip : default).Y, body.Top + 30, body.Top + 160));
+            Assert.InRange((p.Attributes is EdgeParamAttributes e ? e.Grip : default).Y, body.Top + 30, body.Top + 190));
         Assert.True(attributes.Extent.Left < body.Left && attributes.Extent.Right > body.Right);
         Assert.False(attributes.IsPickRegion(new PointF(attributes.Extent.Left + 2, body.Bottom - 10)));
         Assert.False(attributes.AllowMessageBalloon);
@@ -935,11 +935,12 @@ public sealed class ModelDiffPanelTests(RhinoHost host, ITestOutputHelper output
         return editor;
     }
 
-    /// <summary>Model Diff in the minimal setup: a .3dm path in A (a text parameter, as a Panel would feed it), B empty.</summary>
+    /// <summary>Model Diff in the live-B setup: a .3dm path in A (a text parameter, as a Panel would feed it), B empty with Compare with open doc enabled.</summary>
     private static (GH_Document Doc, ModelDiffComponent Diff, global::Grasshopper.Kernel.Parameters.Param_String APath) Minimal(string a, string? gate = null, GH_Document? into = null)
     {
         var doc = into ?? new GH_Document { Enabled = true };
         var diff = Gh.Add<ModelDiffComponent>(doc);
+        diff.SetCompareWithOpenDoc(true);
         var path = new global::Grasshopper.Kernel.Parameters.Param_String();
         path.CreateAttributes();
         doc.AddObject(path, false);
@@ -1158,6 +1159,16 @@ public sealed class ModelDiffPanelTests(RhinoHost host, ITestOutputHelper output
             using var doc = new GH_Document { Enabled = true };
             var diff = Gh.Add<ModelDiffComponent>(doc);
             Gh.Set<IGH_Goo>(diff.Params.Input[0], new GH_String(pair.A));
+            // With only A connected and CompareWithOpenDoc off (the default), nothing is read or diffed yet.
+            Gh.Solve(doc);
+            Assert.Null(diff.Run);
+            Assert.Equal(0, diff.Sources.Taken);
+            Assert.False(diff.Sources.Live);
+            Assert.True(diff.View.NeedsB);
+            Assert.Equal("Connect B", diff.Message);
+
+            // Opting in ("Compare with open doc") diffs A against the active Rhino document live.
+            diff.SetCompareWithOpenDoc(true);
             Gh.Solve(doc);
             Assert.True(Gh.Errors(diff).Length == 0, Gh.Errors(diff));
             Assert.Equal(rhino.RuntimeSerialNumber, diff.Run!.B.DocumentSerialNumber);
@@ -1944,6 +1955,7 @@ public sealed class ModelDiffPanelTests(RhinoHost host, ITestOutputHelper output
             doc.AddObject(dam, false);
             Gh.Wire(snap.Params.Output[0], dam);
             var diff = Gh.Add<ModelDiffComponent>(doc);
+            diff.SetCompareWithOpenDoc(true);
             Gh.Wire(dam, diff.Params.Input[0]);
             Gh.Set(diff.Params.Input[4], new GH_String("Structure::*"));
             Gh.Solve(doc);
@@ -2355,6 +2367,208 @@ public sealed class ModelDiffPanelTests(RhinoHost host, ITestOutputHelper output
         attributes.SetupTooltip(at, tip);
         Assert.StartsWith("FAIL", tip.Title);
         Assert.Contains(d.Diff.Review!.Gate!.Why[0], tip.Text);
+    });
+
+    [RhinoFact]
+    public void LayersInputFiltersBeforeDiffingAndPanelLayersTabDrillsIntoALayer() => host.Run(() =>
+    {
+        Gh.Load();
+        var pair = Pair("review-layers-drill");
+
+        // 1. Full diff: clickable Layers tab lists changed layers first and clicking one drills into Changes.
+        using var fullDoc = new GH_Document { Enabled = true };
+        var fullDiff = Gh.Add<ModelDiffComponent>(fullDoc);
+        Gh.Set<IGH_Goo>(fullDiff.Params.Input[0], new GH_String(pair.A));
+        Gh.Set<IGH_Goo>(fullDiff.Params.Input[1], new GH_String(pair.B));
+        Gh.Solve(fullDoc);
+        Assert.True(Gh.Errors(fullDiff).Length == 0, Gh.Errors(fullDiff));
+        Assert.Equal(3, fullDiff.Review!.Rows.Count); // W-01, C-01, L-01
+        Assert.Contains(fullDiff.Review.Layers, l => l.Path == "Walls" && l.Touched);
+        Assert.Contains(fullDiff.Review.Layers, l => l.Path == "Structure::Columns" && l.Touched);
+
+        var attr = (ReviewAttributes)fullDiff.Attributes;
+        attr.Pivot = new PointF(0, 0);
+        attr.ExpireLayout();
+        attr.PerformLayout();
+        fullDiff.Isolate(fullDiff.Review.Rows.Single(r => r.Name == "C-01"));
+        Assert.NotEmpty(fullDiff.FocusItems);
+        fullDiff.SetTab(ReviewTab.Layers);
+        List<ReviewPanel.Hit> PaintPanel()
+        {
+            using var bmp = new Bitmap(500, 600);
+            using var g = Graphics.FromImage(bmp);
+            float scroll = 0;
+            attr.Panel.Paint(g, attr.Body, fullDiff.View, ref scroll, null, 1f);
+            return [.. attr.Panel.Hits];
+        }
+        var layerHits = PaintPanel();
+        var wallsHit = layerHits.Single(h => h.Part == ReviewPanel.Part.LayerRow && h.Key == "Walls");
+        using var canvas = new GH_Canvas();
+        PointF Mid(RectangleF r) => new(r.X + r.Width / 2, r.Y + r.Height / 2);
+        GH_CanvasMouseEvent Click(PointF p) => new(System.Drawing.Point.Round(p), p, MouseButtons.Left, 1, 0);
+        Assert.Equal(GH_ObjectResponse.Handled, attr.RespondToMouseDown(canvas, Click(Mid(wallsHit.Rect))));
+        Assert.Equal(ReviewTab.Changes, fullDiff.State.Tab);
+        Assert.Equal("Walls", fullDiff.State.LayerFilter);
+        Assert.Empty(fullDiff.FocusItems);
+        Assert.Empty(Gh.Out(fullDiff, 2));
+        Assert.False(fullDiff.State.Isolating);
+        Assert.False(fullDiff.ZoomToFocus());
+        Assert.Equal(2, ((ResultGoo)Assert.Single(Gh.Out(fullDiff, 1))).Value.Result.ChangeSets.Count);
+        Assert.All(fullDiff.State.Shown, r => Assert.Equal("Walls", r.Layer));
+        Assert.Equal(2, fullDiff.State.Shown.Count); // W-01 and L-01; C-01 filtered out
+
+        var filteredHits = PaintPanel();
+        var clearHit = filteredHits.Single(h => h.Part == ReviewPanel.Part.ClearLayer);
+        Assert.Equal(GH_ObjectResponse.Handled, attr.RespondToMouseDown(canvas, Click(Mid(clearHit.Rect))));
+        Assert.Null(fullDiff.State.LayerFilter);
+        Assert.Equal(3, fullDiff.State.Shown.Count);
+
+        // 2. Layers input (param 5) on Model Diff filters BEFORE hashing & diffing (only Walls objects read).
+        using var narrowDoc = new GH_Document { Enabled = true };
+        var narrowDiff = Gh.Add<ModelDiffComponent>(narrowDoc);
+        Gh.Set<IGH_Goo>(narrowDiff.Params.Input[0], new GH_String(pair.A));
+        Gh.Set<IGH_Goo>(narrowDiff.Params.Input[1], new GH_String(pair.B));
+        Gh.Set(narrowDiff.Params.Input[5], new GH_String("Walls"));
+        Gh.Solve(narrowDoc);
+        Assert.True(Gh.Errors(narrowDiff).Length == 0, Gh.Errors(narrowDiff));
+        Assert.Single(narrowDiff.Run!.A.Model.Objects); // only wall in A
+        Assert.Equal(2, narrowDiff.Run.B.Model.Objects.Count); // wall + new line in B
+        Assert.Equal(2, narrowDiff.Review!.Rows.Count);
+        Assert.DoesNotContain(narrowDiff.Review.Rows, r => r.Name == "C-01");
+
+        using var rawA = RhinoSnapshot.FromFile(pair.A);
+        using var rawB = RhinoSnapshot.FromFile(pair.B);
+        var expected = narrowDiff.Run.Result.ChangeSets.Select(s => s.Id).ToList();
+        Gh.Set<IGH_Goo>(narrowDiff.Params.Input[0], new GH_ObjectWrapper(rawA));
+        Gh.Set<IGH_Goo>(narrowDiff.Params.Input[1], new GH_ObjectWrapper(rawB));
+        Gh.Solve(narrowDoc);
+        Assert.Equal(expected, narrowDiff.Run!.Result.ChangeSets.Select(s => s.Id));
+        Assert.Single(narrowDiff.Run.A.Model.Objects);
+        Assert.Equal(2, narrowDiff.Run.B.Model.Objects.Count);
+    });
+
+    [RhinoFact]
+    public void AsyncBackgroundDiffCompletesWithoutBlockingAndSupportsCancel() => host.Run(() =>
+    {
+        Gh.Load();
+        var pair = Pair("review-async");
+        using var doc = new GH_Document { Enabled = true };
+        var diff = Gh.Add<ModelDiffComponent>(doc);
+        diff.AsyncOverride = true;
+        var queue = new System.Collections.Concurrent.ConcurrentQueue<Action>();
+        diff.DispatchOverride = queue.Enqueue;
+        diff.ScheduleOverride = action => queue.Enqueue(() =>
+        {
+            action(doc);
+            doc.NewSolution(false, GH_SolutionMode.Silent);
+        });
+        Gh.Set<IGH_Goo>(diff.Params.Input[0], new GH_String(pair.A));
+        Gh.Set<IGH_Goo>(diff.Params.Input[1], new GH_String(pair.B));
+        Gh.Solve(doc);
+
+        // First solve returns immediately without blocking while the background task computes.
+        var task = diff.ActiveTask;
+        Assert.NotNull(task);
+        Assert.Equal("Diffing…", diff.Message);
+        Assert.True(task!.Wait(TimeSpan.FromSeconds(15)), "Background diff did not finish in time.");
+
+        // Drain the headless UI and scheduled solution without manually expiring the component.
+        while (queue.TryDequeue(out var callback)) callback();
+        Assert.True(Gh.Errors(diff).Length == 0, Gh.Errors(diff));
+        Assert.NotNull(diff.Run);
+        Assert.Equal(3, diff.Review!.Rows.Count);
+        Assert.Equal(1, diff.MatchRuns);
+        Assert.False(diff.IsRunning);
+        Assert.Null(diff.View.Progress);
+
+        // Cancel cleanly resets any running state.
+        diff.CancelDiff();
+        Assert.False(diff.IsRunning);
+    });
+
+    [RhinoFact]
+    public void CancelReplaceAndFaultBackgroundJobs() => host.Run(() =>
+    {
+        Gh.Load();
+        var pair = Pair("job-races");
+        using var doc = new GH_Document { Enabled = true };
+        var diff = Gh.Add<ModelDiffComponent>(doc);
+        diff.AsyncOverride = true;
+        var queue = new System.Collections.Concurrent.ConcurrentQueue<Action>();
+        diff.DispatchOverride = queue.Enqueue;
+        Action<GH_Document>? publish = null;
+        diff.ScheduleOverride = action => publish = action;
+        Gh.Set<IGH_Goo>(diff.Params.Input[0], new GH_String(pair.A));
+        Gh.Set<IGH_Goo>(diff.Params.Input[1], new GH_String(pair.B));
+        foreach (string stage in new[] { "Reading", "Comparing" })
+        {
+            using var entered = new ManualResetEventSlim();
+            diff.WorkerStage = (message, token) =>
+            {
+                if (!message.StartsWith(stage, StringComparison.Ordinal)) return;
+                entered.Set();
+                token.WaitHandle.WaitOne(TimeSpan.FromSeconds(10));
+            };
+            Gh.Solve(doc);
+            var task = diff.ActiveTask!;
+            Assert.True(entered.Wait(TimeSpan.FromSeconds(10)));
+            if (stage == "Reading") diff.CancelDiff();
+            else
+            {
+                diff.WorkerStage = (_, _) => throw new AggregateException(new Exception("worker failure"));
+                Gh.Set<IGH_Goo>(diff.Params.Input[1], new GH_String(pair.A));
+                Gh.Solve(doc);
+                Assert.True(diff.ActiveTask!.Wait(TimeSpan.FromSeconds(10)));
+            }
+            Assert.True(task.Wait(TimeSpan.FromSeconds(10)));
+            Assert.False(diff.IsRunning);
+        }
+        while (queue.TryDequeue(out var callback)) callback();
+        publish!(doc);
+        doc.NewSolution(false, GH_SolutionMode.Silent);
+        Assert.Contains("worker failure", Gh.Errors(diff));
+        diff.WorkerStage = null;
+        Gh.Solve(doc);
+        Assert.True(diff.ActiveTask!.Wait(TimeSpan.FromSeconds(10)));
+        while (queue.TryDequeue(out var callback)) callback();
+        diff.CancelDiff();
+        publish!(doc);
+        doc.NewSolution(false, GH_SolutionMode.Silent);
+        Assert.Null(diff.ActiveTask);
+        Assert.Null(diff.Run);
+    });
+
+    [RhinoFact]
+    public void FiveInputArchivePreservesLiveBAndWires() => host.Run(() =>
+    {
+        Gh.Load();
+        using var doc = new GH_Document();
+        var source = Gh.Add<SnapshotComponent>(doc);
+        var diff = Gh.Add<ModelDiffComponent>(doc);
+        Assert.False(diff.CompareWithOpenDoc);
+        Gh.Wire(source.Params.Output[0], diff.Params.Input[0]);
+        diff.Params.UnregisterInputParameter(diff.Params.Input[5]);
+        var archive = new GH_Archive();
+        Assert.True(archive.AppendObject(doc, "Definition"));
+        var xml = System.Xml.Linq.XDocument.Parse(archive.Serialize_Xml());
+        var items = xml.Descendants("chunk").Single(c => (string?)c.Attribute("name") == "DittoReview").Element("items")!;
+        items.Elements("item").Single(i => (string?)i.Attribute("name") == "LiveB").Remove();
+        items.Elements("item").Single(i => (string?)i.Attribute("name") == "Version").Value = "4";
+        items.SetAttributeValue("count", items.Elements("item").Count());
+        var legacy = new GH_Archive();
+        legacy.Deserialize_Xml(xml.ToString());
+        for (int i = 0; i < 2; i++)
+        {
+            using var restored = new GH_Document();
+            Assert.True(legacy.ExtractObject(restored, "Definition"));
+            var loaded = restored.Objects.OfType<ModelDiffComponent>().Single();
+            Assert.True(loaded.CompareWithOpenDoc);
+            Assert.Equal(6, loaded.Params.Input.Count);
+            Assert.Single(loaded.Params.Input[0].Sources);
+            Assert.Empty(loaded.Params.Input[1].Sources);
+            legacy = new GH_Archive();
+            Assert.True(legacy.AppendObject(restored, "Definition"));
+        }
     });
 
     private static void Move(RhinoDoc doc, string truth, double dx, bool asEvent = false)

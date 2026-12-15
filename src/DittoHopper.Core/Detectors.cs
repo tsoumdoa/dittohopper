@@ -106,14 +106,12 @@ internal sealed class Flagger
     private readonly Func<string, bool>? inScope;
 
     /// <param name="scope">The "I meant to change" patterns; changes outside them are flagged. Empty: no scope.</param>
-    public Flagger(DiffContext ctx, IReadOnlyList<Pair> pairs, Dictionary<Guid, double> displacement, IReadOnlyList<string> scope)
+    public Flagger(DiffContext ctx, IReadOnlyList<Pair> pairs, Dictionary<Guid, double> displacement, IReadOnlyList<string> scope, HashSet<Guid> duplicates)
     {
         this.ctx = ctx;
         this.displacement = displacement;
         fuzzy = [.. pairs.Where(p => p.By == MatchedBy.Fuzzy).Select(p => p.A.Id)];
-        var survivors = pairs.Select(p => (p.B.Kind, p.B.Geometry.Hash)).ToHashSet();
-        var matchedB = pairs.Select(p => p.B.Id).ToHashSet();
-        duplicates = [.. ctx.B.Objects.Where(o => !matchedB.Contains(o.Id) && survivors.Contains((o.Kind, o.Geometry.Hash))).Select(o => o.Id)];
+        this.duplicates = duplicates;
         foreach (var e in ctx.Layers.Entries) layerBToA[e.B] = e.A;
         foreach (var (a, split) in ctx.Splits)
             foreach (var (b, _) in split.Targets) layerBToA.TryAdd(b, a);
@@ -234,5 +232,36 @@ internal sealed class Flagger
         while (ctx.A.LayerById.TryGetValue(layer, out var l) && l.ParentId is Guid p)
             layer = p;
         return layer;
+    }
+
+    /// <summary>
+    /// Added B objects whose (Kind, Geometry.Hash) matches a surviving (matched) B object.
+    /// Both sides of this index are in B, so no unit conversion or bounding-box approximation is needed.
+    /// </summary>
+    internal static HashSet<Guid> FindDuplicates(DiffContext ctx, IReadOnlyList<Pair> pairs, CancellationToken cancellation)
+    {
+        if (pairs.Count == 0 || pairs.Count == ctx.B.Objects.Count) return [];
+        var matched = pairs.Select(p => p.B.Id).ToHashSet();
+        var additions = ctx.B.Objects.Where(o => !matched.Contains(o.Id)).ToList();
+        var kinds = pairs.Select(p => p.B.Kind).ToHashSet();
+        kinds.IntersectWith(additions.Select(o => o.Kind));
+        var options = new ParallelOptions { CancellationToken = cancellation };
+        Parallel.ForEach(additions, options, o =>
+        {
+            if (kinds.Contains(o.Kind)) o.Geometry.EnsureHash();
+        });
+        var survivors = new HashSet<(ObjectKind, ulong)>();
+        foreach (var pair in pairs)
+        {
+            cancellation.ThrowIfCancellationRequested();
+            if (kinds.Contains(pair.B.Kind)) survivors.Add((pair.B.Kind, pair.B.Geometry.Hash));
+        }
+        var duplicates = new HashSet<Guid>();
+        foreach (var o in additions)
+        {
+            cancellation.ThrowIfCancellationRequested();
+            if (kinds.Contains(o.Kind) && survivors.Contains((o.Kind, o.Geometry.Hash))) duplicates.Add(o.Id);
+        }
+        return duplicates;
     }
 }

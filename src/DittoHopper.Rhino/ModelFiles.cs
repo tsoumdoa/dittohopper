@@ -12,6 +12,7 @@ public static class ModelFiles
 {
     private static readonly object gate = new();
     private static readonly Dictionary<string, Model> cache = new(StringComparer.Ordinal);
+    private static readonly Dictionary<string, RhinoSnapshot> snapshots = new(StringComparer.Ordinal);
     private static readonly Dictionary<object, HashSet<string>> retained = new(ReferenceEqualityComparer.Instance);
 
     /// <summary>How many files were actually read: for tests of the sharing.</summary>
@@ -20,6 +21,14 @@ public static class ModelFiles
     /// <summary>The cache key of a file version and label.</summary>
     public static string Key(string fullPath, FileVersion version, string? label) =>
         $"{fullPath.ToUpperInvariant()}|{version.Length}|{version.WrittenTicks}|{label}";
+
+    /// <summary>The cache key of a lean diff-only snapshot, optionally narrowed to layer patterns.</summary>
+    public static string SnapshotKey(string fullPath, FileVersion version, string? label, LayerPatterns? layers = null)
+    {
+        string baseKey = Key(fullPath, version, label);
+        if (layers is null || layers.MatchesAll) return "snap:" + baseKey;
+        return "snap:" + baseKey + "|layers:" + string.Join("\n", layers.Text.Select(t => $"{t.Length}:{t}"));
+    }
 
     /// <summary>
     /// The Model of <paramref name="fullPath"/> at <paramref name="version"/> (checked by the caller just before), read now
@@ -35,10 +44,59 @@ public static class ModelFiles
         // What was read is what the key says, unless the file changed during the read: then key it by what it is now.
         lock (gate)
         {
+            if (cache.TryGetValue(key, out var existing)) return existing;
             cache[key] = model;
             Reads++;
         }
         return model;
+    }
+
+    /// <summary>
+    /// A lean <see cref="RhinoSnapshot"/> of <paramref name="fullPath"/> for diffing (skips authoring copies,
+    /// <see cref="CarriedTables"/> and embedded bitmaps/history, and filters excluded layers before duplicating geometry).
+    /// Reuses an already-cached <see cref="Model"/> for the same file version when one is loaded, so Open Model and
+    /// Model Diff still read a shared file only once. Thread-safe.
+    /// </summary>
+    public static RhinoSnapshot GetSnapshot(string fullPath, FileVersion version, string? label, LayerPatterns? layers,
+        out string key, CancellationToken cancellation = default)
+    {
+        string modelKey = Key(fullPath, version, label);
+        string snapKey = SnapshotKey(fullPath, version, label, layers);
+        cancellation.ThrowIfCancellationRequested();
+        Model? model;
+        lock (gate)
+        {
+            cache.TryGetValue(modelKey, out model);
+            key = model is not null && layers is not { MatchesAll: false } ? modelKey : snapKey;
+            if (key == snapKey && snapshots.TryGetValue(key, out var hit)) return hit;
+        }
+        if (key == modelKey) return model!.Snapshot;
+        var snap = model is null ? RhinoSnapshot.FromFile(fullPath, label, layers, cancellation)
+            : ModelFilter.Layers(model, layers!).Snapshot;
+        cancellation.ThrowIfCancellationRequested();
+        lock (gate)
+        {
+            if (snapshots.TryGetValue(key, out var existing)) return existing;
+            snapshots[key] = snap;
+            if (model is null) Reads++;
+        }
+        return snap;
+    }
+
+    /// <summary>UI probe. Never starts or waits for a Model's lazy snapshot.</summary>
+    public static RhinoSnapshot? TryGetCachedSnapshot(string fullPath, FileVersion version, string? label, LayerPatterns? layers, out string key)
+    {
+        string modelKey = Key(fullPath, version, label);
+        key = SnapshotKey(fullPath, version, label, layers);
+        lock (gate)
+        {
+            if (layers is not { MatchesAll: false } && cache.TryGetValue(modelKey, out var model))
+            {
+                key = modelKey;
+                return model.HasSnapshot ? model.Snapshot : null;
+            }
+            return snapshots.GetValueOrDefault(key);
+        }
     }
 
     /// <summary><paramref name="reader"/> used exactly these entries in its last solve; entries nobody uses go.</summary>
@@ -59,19 +117,38 @@ public static class ModelFiles
     /// <summary>Entries held now: for tests.</summary>
     public static int Count
     {
-        get { lock (gate) return cache.Count; }
+        get { lock (gate) return cache.Count + snapshots.Count; }
     }
 
     private static void Sweep()
     {
         var used = retained.Values.SelectMany(s => s).ToHashSet(StringComparer.Ordinal);
         foreach (var key in cache.Keys.Where(k => !used.Contains(k)).ToList()) cache.Remove(key);
+        foreach (var key in snapshots.Keys.Where(k => !used.Contains(k)).ToList()) snapshots.Remove(key);
     }
 }
 
 /// <summary>Filter Model's filter, and the obsolete Snapshot's Layers filter.</summary>
 public static class ModelFilter
 {
+    internal static IEnumerable<Guid> Dependencies(global::Rhino.Geometry.GeometryBase? geometry,
+        IReadOnlyDictionary<Guid, global::Rhino.DocObjects.DimensionStyle> styles)
+    {
+        if (geometry is global::Rhino.Geometry.InstanceReferenceGeometry instance) yield return instance.ParentIdefId;
+        if (geometry is global::Rhino.Geometry.AnnotationBase annotation)
+            foreach (var id in References.ArrowBlocks(annotation, id => styles.GetValueOrDefault(id))) yield return id;
+    }
+
+    internal static HashSet<Guid> Closure(IEnumerable<Guid> roots, Func<Guid, IEnumerable<Guid>> children)
+    {
+        var used = new HashSet<Guid>();
+        var pending = new Stack<Guid>(roots);
+        while (pending.TryPop(out var id))
+            if (used.Add(id))
+                foreach (var child in children(id)) pending.Push(child);
+        return used;
+    }
+
     /// <summary>
     /// Keeps the objects on layers matching <paramref name="patterns"/>, with the tables they need: the matching layers
     /// and every parent (so paths stay whole), the block definitions they use (nested ones at any depth) and those
@@ -147,19 +224,9 @@ public static class ModelFilter
         // annotation (v3b review, item 7: a style or a leader draws its arrows from a definition), with theirs.
         var definitions = m.Blocks.GroupBy(b => b.Id).ToDictionary(g => g.Key, g => g.First());
         var styles = m.DimStyles.GroupBy(d => d.Id).ToDictionary(g => g.Key, g => g.First());
-        var usedBlocks = new HashSet<Guid>();
-        void UseBlock(Guid id)
-        {
-            if (usedBlocks.Add(id) && definitions.TryGetValue(id, out var b))
-                foreach (var member in b.Members) Use(member.Shared);
-        }
-        void Use(global::Rhino.Geometry.GeometryBase g)
-        {
-            if (g is global::Rhino.Geometry.InstanceReferenceGeometry i) UseBlock(i.ParentIdefId);
-            foreach (var arrow in References.ArrowBlocks(g, id => styles.GetValueOrDefault(id))) UseBlock(arrow);
-        }
-        foreach (var d in m.DimStyles) foreach (var arrow in References.ArrowBlocks(d)) UseBlock(arrow);
-        foreach (var o in objects) Use(o.Shared);
+        var usedBlocks = Closure(m.DimStyles.SelectMany(References.ArrowBlocks)
+            .Concat(objects.SelectMany(o => Dependencies(o.Shared, styles))),
+            id => definitions.TryGetValue(id, out var b) ? b.Members.SelectMany(o => Dependencies(o.Shared, styles)) : []);
         blocks = usedBlocks;
         var keptBlocks = m.Blocks.Where(b => usedBlocks.Contains(b.Id)).ToList();
         var everything = objects.Concat(keptBlocks.SelectMany(b => b.Members)).ToList();
@@ -187,8 +254,9 @@ public static class ModelFilter
         builder.Linetypes.RemoveAll(x => !linetypes.Contains(x.Index));
         builder.Groups.RemoveAll(x => !groups.Contains(x.Index));
         // References to objects left out can't be carried: a text field naming one, a clipping plane's participation list.
+        var allIds = m.Objects.Select(o => o.Id).ToHashSet();
         var keptIds = objects.Select(o => o.Id).ToHashSet();
-        int fields = everything.Count(o => References.FieldIds(o.Shared).Any(id => !keptIds.Contains(id) && m.Objects.Any(x => x.Id == id)));
+        int fields = everything.Count(o => References.FieldIds(o.Shared).Any(id => !keptIds.Contains(id) && allIds.Contains(id)));
         int clips = everything.Count(o => References.Participation(o.Shared) is { } p && p.Objects.Any(id => !keptIds.Contains(id)));
         var lost = new List<string>();
         if (fields > 0) lost.Add($"{Describe.Plural(fields, "text")} {(fields == 1 ? "has a field" : "have fields")} naming an object this Model doesn't hold");

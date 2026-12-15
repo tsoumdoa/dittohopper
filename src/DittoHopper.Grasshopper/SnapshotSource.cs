@@ -130,12 +130,15 @@ public sealed class SnapshotSource(GH_Component owner) : FileWatch.IConsumer
     /// <summary>The owner is in a definition that is loaded: not unloaded, not closing, not removed.</summary>
     private bool InContext() => owner.OnPingDocument() is { } doc && doc.Context is not (GH_DocumentContext.Unloaded or GH_DocumentContext.Close);
 
+    /// <summary>A file resolved and checked on the UI thread, ready to be read on a background worker if not cached.</summary>
+    public sealed record PreparedFile(string FullPath, FileVersion Version, string Label, string CacheKey, RhinoSnapshot? Cached, LayerPatterns? Layers);
+
     /// <summary>
     /// The owner's Rhino document (the active one without), live or as last saved, as a snapshot for the diff: v2's live
     /// path, which copies no Model. Throws InvalidOperationException when there is no document, or no last save.
     /// <paramref name="label"/> is "Live" or "Last saved".
     /// </summary>
-    public RhinoSnapshot Document(bool saved, out string label)
+    public RhinoSnapshot Document(bool saved, out string label, LayerPatterns? layers = null)
     {
         var doc = OpenDocument(owner) ?? throw new InvalidOperationException("There is no active Rhino document.");
         if (!saved)
@@ -143,7 +146,8 @@ public sealed class SnapshotSource(GH_Component owner) : FileWatch.IConsumer
             liveDoc = doc.RuntimeSerialNumber;
             label = "Live";
             DocumentChanges.Start();
-            return Cached($"doc:{doc.RuntimeSerialNumber}:{DocumentChanges.Count(doc)}", () => RhinoSnapshot.FromDocument(doc));
+            string lk = layers is { MatchesAll: false } ? "|layers:" + string.Join("\n", layers.Text.Select(t => $"{t.Length}:{t}")) : "";
+            return Cached($"doc:{doc.RuntimeSerialNumber}:{DocumentChanges.Count(doc)}{lk}", () => RhinoSnapshot.FromDocument(doc, null, layers));
         }
         return LastSaved(doc, out label).Snapshot;
     }
@@ -176,8 +180,49 @@ public sealed class SnapshotSource(GH_Component owner) : FileWatch.IConsumer
         return Read(Path.GetFullPath(path), Path.GetFileName(path) + " (last saved)") ?? throw new IOException($"File not found: {path}");
     }
 
-    /// <summary>A .3dm file's snapshot, read without opening it; a relative path is relative to the owner's .gh file. Throws IOException.</summary>
-    public RhinoSnapshot File(string source, out string label) => FileModel(source, out label).Snapshot;
+    /// <summary>A .3dm file's lean diff snapshot, read without opening it; a relative path is relative to the owner's .gh file. Throws IOException.</summary>
+    public RhinoSnapshot File(string source, out string label, LayerPatterns? layers = null, CancellationToken cancellation = default)
+    {
+        var prepared = PrepareFile(source, layers);
+        label = prepared.Label;
+        if (prepared.Cached is { } hit)
+        {
+            usedFiles.Add(prepared.CacheKey);
+            return hit;
+        }
+        int reads = ModelFiles.Reads;
+        var snap = ModelFiles.GetSnapshot(prepared.FullPath, prepared.Version, null, layers, out string key, cancellation);
+        usedFiles.Add(key);
+        if (ModelFiles.Reads != reads) Taken++;
+        return snap;
+    }
+
+    /// <summary>
+    /// Resolves <paramref name="source"/>, stats its <see cref="FileVersion"/>, updates watch/staleness tracking, and
+    /// checks the shared cache without reading from disk on a miss. Used by async diffing so file I/O runs off the UI thread.
+    /// </summary>
+    public PreparedFile PrepareFile(string source, LayerPatterns? layers = null)
+    {
+        var fullPath = Resolve(source);
+        string label = Path.GetFileName(fullPath);
+        if (FileVersion.Of(fullPath) is not { } version)
+        {
+            files[fullPath] = null;
+            throw new IOException($"File not found: {source}");
+        }
+        if (atStart.TryGetValue(fullPath, out var start) && start != version) StaleRead = true;
+        files[fullPath] = version;
+        var cached = ModelFiles.TryGetCachedSnapshot(fullPath, version, null, layers, out string key);
+        usedFiles.Add(key);
+        return new PreparedFile(fullPath, version, label, key, cached, layers);
+    }
+
+    /// <summary>Records that a background file read completed and should be retained and counted in <see cref="Taken"/>.</summary>
+    public void NoteBackgroundRead(string cacheKey, bool didRead)
+    {
+        usedFiles.Add(cacheKey);
+        if (didRead) Taken++;
+    }
 
     /// <summary>A .3dm file as a Model, read without opening it; a relative path is relative to the owner's .gh file. Throws IOException.</summary>
     public Model FileModel(string source, out string label)

@@ -50,6 +50,23 @@ public sealed class AdapterTests(RhinoHost host)
         var open = Brep.JoinBreps(box.Faces.Skip(1).Select(f => f.DuplicateFace(false)), Model.Tolerance).Single();
         Assert.NotEqual(Hash(box), Hash(open));
 
+        // Move a vertex inside one face and an inner shell without moving the outer bounds.
+        using var mesh = Mesh.CreateFromBox(box.GetBoundingBox(true), 2, 2, 2);
+        using var dented = mesh.DuplicateMesh();
+        int center = Enumerable.Range(0, mesh.Vertices.Count).First(i =>
+            mesh.Vertices[i].X == 200 && mesh.Vertices[i].Y == 100 && mesh.Vertices[i].Z == 0);
+        dented.Vertices.SetVertex(center, 200, 100, 5);
+        Assert.Equal(mesh.GetBoundingBox(false), dented.GetBoundingBox(false));
+        Assert.NotEqual(Hash(mesh), Hash(dented));
+        using var inner = Brep.CreateFromBox(new BoundingBox(new Point3d(20, 20, 20), new Point3d(50, 50, 50)));
+        using var first = box.DuplicateBrep();
+        using var second = box.DuplicateBrep();
+        first.Append(inner);
+        inner.Translate(10, 0, 0);
+        second.Append(inner);
+        Assert.Equal(first.GetBoundingBox(false), second.GetBoundingBox(false));
+        Assert.NotEqual(Hash(first), Hash(second));
+
         var text = TextEntity.Create("Level 03", Plane.WorldXY, new DimensionStyle(), false, 0, 0);
         var renamed = TextEntity.Create("Level 04", Plane.WorldXY, new DimensionStyle(), false, 0, 0);
         Assert.NotEqual(Hash(text), Hash(renamed));
@@ -142,4 +159,66 @@ public sealed class AdapterTests(RhinoHost host)
             Model.Add(f, Brep.CreateFromBox(new BoundingBox(new Point3d(i * 5000, 0, 0), new Point3d(i * 5000 + 4000, 200, 3000))), walls, $"wall-{i}");
         Samples.AddAll(f, Model.Layer(f, "Samples"));
     }
+
+    [RhinoFact]
+    public void LazySignaturesVerifyHashesAndSkipMeasuresForUnchangedObjectsAndLiveCacheReusesUnchanged() => host.Run(() =>
+    {
+        var pair = FixturePair.Create("lazy-sig", f =>
+        {
+            Model.Setup(f);
+            int walls = Model.Layer(f, "Walls");
+            int cols = Model.Layer(f, "Columns");
+            for (int i = 0; i < 10; i++)
+                Model.Add(f, Brep.CreateFromBox(new BoundingBox(new Point3d(i * 2000, 0, 0), new Point3d(i * 2000 + 1000, 500, 3000))), walls, $"wall-{i}");
+            for (int i = 0; i < 5; i++)
+                Model.Add(f, Mesh.CreateFromBox(new BoundingBox(new Point3d(i * 2000, 3000, 0), new Point3d(i * 2000 + 500, 3500, 3000)), 4, 4, 4), cols, $"col-{i}");
+        }, b =>
+        {
+            Model.Transform(b, "wall-0", Transform.Translation(250, 0, 0));
+        });
+
+        // 1. Full diff: verify canonical hashes while keeping mass properties lazy.
+        using var a = RhinoSnapshot.FromFile(pair.A);
+        using var b = RhinoSnapshot.FromFile(pair.B);
+        var result = RhinoDiff.Diff(a, b);
+        Assert.Single(result.ChangeSets);
+        Assert.Equal(14, result.UnchangedObjects);
+
+        int hashedA = a.Model.Objects.Count(o => o.Geometry.HasComputedHash);
+        int measuredA = a.Model.Objects.Count(o => o.Geometry.HasComputedMeasures);
+        Assert.Equal(15, hashedA);
+        Assert.Equal(1, measuredA); // only wall-0 needed mass/topology measures
+
+        // 2. Read-time layer filtering skips non-matching layers before duplicating/hashing.
+        using var filtered = RhinoSnapshot.FromFile(pair.A, layers: new LayerPatterns(["Columns"]));
+        Assert.Equal(5, filtered.Model.Objects.Count);
+
+        // 3. Incremental live-doc cache reuses geometry copies and signatures for untouched objects across edits.
+        using var doc = RhinoDoc.OpenHeadless(pair.A) ?? throw new InvalidOperationException("Could not open A.");
+        using var live1 = RhinoSnapshot.FromDocument(doc);
+        var untouchedId = live1.Model.Objects.First(o => o.Name != "wall-0").Id;
+        var geom1 = live1.SharedGeometryOf(untouchedId);
+
+        // Move one object and re-snapshot: untouched objects keep the exact same cached GeometryBase instance.
+        foreach (var o in doc.Objects)
+            if (o.Attributes.GetUserString(Model.TruthKey) == "wall-0")
+                doc.Objects.Transform(o, Transform.Translation(100, 0, 0), true);
+        using var live2 = RhinoSnapshot.FromDocument(doc);
+        Assert.Same(geom1, live2.SharedGeometryOf(untouchedId));
+        for (int i = 0; i < 15; i++)
+        {
+            var wall = doc.Objects.First(o => o.Attributes.GetUserString(Model.TruthKey) == "wall-0");
+            doc.Objects.Transform(wall, Transform.Translation(10, 0, 0), true);
+            using var slice = RhinoSnapshot.FromDocument(doc, layers: new LayerPatterns(["Walls"]));
+            Assert.InRange(RhinoSnapshot.CachedObjects(doc.RuntimeSerialNumber), 1, 15);
+        }
+
+        var privateCopy = RhinoSnapshot.FromFile(pair.A);
+        var lazy = privateCopy.Model.Objects.First().Geometry;
+        Assert.False(lazy.HasComputedHash);
+        privateCopy.Dispose();
+        Assert.Equal(a.Model.Objects.First().Geometry.Hash, lazy.Hash);
+        Assert.True(lazy.Area > 0);
+        Assert.Equal(42UL, (lazy with { Hash = 42 }).Hash);
+    });
 }

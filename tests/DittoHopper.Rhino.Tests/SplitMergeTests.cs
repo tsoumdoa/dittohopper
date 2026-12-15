@@ -1413,6 +1413,7 @@ public sealed class SplitMergeTests(RhinoHost host, ITestOutputHelper output)
                 [new ObjectEntry(Guid.NewGuid(), new LineCurve(Point3d.Origin, new Point3d(size, size, 0)), new ObjectAttributes { LayerIndex = edit.Layers[0].Index })]);
             edit.Blocks.Add(tick);
             var style = edit.DimStyles[0].Duplicate();
+            style.ArrowType1 = DimensionStyle.ArrowType.UserBlock;
             style.ArrowBlockId1 = tickId;
             edit.DimStyles[0] = style;
             var leader = Leader.Create("note", Plane.WorldXY, style, [new Point3d(0, 0, 0), new Point3d(500, 500, 0)])!;
@@ -1423,6 +1424,33 @@ public sealed class SplitMergeTests(RhinoHost host, ITestOutputHelper output)
         var (one, two) = Template(folder);
         one = WithTick(one, 10);
         two = WithTick(two, 20); // the template's Tick, with other content
+        string file = Path.Combine(folder, "arrows.3dm");
+        ModelWriter.Write(two, file, 8);
+        // Rhino 8 drops this custom arrow id on serialization. Install it on the open
+        // archive and document so every reader sees the same nonempty reference.
+        using var archive = File3dm.Read(file);
+        using var style = new DimensionStyle
+        {
+            ArrowType1 = DimensionStyle.ArrowType.UserBlock,
+            Name = "Custom arrow",
+            ArrowBlockId1 = archive.AllInstanceDefinitions.First(b => b.Name == "Tick").Id,
+        };
+        archive.AllDimStyles.Add(style);
+        var patterns = new LayerPatterns(["NoSuchLayer"]);
+        using var cold = RhinoSnapshot.FromFile(archive, "cold", patterns);
+        using var raw = RhinoSnapshot.FromFile(archive, "raw");
+        using var liveDoc = global::Rhino.RhinoDoc.OpenHeadless(file)!;
+        Assert.True(liveDoc.DimStyles.Add(style, false) >= 0);
+        using var live = RhinoSnapshot.FromDocument(liveDoc, layers: patterns);
+        var version = FileVersion.Of(file)!.Value;
+        _ = ModelFiles.Get(file, version, null, out _);
+        Assert.Null(ModelFiles.TryGetCachedSnapshot(file, version, null, null, out _));
+        var warm = ModelReader.FromFile(archive, ModelOrigin.File(file, version), "warm", "warm");
+        foreach (var snap in new[] { cold, raw.Filter(patterns), live, ModelFilter.Layers(warm, patterns).Snapshot })
+        {
+            Assert.Empty(snap.Model.Objects);
+            Assert.Contains(snap.Model.Blocks, b => b.Name == "Tick");
+        }
         // Split: every part carries the style's arrow block.
         var split = ModelSplit.Split(two, SplitRules.ByTopLevel());
         Assert.Null(split.Error);
@@ -1679,13 +1707,10 @@ public sealed class SplitMergeTests(RhinoHost host, ITestOutputHelper output)
     });
 
     /// <summary>
-    /// Sol's fifth and sixth reviews of PR #16, should-fix 4: one diff or tally runs at a time, and one called while another
-    /// runs fails at once with a clear error, never waits (a lock could deadlock). One call holds the guard on one thread
-    /// while a diff, a match and a tally are called on another: each throws at once; then the first finishes, and the next
-    /// call runs.
+    /// Background matching and synchronous comparisons serialize access to shared copies.
     /// </summary>
     [RhinoFact]
-    public void ADiffCalledWhileAnotherRunsFailsAtOnce() => host.Run(() =>
+    public void ConcurrentComparisonsQueueAndCanCancel() => host.Run(() =>
     {
         string folder = Folder("one-at-a-time");
         var whole = Building(folder, levels: 1);
@@ -1703,10 +1728,15 @@ public sealed class SplitMergeTests(RhinoHost host, ITestOutputHelper output)
         try
         {
             Assert.True(entered.Wait(TimeSpan.FromSeconds(10)));
-            var clock = System.Diagnostics.Stopwatch.StartNew();
-            foreach (var call in new Action[] { () => RhinoDiff.Diff(whole.Snapshot, part.Snapshot), () => RhinoDiff.Match(part.Snapshot, whole.Snapshot), () => Tally(whole, [part]) })
-                Assert.Equal("DittoHopper diffs run one at a time", Assert.Throws<InvalidOperationException>(call).Message);
-            Assert.True(clock.Elapsed < TimeSpan.FromSeconds(5), "a call waited");
+            using var cancel = new CancellationTokenSource();
+            var waiting = Task.Run(() => RhinoDiff.Match(whole.Snapshot, part.Snapshot, cancellation: cancel.Token));
+            cancel.Cancel();
+            Assert.ThrowsAny<OperationCanceledException>(() => { waiting.GetAwaiter().GetResult(); });
+            var diff = Task.Run(() => RhinoDiff.Diff(whole.Snapshot, part.Snapshot));
+            var match = Task.Run(() => RhinoDiff.Match(part.Snapshot, whole.Snapshot));
+            var tally = Task.Run(() => Tally(whole, [part]));
+            release.Set();
+            Assert.True(Task.WaitAll([diff, match, tally], TimeSpan.FromSeconds(30)));
         }
         finally { release.Set(); }
         Assert.Equal(1, first.GetAwaiter().GetResult()); // the first finished

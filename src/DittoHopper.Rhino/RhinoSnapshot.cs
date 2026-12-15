@@ -19,7 +19,7 @@ namespace DittoHopper.Rhino;
 /// </summary>
 public sealed class RhinoSnapshot : IDisposable
 {
-    internal readonly record struct Entry(GeometryBase Geometry, GeometrySignature Signature);
+    internal readonly record struct Entry(GeometryBase Geometry, GeometrySignature Signature, bool Private);
 
     private readonly IReadOnlyDictionary<Guid, Entry> geometry;
     /// <summary>Set on a <see cref="WithModel"/> view: the snapshot that owns the shared geometry.</summary>
@@ -27,6 +27,9 @@ public sealed class RhinoSnapshot : IDisposable
     private bool disposed;
     /// <summary>False for a <see cref="Rhino.Model"/>'s snapshot: the geometry is the Model's, so disposing releases nothing.</summary>
     private readonly bool owns;
+    internal Guid[] StyleBlocks { get; init; } = [];
+    internal Dictionary<Guid, Guid[]> AnnotationBlocks { get; init; } = [];
+    internal Dictionary<Guid, Guid[]> BlockDependencies { get; init; } = [];
 
     private readonly IReadOnlyDictionary<Guid, IReadOnlyList<GeometryBase>> definitions;
 
@@ -110,7 +113,14 @@ public sealed class RhinoSnapshot : IDisposable
     {
         if (owner is not null || disposed || !owns) return;
         disposed = true;
-        foreach (var e in geometry.Values) e.Geometry.Dispose();
+        // Complete both lazy values while their private native source is still alive.
+        foreach (var e in geometry.Values)
+        {
+            if (!e.Private) continue;
+            e.Signature.EnsureHash();
+            e.Signature.EnsureMeasures();
+            e.Geometry.Dispose();
+        }
         foreach (var g in definitions.Values.SelectMany(d => d)) g.Dispose();
         // The member attributes it copied (round 4): only a snapshot that owns its geometry made copies.
         foreach (var a in DefinitionAttributes.Values.SelectMany(d => d)) a.Dispose();
@@ -130,7 +140,7 @@ public sealed class RhinoSnapshot : IDisposable
     /// the view does nothing, and it is unusable once this snapshot is disposed.
     /// </summary>
     public RhinoSnapshot WithModel(ModelSnapshot model) =>
-        new(model, Geometry, Names, definitions, owner ?? this, owns) { DocumentSerialNumber = DocumentSerialNumber, DocumentVersion = DocumentVersion, LiveOrigins = LiveOrigins, DefinitionAttributes = DefinitionAttributes, DefinitionReferences = DefinitionReferences, UnverifiableDefinitions = UnverifiableDefinitions };
+        new(model, Geometry, Names, definitions, owner ?? this, owns) { StyleBlocks = StyleBlocks, AnnotationBlocks = AnnotationBlocks, BlockDependencies = BlockDependencies, DocumentSerialNumber = DocumentSerialNumber, DocumentVersion = DocumentVersion, LiveOrigins = LiveOrigins, DefinitionAttributes = DefinitionAttributes, DefinitionReferences = DefinitionReferences, UnverifiableDefinitions = UnverifiableDefinitions };
 
     /// <summary>
     /// A block definition's member geometry, in definition space (empty for a linked or unknown definition). Nested
@@ -142,16 +152,55 @@ public sealed class RhinoSnapshot : IDisposable
         return definitions.TryGetValue(definitionId, out var members) ? members : [];
     }
 
-    /// <summary>Reads a .3dm file without opening it in Rhino. The source label is the file name.</summary>
-    public static RhinoSnapshot FromFile(string path)
+    /// <summary>Projects a raw snapshot without accessing the original file or live document.</summary>
+    public RhinoSnapshot Filter(LayerPatterns patterns)
     {
-        using var file = File3dm.Read(path) ?? throw new IOException($"Could not read '{path}' as a Rhino file.");
-        return FromFile(file, Path.GetFileName(path));
+        if (patterns.MatchesAll) return this;
+        var paths = DiffIndex.LayerPaths(Model);
+        var layers = paths.Where(p => patterns.Matches(p.Value)).Select(p => p.Key).ToHashSet();
+        var objects = Model.Objects.Where(o => layers.Contains(o.LayerId)).ToList();
+        var blocks = ModelFilter.Closure(StyleBlocks.Concat(objects.Select(o => o.BlockDefinitionId).OfType<Guid>())
+            .Concat(objects.SelectMany(o => AnnotationBlocks.GetValueOrDefault(o.Id) ?? [])),
+            id => BlockDependencies.GetValueOrDefault(id) ?? []);
+        var members = blocks.SelectMany(id => DefinitionReferences.GetValueOrDefault(id) ?? []).ToList();
+        layers.UnionWith(members.Select(m => m.Layer.Id));
+        var byId = Model.Layers.ToDictionary(l => l.Id);
+        foreach (var id in layers.ToList())
+            for (var l = byId.GetValueOrDefault(id); l?.ParentId is Guid parent && layers.Add(parent);)
+                l = byId.GetValueOrDefault(parent);
+        var kept = Model.Layers.Where(l => layers.Contains(l.Id)).ToList();
+        var materials = objects.Select(o => o.Material.Value).Concat(kept.Select(l => l.MaterialId)).Concat(members.Select(m => m.Material.Id)).ToHashSet();
+        var lines = objects.Select(o => o.Linetype.Value).Concat(kept.Select(l => l.LinetypeId)).Concat(members.Select(m => m.Linetype.Id)).ToHashSet();
+        var groups = objects.SelectMany(o => o.GroupIds).Concat(members.SelectMany(m => m.Groups.Select(g => g.Id))).ToHashSet();
+        return WithModel(Model with
+        {
+            Objects = objects, Layers = kept, Blocks = [.. Model.Blocks.Where(b => blocks.Contains(b.Id))],
+            Materials = [.. Model.Materials.Where(m => materials.Contains(m.Id))],
+            Linetypes = [.. Model.Linetypes.Where(l => lines.Contains(l.Id))],
+            Groups = [.. Model.Groups.Where(g => groups.Contains(g.Id))],
+        });
+    }
+
+    /// <summary>Reads a .3dm file without opening it in Rhino. The source label is the file name.</summary>
+    public static RhinoSnapshot FromFile(string path) => FromFile(path, label: null, layers: null, cancellation: default);
+
+    /// <summary>
+    /// Reads a .3dm file without opening it in Rhino, optionally filtering to objects on layers matching
+    /// <paramref name="layers"/> before duplicating or hashing geometry. Thread-safe (uses standalone File3dm).
+    /// </summary>
+    public static RhinoSnapshot FromFile(string path, string? label = null, LayerPatterns? layers = null, CancellationToken cancellation = default)
+    {
+        cancellation.ThrowIfCancellationRequested();
+        using var file = File3dm.Read(path)
+            ?? throw new IOException($"Could not read '{path}' as a Rhino file.");
+        cancellation.ThrowIfCancellationRequested();
+        return FromFile(file, label ?? Path.GetFileName(path), layers, cancellation);
     }
 
     /// <summary>Snapshots an open <see cref="File3dm"/>. The file can be disposed afterwards.</summary>
-    public static RhinoSnapshot FromFile(File3dm file, string label)
+    public static RhinoSnapshot FromFile(File3dm file, string label, LayerPatterns? layers = null, CancellationToken cancellation = default)
     {
+        cancellation.ThrowIfCancellationRequested();
         var src = new ModelSource
         {
             Label = label,
@@ -176,13 +225,21 @@ public sealed class RhinoSnapshot : IDisposable
             if (file.Strings.GetKey(i) is { } key) src.DocumentText[key] = file.Strings.GetValue(i) ?? "";
         src.Notes = file.Notes?.Notes;
 
+        bool filter = layers is { MatchesAll: false };
+        HashSet<int>? matchingLayers = filter ? MatchingLayerIndices(src.Layers, layers!) : null;
+
         var members = new Dictionary<Guid, SourceObject>();
         foreach (var o in file.Objects)
         {
-            var item = new SourceObject(o.Id, o.Geometry, o.Attributes);
-            // Block member geometry is in the object table too, flagged as instance definition objects.
-            if (o.Attributes.IsInstanceDefinitionObject) members[o.Id] = item;
-            else src.Objects.Add(item);
+            cancellation.ThrowIfCancellationRequested();
+            if (o.Attributes.IsInstanceDefinitionObject)
+            {
+                members[o.Id] = new SourceObject(o.Id, o.Geometry, o.Attributes);
+            }
+            else if (matchingLayers is null || matchingLayers.Contains(o.Attributes.LayerIndex))
+            {
+                src.Objects.Add(new SourceObject(o.Id, o.Geometry, o.Attributes));
+            }
         }
         foreach (var d in file.AllInstanceDefinitions)
         {
@@ -190,16 +247,41 @@ public sealed class RhinoSnapshot : IDisposable
             var parts = linked ? [] : d.GetObjectIds().Where(members.ContainsKey).Select(id => members[id]).ToList();
             src.Blocks.Add(new SourceBlock(d.Id, d.Name ?? "", linked, parts));
         }
-        return SnapshotReader.Read(src);
+        if (filter) PruneFilteredTables(src, matchingLayers!);
+        return SnapshotReader.Read(src, cancellation);
+    }
+
+    // Incremental per-document cache of owned copies + lazy signatures keyed by RhinoObject.RuntimeSerialNumber,
+    // so editing one object in a large live Rhino document re-duplicates and re-hashes only that object.
+    private sealed record CachedLiveGeometry(uint DataCrc, double Grid, double Tolerance, string NamesKey, GeometryBase Owned, GeometrySignature Signature);
+    private static readonly object liveCacheGate = new();
+    private static readonly Dictionary<uint, Dictionary<uint, CachedLiveGeometry>> liveCache = [];
+    private static bool liveCacheHooked;
+
+    internal static int CachedObjects(uint document)
+    {
+        lock (liveCacheGate) return liveCache.GetValueOrDefault(document)?.Count ?? 0;
+    }
+
+    private static void EnsureLiveCacheHooked()
+    {
+        if (liveCacheHooked) return;
+        liveCacheHooked = true;
+        DocumentChanges.Closed += doc =>
+        {
+            lock (liveCacheGate) liveCache.Remove(doc.RuntimeSerialNumber);
+        };
     }
 
     /// <summary>
     /// Snapshots a live document, including hidden and locked objects. Worksession reference objects and
     /// layers are skipped and noted in <see cref="SnapshotInfo.Skipped"/>.
     /// </summary>
-    public static RhinoSnapshot FromDocument(RhinoDoc doc, string? label = null)
+    public static RhinoSnapshot FromDocument(RhinoDoc doc, string? label = null, LayerPatterns? layers = null, CancellationToken cancellation = default)
     {
+        cancellation.ThrowIfCancellationRequested();
         DocumentChanges.Start();
+        EnsureLiveCacheHooked();
         long version = DocumentChanges.Count(doc);
         DocumentChanges.Seen(doc);
         var src = new ModelSource
@@ -237,6 +319,24 @@ public sealed class RhinoSnapshot : IDisposable
             var parts = linked ? [] : d.GetObjects().Select(o => new SourceObject(o.Id, o.Geometry, o.Attributes)).ToList();
             src.Blocks.Add(new SourceBlock(d.Id, d.Name ?? "", linked, parts));
         }
+
+        bool filter = layers is { MatchesAll: false };
+        HashSet<int>? matchingLayers = filter ? MatchingLayerIndices(src.Layers, layers!) : null;
+        var names = new HashNames(src.HatchPatterns, src.DimStyles, src.Blocks.ToDictionary(b => b.Id, b => b.Name));
+        double grid = src.Tolerance;
+        bool canCache = grid > 0 && double.IsFinite(grid);
+        Dictionary<uint, CachedLiveGeometry>? docCache = null;
+        HashSet<uint>? seenSerials = null;
+        if (canCache)
+        {
+            lock (liveCacheGate)
+            {
+                if (!liveCache.TryGetValue(doc.RuntimeSerialNumber, out docCache))
+                    liveCache[doc.RuntimeSerialNumber] = docCache = [];
+            }
+            seenSerials = [];
+        }
+
         var all = new ObjectEnumeratorSettings
         {
             NormalObjects = true, LockedObjects = true, HiddenObjects = true, IncludeLights = true,
@@ -244,16 +344,117 @@ public sealed class RhinoSnapshot : IDisposable
         };
         foreach (var o in doc.Objects.GetObjectList(all))
         {
-            if (o.IsReference) referenceObjects++;
-            else src.Objects.Add(new SourceObject(o.Id, o.Geometry, o.Attributes));
+            cancellation.ThrowIfCancellationRequested();
+            if (o.IsReference)
+            {
+                referenceObjects++;
+                continue;
+            }
+            seenSerials?.Add(o.RuntimeSerialNumber);
+            if (matchingLayers is not null && !matchingLayers.Contains(o.Attributes.LayerIndex)) continue;
+            var geom = o.Geometry;
+            if (geom is null)
+            {
+                src.Objects.Add(new SourceObject(o.Id, null, o.Attributes));
+                continue;
+            }
+            if (docCache is not null && GeometryHasher.SupportsDataCrcFastPath(geom))
+            {
+                uint rsn = o.RuntimeSerialNumber;
+                uint crc = geom.DataCRC(0);
+                if (crc != 0)
+                {
+                    string nk = GeometryHasher.NamesKey(geom, names);
+                    CachedLiveGeometry? hit;
+                    lock (liveCacheGate) docCache.TryGetValue(rsn, out hit);
+                    if (hit is not null && hit.DataCrc == crc && hit.Grid == grid && hit.Tolerance == src.Tolerance && hit.NamesKey == nk)
+                    {
+                        src.Objects.Add(new SourceObject(o.Id, hit.Owned, o.Attributes, Owned: true, CachedSignature: hit.Signature));
+                        continue;
+                    }
+                    var copy = SnapshotReader.Owned(geom);
+                    var sig = GeometryHasher.LazySignature(copy, grid, src.Tolerance, names, new object());
+                    var created = new CachedLiveGeometry(crc, grid, src.Tolerance, nk, copy, sig);
+                    lock (liveCacheGate) docCache[rsn] = created;
+                    src.Objects.Add(new SourceObject(o.Id, copy, o.Attributes, Owned: true, CachedSignature: sig));
+                    continue;
+                }
+            }
+            src.Objects.Add(new SourceObject(o.Id, geom, o.Attributes));
+        }
+        if (docCache is not null && seenSerials is not null)
+        {
+            lock (liveCacheGate)
+            {
+                foreach (uint dead in docCache.Keys.Where(k => !seenSerials.Contains(k)).ToList())
+                    docCache.Remove(dead);
+            }
         }
         if (referenceObjects > 0) src.Skipped.Add($"{referenceObjects} worksession reference objects");
         if (referenceLayers > 0) src.Skipped.Add($"{referenceLayers} worksession reference layers");
-        var snapshot = SnapshotReader.Read(src);
+        if (filter) PruneFilteredTables(src, matchingLayers!);
+        var snapshot = SnapshotReader.Read(src, cancellation);
         snapshot.DocumentSerialNumber = doc.RuntimeSerialNumber;
         snapshot.DocumentVersion = version;
         snapshot.LiveOrigins = [new LiveOrigin(doc.RuntimeSerialNumber, version)];
         return snapshot;
+    }
+
+    private static HashSet<int> MatchingLayerIndices(List<Layer> layers, LayerPatterns patterns)
+    {
+        var byId = new Dictionary<Guid, Layer>(layers.Count);
+        foreach (var l in layers) byId.TryAdd(l.Id, l);
+        var paths = new Dictionary<Guid, string>(layers.Count);
+        string PathOf(Layer l)
+        {
+            if (paths.TryGetValue(l.Id, out var p)) return p;
+            paths[l.Id] = l.Name ?? "";
+            p = l.ParentLayerId != Guid.Empty && byId.TryGetValue(l.ParentLayerId, out var parent)
+                ? PathOf(parent) + "::" + (l.Name ?? "")
+                : l.Name ?? "";
+            return paths[l.Id] = p;
+        }
+        var matching = new HashSet<int>();
+        foreach (var l in layers)
+            if (patterns.Matches(PathOf(l))) matching.Add(l.Index);
+        return matching;
+    }
+
+    /// <summary>
+    /// Narrows tables to what the filtered objects need (matching <see cref="ModelFilter.Layers"/> semantics):
+    /// matching layers + parents + layers of used block definitions, transitively used block definitions, and
+    /// referenced materials, linetypes and groups.
+    /// </summary>
+    private static void PruneFilteredTables(ModelSource src, HashSet<int> matchingLayers)
+    {
+        var byId = new Dictionary<Guid, Layer>(src.Layers.Count);
+        var byIndex = new Dictionary<int, Layer>(src.Layers.Count);
+        foreach (var l in src.Layers) { byId.TryAdd(l.Id, l); byIndex.TryAdd(l.Index, l); }
+
+        var defs = new Dictionary<Guid, SourceBlock>(src.Blocks.Count);
+        foreach (var b in src.Blocks) defs.TryAdd(b.Id, b);
+        var usedBlocks = ModelFilter.Closure(src.StyleObjects.Values.SelectMany(References.ArrowBlocks)
+            .Concat(src.Objects.SelectMany(o => ModelFilter.Dependencies(o.Geometry, src.StyleObjects))),
+            id => defs.TryGetValue(id, out var b) ? b.Members.SelectMany(o => ModelFilter.Dependencies(o.Geometry, src.StyleObjects)) : []);
+
+        src.Blocks.RemoveAll(b => !usedBlocks.Contains(b.Id));
+        var everything = src.Objects.Concat(src.Blocks.SelectMany(b => b.Members)).ToList();
+
+        var keptLayers = new HashSet<int>(matchingLayers);
+        foreach (var o in everything) keptLayers.Add(o.Attributes.LayerIndex);
+        foreach (int idx in keptLayers.ToList())
+            for (var l = byIndex.GetValueOrDefault(idx); l is not null && l.ParentLayerId != Guid.Empty && byId.TryGetValue(l.ParentLayerId, out var parent) && keptLayers.Add(parent.Index);)
+                l = parent;
+        src.Layers.RemoveAll(l => !keptLayers.Contains(l.Index));
+
+        var materials = everything.Where(o => o.Attributes.MaterialIndex >= 0).Select(o => o.Attributes.MaterialIndex)
+            .Concat(src.Layers.Select(l => l.RenderMaterialIndex)).ToHashSet();
+        var linetypes = everything.Where(o => o.Attributes.LinetypeIndex >= 0).Select(o => o.Attributes.LinetypeIndex)
+            .Concat(src.Layers.Select(l => l.LinetypeIndex)).ToHashSet();
+        var groups = everything.SelectMany(o => o.Attributes.GetGroupList() ?? []).ToHashSet();
+        src.Materials.RemoveAll(m => !materials.Contains(m.Index));
+        src.Linetypes.RemoveAll(l => !linetypes.Contains(l.Index));
+        src.Groups.RemoveAll(g => !groups.Contains(g.Index));
     }
 
     /// <summary>
@@ -286,28 +487,27 @@ public sealed class RhinoSnapshot : IDisposable
 /// Diffs two Rhino snapshots with the geometry ladder enabled. One diff or tally runs at a time, process-wide
 /// (<see cref="OneAtATime{T}"/>): the ladder reads the snapshots' cached geometry, which Models share, from several
 /// threads within one call (one pair per object, so one thread per piece), and two calls at once could reach the same
-/// piece from two of them (Sol's fifth review of PR #16). A call made while another runs fails at once, never waits: a
-/// lock could deadlock (a plug-in's callback during the ladder that starts a diff on another thread and waits for it,
-/// Sol's sixth review). Grasshopper and Rhino call these from their UI thread, one at a time, so it never fails there.
+/// piece from two of them. Synchronous callers and workers share the same cancellable queue.
 /// </summary>
 public static class RhinoDiff
 {
-    private static int running;
+    private static readonly SemaphoreSlim gate = new(1, 1);
+    private static readonly AsyncLocal<bool> inside = new();
 
-    /// <summary>Runs a diff or a tally alone, or throws at once when another is running.</summary>
-    internal static T OneAtATime<T>(Func<T> call)
+    internal static T OneAtATime<T>(Func<T> call, CancellationToken cancellation = default)
     {
-        if (Interlocked.CompareExchange(ref running, 1, 0) != 0) throw new InvalidOperationException("DittoHopper diffs run one at a time");
+        if (inside.Value) throw new InvalidOperationException("Recursive Rhino comparisons are unsupported.");
+        gate.Wait(cancellation);
+        inside.Value = true;
         try { return call(); }
-        finally { Volatile.Write(ref running, 0); }
+        finally { inside.Value = false; gate.Release(); }
     }
 
-    public static DiffResult Diff(RhinoSnapshot a, RhinoSnapshot b, DiffSettings? settings = null) =>
-        OneAtATime(() => ModelDiff.Diff(a.Model, b.Model, settings, new RhinoGeometryService(a, b)));
+    public static DiffResult Diff(RhinoSnapshot a, RhinoSnapshot b, DiffSettings? settings = null, CancellationToken cancellation = default) =>
+        ModelDiff.Flag(Match(a, b, settings, cancellation));
 
-    /// <summary>The scope-free part of the diff (<see cref="ModelDiff.Match"/>), with Rhino answering the geometry ladder.</summary>
-    public static MatchedDiff Match(RhinoSnapshot a, RhinoSnapshot b, DiffSettings? settings = null) =>
-        OneAtATime(() => ModelDiff.Match(a.Model, b.Model, settings, new RhinoGeometryService(a, b)));
+    public static MatchedDiff Match(RhinoSnapshot a, RhinoSnapshot b, DiffSettings? settings = null, CancellationToken cancellation = default) =>
+        OneAtATime(() => ModelDiff.Match(a.Model, b.Model, settings, new RhinoGeometryService(a, b), cancellation), cancellation);
 }
 
 /// <summary>A live document a snapshot was copied from, and its <see cref="DocumentChanges.Count"/> then.</summary>

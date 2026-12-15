@@ -819,6 +819,13 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
         global::Grasshopper.Instances.InvalidateCanvas();
     }
 
+    public void SetLayerFilter(string? path)
+    {
+        State.SetLayerFilter(path);
+        cardStatus = null;
+        global::Grasshopper.Instances.InvalidateCanvas();
+    }
+
     public void SetTab(ReviewTab tab)
     {
         State.Tab = tab;

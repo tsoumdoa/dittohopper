@@ -23,24 +23,26 @@ public static class ModelDiff
     /// The scope-free part of a diff: tables and objects matched, table events built, pairs compared (the geometry
     /// ladder included). The expensive part, and what a new scope doesn't change.
     /// </summary>
-    public static MatchedDiff Match(ModelSnapshot a, ModelSnapshot b, DiffSettings? settings = null, IGeometryService? geometry = null)
+    public static MatchedDiff Match(ModelSnapshot a, ModelSnapshot b, DiffSettings? settings = null, IGeometryService? geometry = null, CancellationToken cancellation = default)
     {
+        cancellation.ThrowIfCancellationRequested();
         var ctx = new DiffContext(a, b, settings ?? new DiffSettings(), geometry is not null);
         TableDiff.MatchTables(ctx);
-        return Finish(ctx, a, b, ObjectMatcher.Run(ctx), geometry);
+        return Finish(ctx, a, b, ObjectMatcher.Run(ctx, cancellation), geometry, cancellation);
     }
 
     /// <summary>The rest of <see cref="Match"/> once the tables are matched and the objects paired (the tally pairs its own).</summary>
-    internal static MatchedDiff Finish(DiffContext ctx, ModelSnapshot a, ModelSnapshot b, List<Pair> pairs, IGeometryService? geometry)
+    internal static MatchedDiff Finish(DiffContext ctx, ModelSnapshot a, ModelSnapshot b, List<Pair> pairs, IGeometryService? geometry, CancellationToken cancellation = default)
     {
+        cancellation.ThrowIfCancellationRequested();
         TableDiff.InferLayers(ctx, pairs);
         TableDiff.MatchGroups(ctx, pairs);
         TableDiff.BuildEvents(ctx);
-        var compared = Comparer.Run(ctx, pairs, geometry);
+        var compared = Comparer.Run(ctx, pairs, geometry, cancellation);
         var events = ctx.Events
             .OrderBy(e => e.Table).ThenBy(e => e.Label, StringComparer.Ordinal).ThenBy(e => e.Kind)
             .ThenBy(e => e.Property).ThenBy(e => e.Id, StringComparer.Ordinal).ToList();
-        return new MatchedDiff(a, b, ctx, pairs, compared, events);
+        return new MatchedDiff(a, b, ctx, pairs, compared, events, Flagger.FindDuplicates(ctx, pairs, cancellation));
     }
 
     /// <summary>
@@ -53,7 +55,7 @@ public static class ModelDiff
         var (ctx, pairs, compared) = (matched.Ctx, matched.Pairs, matched.Compared);
         var settings = scope is null ? ctx.Settings
             : ctx.Settings with { ScopeGlob = null, ScopeGlobs = scope.Count == 0 ? null : [.. scope] };
-        var flags = new Flagger(ctx, pairs, compared.Displacement, settings.ScopePatterns);
+        var flags = new Flagger(ctx, pairs, compared.Displacement, settings.ScopePatterns, matched.Duplicates);
         var events = flags.ForEvents(matched.Events);
         var sets = ChangeSets.Build(ctx, compared.Rows, pairs, flags);
         var layers = LayerRows.Build(ctx, sets, events);
@@ -85,7 +87,7 @@ public static class ModelDiff
 /// </summary>
 public sealed class MatchedDiff
 {
-    internal MatchedDiff(ModelSnapshot a, ModelSnapshot b, DiffContext ctx, IReadOnlyList<Pair> pairs, Comparer.Output compared, IReadOnlyList<TableEvent> events)
+    internal MatchedDiff(ModelSnapshot a, ModelSnapshot b, DiffContext ctx, IReadOnlyList<Pair> pairs, Comparer.Output compared, IReadOnlyList<TableEvent> events, HashSet<Guid> duplicates)
     {
         A = a;
         B = b;
@@ -93,8 +95,10 @@ public sealed class MatchedDiff
         Pairs = pairs;
         Compared = compared;
         Events = events;
+        Duplicates = duplicates;
     }
 
+    internal HashSet<Guid> Duplicates { get; }
     internal DiffContext Ctx { get; }
     internal IReadOnlyList<Pair> Pairs { get; }
     internal Comparer.Output Compared { get; }

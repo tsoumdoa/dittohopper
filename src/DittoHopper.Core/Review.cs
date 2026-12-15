@@ -112,6 +112,13 @@ public sealed record ReviewCard(
 public sealed record UnchangedLayer(string Path, int Identical, int Objects, int ThroughTables, string Names);
 
 /// <summary>
+/// One layer's high-level change summary for the clickable Layers tab: counts of modified, added and removed objects
+/// plus layer/block events on that layer, sorted with changed layers first so reviewers can drill straight into a layer.
+/// </summary>
+public sealed record LayerOverview(
+    string Path, int Objects, int Modified, int Added, int Removed, int Events, int NeedsLook, bool Touched);
+
+/// <summary>
 /// The one presentation of a diff that Model Diff's panel and the Grasshopper text share: the summary, the count chips,
 /// the Changes tab's two sections (Model: the tables and the document; Objects: Geometry and Attributes, by change or by
 /// object), each row's card, the Unchanged tab and an optional gate. Plain data, built once per result; every text comes
@@ -165,8 +172,42 @@ public sealed class Review
     /// <summary>The Unchanged tab's opening line: what was checked and found identical.</summary>
     public string UnchangedSummary { get; private init; } = "";
     public IReadOnlyList<UnchangedLayer> Unchanged { get; private init; } = [];
+    /// <summary>High-level per-layer summary for the clickable Layers drill-down tab (changed layers first).</summary>
+    public IReadOnlyList<LayerOverview> Layers { get; private init; } = [];
     /// <summary>The gate on the layers given to <see cref="Build"/>, or null without one.</summary>
     public GateResult? Gate { get; private init; }
+
+    /// <summary>True when <paramref name="row"/> touches <paramref name="layerPath"/> or any of its sublayers.</summary>
+    public bool RowTouchesLayer(ReviewRow row, string layerPath)
+    {
+        if (string.IsNullOrEmpty(layerPath)) return true;
+        for (int i = 0; i < row.Objects.Count; i++)
+            if (PairTouchesLayer(row.Objects[i], layerPath)) return true;
+        for (int i = 0; i < row.Events.Count; i++)
+            if (EventTouchesLayer(row.Events[i], layerPath)) return true;
+        if (row.Set?.Layer is { } setLayer && DiffIndex.IsUnder(setLayer, layerPath)) return true;
+        return false;
+    }
+
+    /// <summary>True when either side of <paramref name="pair"/> sits on <paramref name="layerPath"/> or a sublayer.</summary>
+    public bool PairTouchesLayer(ObjectPair pair, string layerPath)
+    {
+        if (string.IsNullOrEmpty(layerPath)) return true;
+        if (pair.B is Guid b && DiffIndex.IsUnder(Run.LayerOfB(b), layerPath)) return true;
+        if (pair.A is Guid a && DiffIndex.IsUnder(Run.LayerOfA(a), layerPath)) return true;
+        return false;
+    }
+
+    private bool EventTouchesLayer(TableEvent e, string layerPath)
+    {
+        if (e.Table != TableKind.Layer) return false;
+        if (DiffIndex.IsUnder(e.Label, layerPath)) return true;
+        if (e.A is Guid a && Run.LayerPathsA.TryGetValue(a, out var pa) && DiffIndex.IsUnder(pa, layerPath)) return true;
+        if (e.B is Guid b && Run.LayerPathsB.TryGetValue(b, out var pb) && DiffIndex.IsUnder(pb, layerPath)) return true;
+        for (int i = 0; i < e.Shares.Count; i++)
+            if (DiffIndex.IsUnder(e.Shares[i].Label, layerPath)) return true;
+        return false;
+    }
 
     /// <summary>The tally this review presents (<see cref="Tally"/>), or null for a diff.</summary>
     public TallyResult? TallyResult { get; private init; }
@@ -269,6 +310,7 @@ public sealed class Review
         }
         var patterns = new LayerPatterns(gate ?? []);
         var (unchangedSummary, unchangedLayers) = BuildUnchanged(run);
+        var layerOverview = BuildLayerOverview(run, eventsById);
         return new Review(run)
         {
             eventsById = eventsById,
@@ -288,8 +330,49 @@ public sealed class Review
             byObject = new Lazy<IReadOnlyList<ReviewGroup>>(() => Grouped(r, ObjectRows(run, objectSets))),
             UnchangedSummary = unchangedSummary,
             Unchanged = unchangedLayers,
+            Layers = layerOverview,
             Gate = patterns.MatchesAll ? null : Core.Gate.Check(run, patterns),
         };
+    }
+
+    private static List<LayerOverview> BuildLayerOverview(DiffIndex run, Dictionary<string, TableEvent> eventsById)
+    {
+        var r = run.Result;
+        if (r.Layers.Count == 0) return [];
+        var setsById = new Dictionary<string, ChangeSet>(r.ChangeSets.Count, StringComparer.Ordinal);
+        for (int i = 0; i < r.ChangeSets.Count; i++) setsById.TryAdd(r.ChangeSets[i].Id, r.ChangeSets[i]);
+
+        var list = new List<LayerOverview>(r.Layers.Count);
+        for (int i = 0; i < r.Layers.Count; i++)
+        {
+            var lr = r.Layers[i];
+            var modObjs = new HashSet<ObjectPair>();
+            int added = 0, removed = 0, needsLook = 0;
+            for (int si = 0; si < lr.ChangeSets.Count; si++)
+            {
+                if (!setsById.TryGetValue(lr.ChangeSets[si], out var cs)) continue;
+                if (cs.NeedsLook) needsLook++;
+                for (int oi = 0; oi < cs.Objects.Count; oi++)
+                {
+                    var p = cs.Objects[oi];
+                    bool onThis = (lr.A is Guid la && p.A is Guid oa && run.ObjectA(oa)?.LayerId == la)
+                        || (lr.B is Guid lb && p.B is Guid ob && run.ObjectB(ob)?.LayerId == lb);
+                    if (!onThis) continue;
+                    if (cs.Kind == ChangeKind.Added) added++;
+                    else if (cs.Kind == ChangeKind.Removed) removed++;
+                    else if (!Describe.IsPairing(cs)) modObjs.Add(p);
+                }
+            }
+            for (int ei = 0; ei < lr.Events.Count; ei++)
+                if (eventsById.TryGetValue(lr.Events[ei], out var ev) && ev.NeedsLook) needsLook++;
+            bool touched = lr.ChangeSets.Count > 0 || lr.Events.Count > 0;
+            list.Add(new LayerOverview(lr.Path, lr.Objects, modObjs.Count, added, removed, lr.Events.Count, needsLook, touched));
+        }
+        return [.. list
+            .OrderByDescending(l => l.NeedsLook > 0)
+            .ThenByDescending(l => l.Touched)
+            .ThenByDescending(l => l.Modified + l.Added + l.Removed + l.Events)
+            .ThenBy(l => l.Path, StringComparer.OrdinalIgnoreCase)];
     }
 
     private static bool IsDocumentText(TableEvent e) => e is { Table: TableKind.Document, Property: PropertyKind.UserText };
