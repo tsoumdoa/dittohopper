@@ -64,6 +64,28 @@ public class GeometryLadderTests
         Assert.Equal(1, r.UnchangedObjects);
     }
 
+    [Theory]
+    [InlineData(ObjectKind.Mesh)]
+    [InlineData(ObjectKind.Curve)]
+    [InlineData(ObjectKind.Brep)]
+    public void MatchingBoundsAndCrcNeverOverrideCanonicalOrStrictChecks(ObjectKind kind)
+    {
+        var a = new SnapshotBuilder();
+        var id = a.Object(a.Layer("L"), o => o with
+        {
+            Kind = kind, Geometry = new GeometrySignature { Hash = 1, FastKey = new(42, default, true) },
+        });
+        var b = a.Clone();
+        var service = new FakeGeometry();
+        service.Unmoved[id] = 0.005;
+        Assert.NotEmpty(ModelDiff.Diff(a.Build(), b.Build(), new DiffSettings { ShapeTolerance = 0.001 }, service).Geometry);
+        b.Info = b.Info with { HashGrid = 0.1 };
+        Assert.NotEmpty(ModelDiff.Diff(a.Build(), b.Build()).Geometry);
+        b.Info = a.Info;
+        b.Edit(id, o => o with { Geometry = o.Geometry with { Hash = 2 } });
+        Assert.NotEmpty(ModelDiff.Diff(a.Build(), b.Build()).Geometry);
+    }
+
     [Fact]
     public void ShapeToleranceDecidesWhatIsTheSameShape()
     {
@@ -178,7 +200,7 @@ public class GeometryLadderTests
     public void TheSameShapeInAnotherRepresentationIsDataOnly_AndStillMatchesByHash()
     {
         var a = new SnapshotBuilder();
-        var line = a.Object(a.Layer("L"));
+        var line = a.Object(a.Layer("L"), o => o with { Geometry = o.Geometry with { FastKey = new(1, default, false) } });
         var b = a.Clone();
         var fresh = b.Rebake(line);                // a new id: only pass 3 can pair it
         b.Edit(fresh, o => o with { Geometry = o.Geometry with { Representation = 42 } });

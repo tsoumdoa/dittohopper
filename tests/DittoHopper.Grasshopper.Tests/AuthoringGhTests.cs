@@ -151,6 +151,11 @@ public sealed class AuthoringGhTests(RhinoHost host, ITestOutputHelper output)
         Gh.Set<IGH_Goo>(tally.Params.Input[1], [.. new[] { "structure", "facade", "mep", "rest" }.Select(n => (IGH_Goo)new GH_String(Path.Combine(folder, "out", n + ".3dm")))]);
         Gh.Solve(d.Doc);
         Assert.Equal("TALLY PASS", tally.Verdict.Badge);
+        tally.State.SetLayerFilter("Structure");
+        Gh.Set(tally.Params.Input[5], new GH_String("Structure"));
+        Gh.Solve(d.Doc);
+        Assert.Null(tally.State.LayerFilter);
+        Assert.Contains(tally.RuntimeMessages(GH_RuntimeMessageLevel.Remark), m => m.Contains("Layers is ignored", StringComparison.Ordinal));
         _ = splits;
     });
 

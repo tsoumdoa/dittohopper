@@ -141,6 +141,7 @@ public sealed class PanelState
         bool tabChanged = switchToChanges && normalized is not null && tab != ReviewTab.Changes;
         if (!changed && !tabChanged) return;
         LayerFilter = normalized;
+        if (changed) FilterRevision++;
         if (tabChanged) tab = ReviewTab.Changes;
         shownMemo.Clear();
         shownCache = null;
@@ -169,7 +170,7 @@ public sealed class PanelState
         bool child = before is not null && ParentOf(before) is not null;
         if (before is not null && focus is null) focus = KeyOf(before);
         Review = review;
-        if (LayerFilter is not null && review.Layers.Count > 0 && !review.Layers.Any(l => DiffIndex.IsUnder(l.Path, LayerFilter)))
+        if (LayerFilter is not null && (review.TallyResult is not null || !review.Layers.Any(l => DiffIndex.IsUnder(l.Path, LayerFilter))))
             LayerFilter = null;
         if (tab == ReviewTab.Layers && review.TallyResult is not null) tab = ReviewTab.Changes;
         ResetRows();
@@ -520,8 +521,14 @@ public sealed class PanelState
             for (int i = 0; i < all.Count; i++)
             {
                 var x = all[i];
-                for (int j = 0; j < x.Sets.Count; j++)
-                    if (Passes(x, x.Sets[j])) sets.Add(x.Sets[j]);
+                if (LayerFilter is not null && !r.RowTouchesLayer(x, LayerFilter)) continue;
+                foreach (var set in x.Sets)
+                {
+                    if (!Passes(x, set)) continue;
+                    if (LayerFilter is null) { sets.Add(set); continue; }
+                    var pairs = set.Objects.Where(p => r.PairTouchesLayer(p, LayerFilter)).ToList();
+                    if (pairs.Count > 0) sets.Add(pairs.Count == set.Objects.Count ? set : set with { Objects = pairs });
+                }
                 for (int j = 0; j < x.Events.Count; j++)
                     if (Passes(x.Events[j])) events.Add(x.Events[j]);
             }

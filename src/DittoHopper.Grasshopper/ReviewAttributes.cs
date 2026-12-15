@@ -55,7 +55,7 @@ public interface IReviewHost
     /// <summary>The Unchanged chip: draws the unchanged objects too, or not.</summary>
     void ToggleUnchanged() { }
     /// <summary>Drills into a specific layer (or clears the filter when null).</summary>
-    void SetLayerFilter(string? layerPath) { }
+    void SetLayerFilter(string? layerPath);
     /// <summary>Toggles comparing an unconnected B against the open Rhino document live.</summary>
     void ToggleCompareWithOpenDoc() { }
     /// <summary>Cancels an in-flight background diff.</summary>
@@ -395,7 +395,8 @@ public sealed class ReviewAttributes(GH_Component owner) : GH_ComponentAttribute
         // A row as painted. If the component solved since that paint (a new result, a new focus), the row under the
         // mouse may be another one now: the click only repaints, and the next click acts on what is shown.
         // So is a file row, and the Write button: what it would write is what was painted, or nothing.
-        if ((hit.Row is not null || hit.Part is Part.File or Part.Write or Part.Open or Part.CleanUp) && Panel.PaintedRevision != Host.PanelRevision)
+        if ((hit.Row is not null || hit.Part is Part.File or Part.Write or Part.Open or Part.CleanUp
+            or Part.LayerRow or Part.ClearLayer or Part.LiveToggle or Part.CancelRun) && Panel.PaintedRevision != Host.PanelRevision)
         {
             sender.Invalidate();
             return GH_ObjectResponse.Handled;

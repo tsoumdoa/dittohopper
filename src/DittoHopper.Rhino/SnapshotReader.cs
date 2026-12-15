@@ -50,8 +50,8 @@ internal sealed class ModelSource
 /// </summary>
 internal static class SnapshotReader
 {
-    public static RhinoSnapshot Read(ModelSource src, CancellationToken cancellation = default, bool disposeTopLevelGeometry = true) =>
-        Read(src, shared: false, cancellation, disposeTopLevelGeometry);
+    public static RhinoSnapshot Read(ModelSource src, CancellationToken cancellation = default) =>
+        Read(src, shared: false, cancellation);
 
     /// <summary>
     /// A snapshot of a <see cref="Model"/>: every object and block member carries its <see cref="ObjectEntry"/>. Each entry
@@ -59,12 +59,12 @@ internal static class SnapshotReader
     /// every snapshot of every Model holding the entry, so a Model made by copy-on-write hashes only the entries it changed;
     /// the copies are released with their entries, by the garbage collector. The snapshot itself holds no copies of its
     /// own (members' attributes are the entries' own, only read), so disposing it releases nothing. A snapshot of a file or
-    /// a document (<see cref="Read(ModelSource, CancellationToken, bool)"/>) owns its copies instead, top-level and members, and disposes them.
+    /// a document (<see cref="Read(ModelSource, CancellationToken)"/>) owns its copies instead, top-level and members, and disposes them.
     /// </summary>
     public static RhinoSnapshot ReadShared(ModelSource src, CancellationToken cancellation = default) =>
-        Read(src, shared: true, cancellation, disposeTopLevelGeometry: false);
+        Read(src, shared: true, cancellation);
 
-    private static RhinoSnapshot Read(ModelSource src, bool shared, CancellationToken cancellation = default, bool disposeTopLevelGeometry = true)
+    private static RhinoSnapshot Read(ModelSource src, bool shared, CancellationToken cancellation = default)
     {
         cancellation.ThrowIfCancellationRequested();
         if (!(src.Tolerance > 0 && double.IsFinite(src.Tolerance)))
@@ -85,7 +85,7 @@ internal static class SnapshotReader
         {
             var signatures = new GeometrySignature[objects.Count];
             Parallel.For(0, objects.Count, options, i => (owned[i], signatures[i]) = objects[i].Entry!.Snapshot(grid, src.Tolerance, names));
-            return Read(src, grid, objects, owned, signatures, names, layerIds, materialIds, linetypeIds, groupIds, shared: true, disposeTopLevelGeometry: false, cancellation);
+            return Read(src, grid, objects, owned, signatures, names, layerIds, materialIds, linetypeIds, groupIds, shared: true, cancellation);
         }
         try
         {
@@ -105,14 +105,13 @@ internal static class SnapshotReader
                 var sync = new object();
                 signatures[i] = GeometryHasher.LazySignature(owned[i], grid, src.Tolerance, names, sync);
             });
-            return Read(src, grid, objects, owned, signatures, names, layerIds, materialIds, linetypeIds, groupIds, shared: false, disposeTopLevelGeometry, cancellation);
+            return Read(src, grid, objects, owned, signatures, names, layerIds, materialIds, linetypeIds, groupIds, shared: false, cancellation);
         }
         catch
         {
             // Nothing owns the copies we freshly made until the snapshot exists.
-            if (disposeTopLevelGeometry)
-                for (int i = 0; i < owned.Length; i++)
-                    if (!objects[i].Owned) owned[i]?.Dispose();
+            for (int i = 0; i < owned.Length; i++)
+                if (!objects[i].Owned) owned[i]?.Dispose();
             throw;
         }
     }
@@ -120,12 +119,12 @@ internal static class SnapshotReader
     /// <param name="shared">A Model's snapshot: its entries' cached records and private copies, never their own geometry.</param>
     private static RhinoSnapshot Read(ModelSource src, double grid, List<SourceObject> objects, GeometryBase[] owned, GeometrySignature[] signatures,
         HashNames names, Dictionary<int, Guid> layerIds, Dictionary<int, Guid> materialIds, Dictionary<int, Guid> linetypeIds,
-        Dictionary<int, Guid> groupIds, bool shared, bool disposeTopLevelGeometry, CancellationToken cancellation = default)
+        Dictionary<int, Guid> groupIds, bool shared, CancellationToken cancellation = default)
     {
         var records = objects.Select((o, i) => ObjectRecord(o, owned[i], signatures[i], layerIds, materialIds, linetypeIds, groupIds)).ToList();
         var geometry = new Dictionary<Guid, RhinoSnapshot.Entry>(objects.Count);
         for (int i = 0; i < objects.Count; i++)
-            geometry[objects[i].Id] = new RhinoSnapshot.Entry(owned[i], signatures[i]);
+            geometry[objects[i].Id] = new RhinoSnapshot.Entry(owned[i], signatures[i], !shared && !objects[i].Owned);
 
         var blocks = Blocks(src, grid, names, layerIds, shared, cancellation); // may add to Skipped
         var model = new ModelSnapshot
@@ -195,7 +194,15 @@ internal static class SnapshotReader
                     (m.Geometry as InstanceReferenceGeometry)?.ParentIdefId, style,
                     m.Geometry is Hatch h ? Pattern(h.PatternIndex) : null, font);
             })]);
-        return new RhinoSnapshot(model, geometry, names, definitions, owns: !shared, disposeTopLevel: disposeTopLevelGeometry) { DefinitionAttributes = attributes, DefinitionReferences = references, UnverifiableDefinitions = unverifiable };
+        return new RhinoSnapshot(model, geometry, names, definitions, owns: !shared)
+        {
+            DefinitionAttributes = attributes, DefinitionReferences = references, UnverifiableDefinitions = unverifiable,
+            StyleBlocks = [.. src.StyleObjects.Values.SelectMany(References.ArrowBlocks)],
+            AnnotationBlocks = objects.Where(o => o.Geometry is AnnotationBase).ToDictionary(o => o.Id,
+                o => ModelFilter.Dependencies(o.Geometry, src.StyleObjects).ToArray()),
+            BlockDependencies = src.Blocks.ToDictionary(b => b.Id,
+                b => b.Members.SelectMany(o => ModelFilter.Dependencies(o.Geometry, src.StyleObjects)).ToArray()),
+        };
     }
 
     private static Dictionary<int, Guid> IndexToId(IEnumerable<ModelComponent> items)

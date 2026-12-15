@@ -62,76 +62,41 @@ public static class ModelFiles
     {
         string modelKey = Key(fullPath, version, label);
         string snapKey = SnapshotKey(fullPath, version, label, layers);
+        cancellation.ThrowIfCancellationRequested();
+        Model? model;
         lock (gate)
         {
-            if (cache.TryGetValue(modelKey, out var modelHit))
-            {
-                if (layers is null || layers.MatchesAll)
-                {
-                    key = modelKey;
-                    return modelHit.Snapshot;
-                }
-                // Filter the already-loaded Model without re-reading disk, cached under snapKey.
-                if (snapshots.TryGetValue(snapKey, out var filteredHit))
-                {
-                    key = snapKey;
-                    return filteredHit;
-                }
-                var filtered = ModelFilter.Layers(modelHit, layers).Snapshot;
-                snapshots[snapKey] = filtered;
-                key = snapKey;
-                return filtered;
-            }
-            if (snapshots.TryGetValue(snapKey, out var snapHit))
-            {
-                key = snapKey;
-                return snapHit;
-            }
+            cache.TryGetValue(modelKey, out model);
+            key = model is not null && layers is not { MatchesAll: false } ? modelKey : snapKey;
+            if (key == snapKey && snapshots.TryGetValue(key, out var hit)) return hit;
         }
-        var snap = RhinoSnapshot.FromFile(fullPath, label, layers, cancellation);
+        if (key == modelKey) return model!.Snapshot;
+        var snap = model is null ? RhinoSnapshot.FromFile(fullPath, label, layers, cancellation)
+            : ModelFilter.Layers(model, layers!).Snapshot;
+        cancellation.ThrowIfCancellationRequested();
         lock (gate)
         {
-            if (snapshots.TryGetValue(snapKey, out var existing))
-            {
-                snap.Dispose();
-                key = snapKey;
-                return existing;
-            }
-            snapshots[snapKey] = snap;
-            Reads++;
+            if (snapshots.TryGetValue(key, out var existing)) return existing;
+            snapshots[key] = snap;
+            if (model is null) Reads++;
         }
-        key = snapKey;
         return snap;
     }
 
-    /// <summary>Returns an already-cached snapshot (or cached Model's snapshot) without touching disk; null on cache miss.</summary>
+    /// <summary>UI probe. Never starts or waits for a Model's lazy snapshot.</summary>
     public static RhinoSnapshot? TryGetCachedSnapshot(string fullPath, FileVersion version, string? label, LayerPatterns? layers, out string key)
     {
         string modelKey = Key(fullPath, version, label);
-        string snapKey = SnapshotKey(fullPath, version, label, layers);
+        key = SnapshotKey(fullPath, version, label, layers);
         lock (gate)
         {
-            if (cache.TryGetValue(modelKey, out var modelHit))
+            if (layers is not { MatchesAll: false } && cache.TryGetValue(modelKey, out var model))
             {
-                if (layers is null || layers.MatchesAll)
-                {
-                    key = modelKey;
-                    return modelHit.Snapshot;
-                }
-                if (snapshots.TryGetValue(snapKey, out var filteredHit))
-                {
-                    key = snapKey;
-                    return filteredHit;
-                }
+                key = modelKey;
+                return model.HasSnapshot ? model.Snapshot : null;
             }
-            if (snapshots.TryGetValue(snapKey, out var snapHit))
-            {
-                key = snapKey;
-                return snapHit;
-            }
+            return snapshots.GetValueOrDefault(key);
         }
-        key = snapKey;
-        return null;
     }
 
     /// <summary><paramref name="reader"/> used exactly these entries in its last solve; entries nobody uses go.</summary>
@@ -166,6 +131,24 @@ public static class ModelFiles
 /// <summary>Filter Model's filter, and the obsolete Snapshot's Layers filter.</summary>
 public static class ModelFilter
 {
+    internal static IEnumerable<Guid> Dependencies(global::Rhino.Geometry.GeometryBase? geometry,
+        IReadOnlyDictionary<Guid, global::Rhino.DocObjects.DimensionStyle> styles)
+    {
+        if (geometry is global::Rhino.Geometry.InstanceReferenceGeometry instance) yield return instance.ParentIdefId;
+        if (geometry is global::Rhino.Geometry.AnnotationBase annotation)
+            foreach (var id in References.ArrowBlocks(annotation, id => styles.GetValueOrDefault(id))) yield return id;
+    }
+
+    internal static HashSet<Guid> Closure(IEnumerable<Guid> roots, Func<Guid, IEnumerable<Guid>> children)
+    {
+        var used = new HashSet<Guid>();
+        var pending = new Stack<Guid>(roots);
+        while (pending.TryPop(out var id))
+            if (used.Add(id))
+                foreach (var child in children(id)) pending.Push(child);
+        return used;
+    }
+
     /// <summary>
     /// Keeps the objects on layers matching <paramref name="patterns"/>, with the tables they need: the matching layers
     /// and every parent (so paths stay whole), the block definitions they use (nested ones at any depth) and those
@@ -241,19 +224,9 @@ public static class ModelFilter
         // annotation (v3b review, item 7: a style or a leader draws its arrows from a definition), with theirs.
         var definitions = m.Blocks.GroupBy(b => b.Id).ToDictionary(g => g.Key, g => g.First());
         var styles = m.DimStyles.GroupBy(d => d.Id).ToDictionary(g => g.Key, g => g.First());
-        var usedBlocks = new HashSet<Guid>();
-        void UseBlock(Guid id)
-        {
-            if (usedBlocks.Add(id) && definitions.TryGetValue(id, out var b))
-                foreach (var member in b.Members) Use(member.Shared);
-        }
-        void Use(global::Rhino.Geometry.GeometryBase g)
-        {
-            if (g is global::Rhino.Geometry.InstanceReferenceGeometry i) UseBlock(i.ParentIdefId);
-            foreach (var arrow in References.ArrowBlocks(g, id => styles.GetValueOrDefault(id))) UseBlock(arrow);
-        }
-        foreach (var d in m.DimStyles) foreach (var arrow in References.ArrowBlocks(d)) UseBlock(arrow);
-        foreach (var o in objects) Use(o.Shared);
+        var usedBlocks = Closure(m.DimStyles.SelectMany(References.ArrowBlocks)
+            .Concat(objects.SelectMany(o => Dependencies(o.Shared, styles))),
+            id => definitions.TryGetValue(id, out var b) ? b.Members.SelectMany(o => Dependencies(o.Shared, styles)) : []);
         blocks = usedBlocks;
         var keptBlocks = m.Blocks.Where(b => usedBlocks.Contains(b.Id)).ToList();
         var everything = objects.Concat(keptBlocks.SelectMany(b => b.Members)).ToList();

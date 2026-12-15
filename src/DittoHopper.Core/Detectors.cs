@@ -106,13 +106,12 @@ internal sealed class Flagger
     private readonly Func<string, bool>? inScope;
 
     /// <param name="scope">The "I meant to change" patterns; changes outside them are flagged. Empty: no scope.</param>
-    public Flagger(DiffContext ctx, IReadOnlyList<Pair> pairs, Dictionary<Guid, double> displacement, IReadOnlyList<string> scope)
+    public Flagger(DiffContext ctx, IReadOnlyList<Pair> pairs, Dictionary<Guid, double> displacement, IReadOnlyList<string> scope, HashSet<Guid> duplicates)
     {
         this.ctx = ctx;
         this.displacement = displacement;
         fuzzy = [.. pairs.Where(p => p.By == MatchedBy.Fuzzy).Select(p => p.A.Id)];
-        var matchedB = pairs.Select(p => p.B.Id).ToHashSet();
-        duplicates = FindDuplicates(ctx, pairs, matchedB);
+        this.duplicates = duplicates;
         foreach (var e in ctx.Layers.Entries) layerBToA[e.B] = e.A;
         foreach (var (a, split) in ctx.Splits)
             foreach (var (b, _) in split.Targets) layerBToA.TryAdd(b, a);
@@ -237,71 +236,32 @@ internal sealed class Flagger
 
     /// <summary>
     /// Added B objects whose (Kind, Geometry.Hash) matches a surviving (matched) B object.
-    /// Avoids computing lazy canonical hashes for every survivor by checking only when additions exist and
-    /// pre-filtering survivors by Kind and overlapping loose bounding box (within 2 * tolerance) when available.
+    /// Both sides of this index are in B, so no unit conversion or bounding-box approximation is needed.
     /// </summary>
-    private static HashSet<Guid> FindDuplicates(DiffContext ctx, IReadOnlyList<Pair> pairs, HashSet<Guid> matchedB)
+    internal static HashSet<Guid> FindDuplicates(DiffContext ctx, IReadOnlyList<Pair> pairs, CancellationToken cancellation)
     {
-        var added = new List<ObjectRecord>();
-        for (int i = 0; i < ctx.B.Objects.Count; i++)
+        if (pairs.Count == 0 || pairs.Count == ctx.B.Objects.Count) return [];
+        var matched = pairs.Select(p => p.B.Id).ToHashSet();
+        var additions = ctx.B.Objects.Where(o => !matched.Contains(o.Id)).ToList();
+        var kinds = pairs.Select(p => p.B.Kind).ToHashSet();
+        kinds.IntersectWith(additions.Select(o => o.Kind));
+        var options = new ParallelOptions { CancellationToken = cancellation };
+        Parallel.ForEach(additions, options, o =>
         {
-            var o = ctx.B.Objects[i];
-            if (!matchedB.Contains(o.Id)) added.Add(o);
-        }
-        if (added.Count == 0 || pairs.Count == 0) return [];
-
-        // Group added objects by kind; keep track of whether all added objects of a kind carry a valid loose box.
-        var addedByKind = new Dictionary<ObjectKind, List<ObjectRecord>>();
-        for (int i = 0; i < added.Count; i++)
+            if (kinds.Contains(o.Kind)) o.Geometry.EnsureHash();
+        });
+        var survivors = new HashSet<(ObjectKind, ulong)>();
+        foreach (var pair in pairs)
         {
-            var o = added[i];
-            if (!addedByKind.TryGetValue(o.Kind, out var list)) addedByKind[o.Kind] = list = [];
-            list.Add(o);
+            cancellation.ThrowIfCancellationRequested();
+            if (kinds.Contains(pair.B.Kind)) survivors.Add((pair.B.Kind, pair.B.Geometry.Hash));
         }
-
-        double pad = Math.Max(ctx.Tolerance, 1e-6) * 2.0 + 1e-6;
-        // Collect only surviving candidates of matching kinds whose loose box (if present on both sides) overlaps any added box.
-        var candidateSurvivors = new List<ObjectRecord>();
-        for (int i = 0; i < pairs.Count; i++)
+        var duplicates = new HashSet<Guid>();
+        foreach (var o in additions)
         {
-            var sb = pairs[i].B;
-            if (!addedByKind.TryGetValue(sb.Kind, out var sameKindAdded)) continue;
-            if (sb.Geometry.FastKey is { HasBox: true } sfk)
-            {
-                bool overlapsAny = false;
-                for (int j = 0; j < sameKindAdded.Count; j++)
-                {
-                    if (sameKindAdded[j].Geometry.FastKey is not { HasBox: true } afk
-                        || BoxesOverlap(sfk.LooseBox, afk.LooseBox, pad))
-                    {
-                        overlapsAny = true;
-                        break;
-                    }
-                }
-                if (!overlapsAny) continue;
-            }
-            candidateSurvivors.Add(sb);
+            cancellation.ThrowIfCancellationRequested();
+            if (kinds.Contains(o.Kind) && survivors.Contains((o.Kind, o.Geometry.Hash))) duplicates.Add(o.Id);
         }
-        if (candidateSurvivors.Count == 0) return [];
-
-        if (candidateSurvivors.Count >= 8)
-            Parallel.For(0, candidateSurvivors.Count, i => candidateSurvivors[i].Geometry.EnsureHash());
-        if (added.Count >= 8)
-            Parallel.For(0, added.Count, i => added[i].Geometry.EnsureHash());
-
-        var survivors = new HashSet<(ObjectKind, ulong)>(candidateSurvivors.Count);
-        for (int i = 0; i < candidateSurvivors.Count; i++)
-            survivors.Add((candidateSurvivors[i].Kind, candidateSurvivors[i].Geometry.Hash));
-
-        var dups = new HashSet<Guid>();
-        for (int i = 0; i < added.Count; i++)
-            if (survivors.Contains((added[i].Kind, added[i].Geometry.Hash)))
-                dups.Add(added[i].Id);
-        return dups;
+        return duplicates;
     }
-
-    private static bool BoxesOverlap(BBox a, BBox b, double pad) =>
-        a.Min.X <= b.Max.X + pad && a.Max.X + pad >= b.Min.X &&
-        a.Min.Y <= b.Max.Y + pad && a.Max.Y + pad >= b.Min.Y &&
-        a.Min.Z <= b.Max.Z + pad && a.Max.Z + pad >= b.Min.Z;
 }

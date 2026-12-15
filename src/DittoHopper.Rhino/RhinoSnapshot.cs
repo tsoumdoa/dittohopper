@@ -19,7 +19,7 @@ namespace DittoHopper.Rhino;
 /// </summary>
 public sealed class RhinoSnapshot : IDisposable
 {
-    internal readonly record struct Entry(GeometryBase Geometry, GeometrySignature Signature);
+    internal readonly record struct Entry(GeometryBase Geometry, GeometrySignature Signature, bool Private);
 
     private readonly IReadOnlyDictionary<Guid, Entry> geometry;
     /// <summary>Set on a <see cref="WithModel"/> view: the snapshot that owns the shared geometry.</summary>
@@ -27,16 +27,16 @@ public sealed class RhinoSnapshot : IDisposable
     private bool disposed;
     /// <summary>False for a <see cref="Rhino.Model"/>'s snapshot: the geometry is the Model's, so disposing releases nothing.</summary>
     private readonly bool owns;
-    /// <summary>False for a live-document snapshot whose top-level geometry copies are shared via the incremental live cache.</summary>
-    private readonly bool disposeTopLevel;
+    internal Guid[] StyleBlocks { get; init; } = [];
+    internal Dictionary<Guid, Guid[]> AnnotationBlocks { get; init; } = [];
+    internal Dictionary<Guid, Guid[]> BlockDependencies { get; init; } = [];
 
     private readonly IReadOnlyDictionary<Guid, IReadOnlyList<GeometryBase>> definitions;
 
     internal RhinoSnapshot(ModelSnapshot model, IReadOnlyDictionary<Guid, Entry> geometry, HashNames names,
-        IReadOnlyDictionary<Guid, IReadOnlyList<GeometryBase>> definitions, RhinoSnapshot? owner = null, bool owns = true, bool disposeTopLevel = true)
+        IReadOnlyDictionary<Guid, IReadOnlyList<GeometryBase>> definitions, RhinoSnapshot? owner = null, bool owns = true)
     {
         this.owns = owns;
-        this.disposeTopLevel = disposeTopLevel;
         Model = model;
         this.geometry = geometry;
         Names = names;
@@ -113,8 +113,14 @@ public sealed class RhinoSnapshot : IDisposable
     {
         if (owner is not null || disposed || !owns) return;
         disposed = true;
-        if (disposeTopLevel)
-            foreach (var e in geometry.Values) e.Geometry.Dispose();
+        // Complete both lazy values while their private native source is still alive.
+        foreach (var e in geometry.Values)
+        {
+            if (!e.Private) continue;
+            e.Signature.EnsureHash();
+            e.Signature.EnsureMeasures();
+            e.Geometry.Dispose();
+        }
         foreach (var g in definitions.Values.SelectMany(d => d)) g.Dispose();
         // The member attributes it copied (round 4): only a snapshot that owns its geometry made copies.
         foreach (var a in DefinitionAttributes.Values.SelectMany(d => d)) a.Dispose();
@@ -134,7 +140,7 @@ public sealed class RhinoSnapshot : IDisposable
     /// the view does nothing, and it is unusable once this snapshot is disposed.
     /// </summary>
     public RhinoSnapshot WithModel(ModelSnapshot model) =>
-        new(model, Geometry, Names, definitions, owner ?? this, owns, disposeTopLevel: false) { DocumentSerialNumber = DocumentSerialNumber, DocumentVersion = DocumentVersion, LiveOrigins = LiveOrigins, DefinitionAttributes = DefinitionAttributes, DefinitionReferences = DefinitionReferences, UnverifiableDefinitions = UnverifiableDefinitions };
+        new(model, Geometry, Names, definitions, owner ?? this, owns) { StyleBlocks = StyleBlocks, AnnotationBlocks = AnnotationBlocks, BlockDependencies = BlockDependencies, DocumentSerialNumber = DocumentSerialNumber, DocumentVersion = DocumentVersion, LiveOrigins = LiveOrigins, DefinitionAttributes = DefinitionAttributes, DefinitionReferences = DefinitionReferences, UnverifiableDefinitions = UnverifiableDefinitions };
 
     /// <summary>
     /// A block definition's member geometry, in definition space (empty for a linked or unknown definition). Nested
@@ -144,6 +150,35 @@ public sealed class RhinoSnapshot : IDisposable
     {
         ObjectDisposedException.ThrowIf((owner ?? this).disposed, this);
         return definitions.TryGetValue(definitionId, out var members) ? members : [];
+    }
+
+    /// <summary>Projects a raw snapshot without accessing the original file or live document.</summary>
+    public RhinoSnapshot Filter(LayerPatterns patterns)
+    {
+        if (patterns.MatchesAll) return this;
+        var paths = DiffIndex.LayerPaths(Model);
+        var layers = paths.Where(p => patterns.Matches(p.Value)).Select(p => p.Key).ToHashSet();
+        var objects = Model.Objects.Where(o => layers.Contains(o.LayerId)).ToList();
+        var blocks = ModelFilter.Closure(StyleBlocks.Concat(objects.Select(o => o.BlockDefinitionId).OfType<Guid>())
+            .Concat(objects.SelectMany(o => AnnotationBlocks.GetValueOrDefault(o.Id) ?? [])),
+            id => BlockDependencies.GetValueOrDefault(id) ?? []);
+        var members = blocks.SelectMany(id => DefinitionReferences.GetValueOrDefault(id) ?? []).ToList();
+        layers.UnionWith(members.Select(m => m.Layer.Id));
+        var byId = Model.Layers.ToDictionary(l => l.Id);
+        foreach (var id in layers.ToList())
+            for (var l = byId.GetValueOrDefault(id); l?.ParentId is Guid parent && layers.Add(parent);)
+                l = byId.GetValueOrDefault(parent);
+        var kept = Model.Layers.Where(l => layers.Contains(l.Id)).ToList();
+        var materials = objects.Select(o => o.Material.Value).Concat(kept.Select(l => l.MaterialId)).Concat(members.Select(m => m.Material.Id)).ToHashSet();
+        var lines = objects.Select(o => o.Linetype.Value).Concat(kept.Select(l => l.LinetypeId)).Concat(members.Select(m => m.Linetype.Id)).ToHashSet();
+        var groups = objects.SelectMany(o => o.GroupIds).Concat(members.SelectMany(m => m.Groups.Select(g => g.Id))).ToHashSet();
+        return WithModel(Model with
+        {
+            Objects = objects, Layers = kept, Blocks = [.. Model.Blocks.Where(b => blocks.Contains(b.Id))],
+            Materials = [.. Model.Materials.Where(m => materials.Contains(m.Id))],
+            Linetypes = [.. Model.Linetypes.Where(l => lines.Contains(l.Id))],
+            Groups = [.. Model.Groups.Where(g => groups.Contains(g.Id))],
+        });
     }
 
     /// <summary>Reads a .3dm file without opening it in Rhino. The source label is the file name.</summary>
@@ -223,6 +258,11 @@ public sealed class RhinoSnapshot : IDisposable
     private static readonly Dictionary<uint, Dictionary<uint, CachedLiveGeometry>> liveCache = [];
     private static bool liveCacheHooked;
 
+    internal static int CachedObjects(uint document)
+    {
+        lock (liveCacheGate) return liveCache.GetValueOrDefault(document)?.Count ?? 0;
+    }
+
     private static void EnsureLiveCacheHooked()
     {
         if (liveCacheHooked) return;
@@ -294,7 +334,7 @@ public sealed class RhinoSnapshot : IDisposable
                 if (!liveCache.TryGetValue(doc.RuntimeSerialNumber, out docCache))
                     liveCache[doc.RuntimeSerialNumber] = docCache = [];
             }
-            if (!filter) seenSerials = [];
+            seenSerials = [];
         }
 
         var all = new ObjectEnumeratorSettings
@@ -310,6 +350,7 @@ public sealed class RhinoSnapshot : IDisposable
                 referenceObjects++;
                 continue;
             }
+            seenSerials?.Add(o.RuntimeSerialNumber);
             if (matchingLayers is not null && !matchingLayers.Contains(o.Attributes.LayerIndex)) continue;
             var geom = o.Geometry;
             if (geom is null)
@@ -320,7 +361,6 @@ public sealed class RhinoSnapshot : IDisposable
             if (docCache is not null && GeometryHasher.SupportsDataCrcFastPath(geom))
             {
                 uint rsn = o.RuntimeSerialNumber;
-                seenSerials?.Add(rsn);
                 uint crc = geom.DataCRC(0);
                 if (crc != 0)
                 {
@@ -353,7 +393,7 @@ public sealed class RhinoSnapshot : IDisposable
         if (referenceObjects > 0) src.Skipped.Add($"{referenceObjects} worksession reference objects");
         if (referenceLayers > 0) src.Skipped.Add($"{referenceLayers} worksession reference layers");
         if (filter) PruneFilteredTables(src, matchingLayers!);
-        var snapshot = SnapshotReader.Read(src, cancellation, disposeTopLevelGeometry: docCache is null);
+        var snapshot = SnapshotReader.Read(src, cancellation);
         snapshot.DocumentSerialNumber = doc.RuntimeSerialNumber;
         snapshot.DocumentVersion = version;
         snapshot.LiveOrigins = [new LiveOrigin(doc.RuntimeSerialNumber, version)];
@@ -393,15 +433,9 @@ public sealed class RhinoSnapshot : IDisposable
 
         var defs = new Dictionary<Guid, SourceBlock>(src.Blocks.Count);
         foreach (var b in src.Blocks) defs.TryAdd(b.Id, b);
-        var usedBlocks = new HashSet<Guid>();
-        void UseBlock(Guid id)
-        {
-            if (usedBlocks.Add(id) && defs.TryGetValue(id, out var b))
-                foreach (var m in b.Members)
-                    if (m.Geometry is InstanceReferenceGeometry nested) UseBlock(nested.ParentIdefId);
-        }
-        foreach (var o in src.Objects)
-            if (o.Geometry is InstanceReferenceGeometry inst) UseBlock(inst.ParentIdefId);
+        var usedBlocks = ModelFilter.Closure(src.StyleObjects.Values.SelectMany(References.ArrowBlocks)
+            .Concat(src.Objects.SelectMany(o => ModelFilter.Dependencies(o.Geometry, src.StyleObjects))),
+            id => defs.TryGetValue(id, out var b) ? b.Members.SelectMany(o => ModelFilter.Dependencies(o.Geometry, src.StyleObjects)) : []);
 
         src.Blocks.RemoveAll(b => !usedBlocks.Contains(b.Id));
         var everything = src.Objects.Concat(src.Blocks.SelectMany(b => b.Members)).ToList();
@@ -453,55 +487,27 @@ public sealed class RhinoSnapshot : IDisposable
 /// Diffs two Rhino snapshots with the geometry ladder enabled. One diff or tally runs at a time, process-wide
 /// (<see cref="OneAtATime{T}"/>): the ladder reads the snapshots' cached geometry, which Models share, from several
 /// threads within one call (one pair per object, so one thread per piece), and two calls at once could reach the same
-/// piece from two of them (Sol's fifth review of PR #16). A call made while another runs fails at once, never waits: a
-/// lock could deadlock (a plug-in's callback during the ladder that starts a diff on another thread and waits for it,
-/// Sol's sixth review). Grasshopper and Rhino call these from their UI thread, one at a time, so it never fails there.
+/// piece from two of them. Synchronous callers and workers share the same cancellable queue.
 /// </summary>
 public static class RhinoDiff
 {
-    private static int running;
-    private static readonly SemaphoreSlim backgroundGate = new(1, 1);
+    private static readonly SemaphoreSlim gate = new(1, 1);
+    private static readonly AsyncLocal<bool> inside = new();
 
-    /// <summary>Runs a diff or a tally alone, or throws at once when another is running.</summary>
-    internal static T OneAtATime<T>(Func<T> call)
+    internal static T OneAtATime<T>(Func<T> call, CancellationToken cancellation = default)
     {
-        if (Interlocked.CompareExchange(ref running, 1, 0) != 0) throw new InvalidOperationException("DittoHopper diffs run one at a time");
+        if (inside.Value) throw new InvalidOperationException("Recursive Rhino comparisons are unsupported.");
+        gate.Wait(cancellation);
+        inside.Value = true;
         try { return call(); }
-        finally { Volatile.Write(ref running, 0); }
+        finally { inside.Value = false; gate.Release(); }
     }
 
     public static DiffResult Diff(RhinoSnapshot a, RhinoSnapshot b, DiffSettings? settings = null, CancellationToken cancellation = default) =>
-        OneAtATime(() => ModelDiff.Flag(ModelDiff.Match(a.Model, b.Model, settings, new RhinoGeometryService(a, b), cancellation)));
+        ModelDiff.Flag(Match(a, b, settings, cancellation));
 
-    /// <summary>The scope-free part of the diff (<see cref="ModelDiff.Match"/>), with Rhino answering the geometry ladder.</summary>
     public static MatchedDiff Match(RhinoSnapshot a, RhinoSnapshot b, DiffSettings? settings = null, CancellationToken cancellation = default) =>
-        OneAtATime(() => ModelDiff.Match(a.Model, b.Model, settings, new RhinoGeometryService(a, b), cancellation));
-
-    /// <summary>
-    /// Runs <see cref="Match"/> on a background thread, queueing behind any other active background diff so multiple
-    /// Model Diff components on one canvas never collide on <see cref="OneAtATime{T}"/>.
-    /// </summary>
-    internal static async Task<MatchedDiff> MatchBackgroundAsync(RhinoSnapshot a, RhinoSnapshot b, DiffSettings? settings, CancellationToken cancellation)
-    {
-        await backgroundGate.WaitAsync(cancellation).ConfigureAwait(false);
-        try
-        {
-            while (true)
-            {
-                cancellation.ThrowIfCancellationRequested();
-                if (Interlocked.CompareExchange(ref running, 1, 0) == 0)
-                {
-                    try { return ModelDiff.Match(a.Model, b.Model, settings, new RhinoGeometryService(a, b), cancellation); }
-                    finally { Volatile.Write(ref running, 0); }
-                }
-                await Task.Delay(10, cancellation).ConfigureAwait(false);
-            }
-        }
-        finally
-        {
-            backgroundGate.Release();
-        }
-    }
+        OneAtATime(() => ModelDiff.Match(a.Model, b.Model, settings, new RhinoGeometryService(a, b), cancellation), cancellation);
 }
 
 /// <summary>A live document a snapshot was copied from, and its <see cref="DocumentChanges.Count"/> then.</summary>

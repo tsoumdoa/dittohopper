@@ -126,6 +126,25 @@ public class DetectorTests
     }
 
     [Fact]
+    public void DuplicateIndexUsesOnlyBHashesAcrossUnitsAndSurvivesScopeChanges()
+    {
+        var a = new SnapshotBuilder();
+        var layer = a.Layer("L");
+        for (int i = 0; i < 10000; i++) a.Object(layer);
+        var b = a.Clone(50000);
+        a.Info = a.Info with { Units = UnitSystem.Meters, AbsoluteTolerance = 0.00001, HashGrid = 0.00001 };
+        for (int i = 0; i < 10000; i++) b.Object(layer);
+        var copy = b.Object(layer, hash: b.Objects[0].Geometry.Hash);
+        var matched = ModelDiff.Match(a.Build(), b.Build());
+        foreach (var scope in new[] { "L", "Other" })
+        {
+            var result = ModelDiff.Flag(matched, [scope]);
+            var duplicate = Assert.Single(result.ChangeSets.Where(s => s.Flags.Contains(Detectors.Duplicate)).SelectMany(s => s.Objects));
+            Assert.Equal(copy, duplicate.B);
+        }
+    }
+
+    [Fact]
     public void Duplicate_FlagsAnAddedObjectWithAnExistingHash()
     {
         var r = Fixtures.Diff(Fixtures.CopyInPlace());

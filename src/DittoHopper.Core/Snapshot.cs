@@ -159,9 +159,7 @@ public sealed record ObjectRecord
 }
 
 /// <summary>
-/// Cheap pre-hash identity computed directly from native geometry without NURBS conversion or mass properties:
-/// equal <see cref="Key"/> values on matching units prove identical geometry and representation (fast-path Step 1),
-/// and <see cref="LooseBox"/> allows spatial pre-filtering (e.g. duplicate detection) without forcing eager hashes.
+/// Optional rejection hint. Equal keys do not establish geometric equality.
 /// </summary>
 public readonly record struct GeometryFastKey(ulong Key, BBox LooseBox, bool HasBox);
 
@@ -181,7 +179,7 @@ public readonly record struct GeometryMeasures(
 /// <summary>
 /// The geometry fingerprint: a canonical hash (see <see cref="CanonicalHash"/>) plus position-free and
 /// placement measures. Both the canonical hash and the expensive mass/topology measures can be deferred
-/// via <see cref="Lazy"/> so unchanged objects matched by GUID and <see cref="FastKey"/> never pay for them.
+/// via <see cref="Lazy"/> so unchanged objects need no mass properties.
 /// The geometry itself stays with the adapter, which answers the ladder's questions through <see cref="IGeometryService"/>.
 /// </summary>
 public sealed record GeometrySignature
@@ -197,6 +195,24 @@ public sealed record GeometrySignature
     private readonly int faces, boundaryLoops, components;
 
     public GeometrySignature() { }
+
+    // A record copy must let every subsequent init override the deferred value.
+    private GeometrySignature(GeometrySignature source)
+    {
+        FastKey = source.FastKey;
+        hash = source.Hash;
+        representation = source.Representation;
+        length = source.Length;
+        area = source.Area;
+        volume = source.Volume;
+        centroid = source.Centroid;
+        bbox = source.BBox;
+        closed = source.Closed;
+        faces = source.Faces;
+        boundaryLoops = source.BoundaryLoops;
+        boundaryLength = source.BoundaryLength;
+        components = source.Components;
+    }
 
     private GeometrySignature(
         GeometryFastKey? fastKey,
@@ -218,7 +234,7 @@ public sealed record GeometrySignature
         Func<GeometryMeasures> measuresFactory) =>
         new(fastKey, hashFactory, measuresFactory);
 
-    /// <summary>Optional cheap pre-hash identity for same-GUID fast-path checks and spatial filtering.</summary>
+    /// <summary>Optional non-authoritative prefilter.</summary>
     public GeometryFastKey? FastKey { get; init; }
 
     /// <summary>True when canonical hash has already been computed (or was supplied eagerly): for tests.</summary>

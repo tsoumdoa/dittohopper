@@ -43,7 +43,7 @@ internal sealed class DiffReviewCache
     }
 
     /// <summary>Commits a match computed on a background thread into this cache and finishes flagging/reviewing.</summary>
-    public (DiffRun Run, Review Review) Commit(RhinoSnapshot a, RhinoSnapshot b, DiffSettings settings, MatchedDiff result,
+    public (DiffRun Run, Review Review) Commit(RhinoSnapshot a, RhinoSnapshot b, DiffSettings settings, MatchedDiff result, DiffResult initial,
         IReadOnlyList<string> scope, IReadOnlyList<string> gate)
     {
         var key = settings with { ScopeGlob = null, ScopeGlobs = null };
@@ -52,6 +52,11 @@ internal sealed class DiffReviewCache
             matched = m = (a, b, key, result);
             MatchRuns++;
             flagged = null;
+            if (initial.Settings.ScopePatterns.SequenceEqual(scope, StringComparer.Ordinal))
+            {
+                flagged = ([.. scope], new DiffRun(initial, a, b));
+                FlagRuns++;
+            }
             built = null;
         }
         return Finish(m, a, b, scope, gate);

@@ -102,130 +102,16 @@ internal static class GeometryHasher
         AddXform(new CanonicalHash("nested-instance", grid), i.Xform).Finish();
 
     /// <summary>
-    /// True for geometry types whose openNURBS <c>DataCRC(0)</c> hashes their complete geometric state
-    /// (excludes Light, Annotation, Hatch, TextDot, InstanceReference, and unknown types, which are tiny and
-    /// always compared via their canonical hash).
+    /// Types eligible for serial-number caching. CRC is only an additional rejection check.
     /// </summary>
     internal static bool SupportsDataCrcFastPath(GeometryBase g) =>
         g is Point or PointCloud or Curve or Brep or Extrusion or Surface or Mesh or SubD;
 
     /// <summary>
-    /// Cheap pre-hash identity computed directly from native geometry without NURBS conversion or mass properties:
-    /// combines exact runtime type, openNURBS <c>DataCRC(0)</c>, table name dependencies, cheap structural counts,
-    /// and exact loose bounding-box bits. Equal keys on matching units guarantee identical canonical hash and
-    /// representation; returns null for non-geometric/tiny types or when <c>DataCRC(0)</c> is 0.
-    /// </summary>
-    public static GeometryFastKey? FastKey(GeometryBase g, HashNames names)
-    {
-        if (!SupportsDataCrcFastPath(g)) return null;
-        uint crc = g.DataCRC(0);
-        if (crc == 0) return null;
-        var box = g.GetBoundingBox(false);
-        var h = new System.IO.Hashing.XxHash64();
-        static void AddLong(System.IO.Hashing.XxHash64 hash, long v)
-        {
-            Span<byte> buf = stackalloc byte[8];
-            System.Buffers.Binary.BinaryPrimitives.WriteInt64LittleEndian(buf, v);
-            hash.Append(buf);
-        }
-        static void AddDoubleBits(System.IO.Hashing.XxHash64 hash, double v) =>
-            AddLong(hash, BitConverter.DoubleToInt64Bits(v == 0.0 ? 0.0 : v));
-        static void AddPointBits(System.IO.Hashing.XxHash64 hash, Point3d p)
-        {
-            AddDoubleBits(hash, p.X);
-            AddDoubleBits(hash, p.Y);
-            AddDoubleBits(hash, p.Z);
-        }
-        static void AddStr(System.IO.Hashing.XxHash64 hash, string? s)
-        {
-            if (s is null) { AddLong(hash, -1); return; }
-            int max = System.Text.Encoding.UTF8.GetMaxByteCount(s.Length);
-            if (max <= 256)
-            {
-                Span<byte> buf = stackalloc byte[256];
-                int n = System.Text.Encoding.UTF8.GetBytes(s, buf);
-                AddLong(hash, n);
-                hash.Append(buf[..n]);
-                return;
-            }
-            byte[] rented = System.Buffers.ArrayPool<byte>.Shared.Rent(max);
-            try
-            {
-                int n = System.Text.Encoding.UTF8.GetBytes(s, rented);
-                AddLong(hash, n);
-                hash.Append(rented.AsSpan(0, n));
-            }
-            finally { System.Buffers.ArrayPool<byte>.Shared.Return(rented); }
-        }
-
-        AddStr(h, g.GetType().FullName);
-        AddLong(h, crc);
-        AddStr(h, NamesKey(g, names));
-        AddLong(h, box.IsValid ? 1L : 0L);
-        if (box.IsValid)
-        {
-            AddPointBits(h, box.Min);
-            AddPointBits(h, box.Max);
-        }
-
-        switch (g)
-        {
-            case Point p:
-                AddPointBits(h, p.Location);
-                break;
-            case PointCloud pc:
-                AddLong(h, pc.Count);
-                break;
-            case Curve c:
-                AddLong(h, c.Degree);
-                AddLong(h, c.SpanCount);
-                AddLong(h, c.IsClosed ? 1L : 0L);
-                AddDoubleBits(h, c.Domain.T0);
-                AddDoubleBits(h, c.Domain.T1);
-                break;
-            case Brep b:
-                AddLong(h, b.Vertices.Count);
-                AddLong(h, b.Edges.Count);
-                AddLong(h, b.Faces.Count);
-                AddLong(h, b.Loops.Count);
-                AddLong(h, b.Trims.Count);
-                break;
-            case Extrusion e:
-                AddPointBits(h, e.PathStart);
-                AddPointBits(h, e.PathEnd);
-                AddLong(h, e.ProfileCount);
-                AddLong(h, (e.IsCappedAtBottom ? 1L : 0L) | (e.IsCappedAtTop ? 2L : 0L) | (e.IsMiteredAtStart ? 4L : 0L) | (e.IsMiteredAtEnd ? 8L : 0L));
-                break;
-            case Surface s:
-                AddLong(h, s.Degree(0));
-                AddLong(h, s.Degree(1));
-                AddDoubleBits(h, s.Domain(0).T0);
-                AddDoubleBits(h, s.Domain(0).T1);
-                AddDoubleBits(h, s.Domain(1).T0);
-                AddDoubleBits(h, s.Domain(1).T1);
-                break;
-            case Mesh m:
-                AddLong(h, m.Vertices.Count);
-                AddLong(h, m.Faces.Count);
-                break;
-            case SubD s:
-                AddLong(h, s.Vertices.Count);
-                AddLong(h, s.Edges.Count);
-                AddLong(h, s.Faces.Count);
-                break;
-        }
-
-        var loose = box.IsValid ? new BBox(Vec(box.Min), Vec(box.Max)) : default;
-        return new GeometryFastKey(h.GetCurrentHashAsUInt64(), loose, box.IsValid);
-    }
-
-    /// <summary>
-    /// Creates a lazy <see cref="GeometrySignature"/>: computes only <see cref="FastKey"/> eagerly and defers
-    /// canonical NURBS/mesh hashing and expensive mass/topology measures until first needed.
+    /// Defers canonical hashing and mass properties independently.
     /// </summary>
     public static GeometrySignature LazySignature(GeometryBase g, double grid, double tol, HashNames names, object? sync = null)
     {
-        var fastKey = FastKey(g, names);
         (ulong Hash, ulong Representation) ComputeHash()
         {
             if (sync is not null)
@@ -249,7 +135,7 @@ internal static class GeometryHasher
             }
             return Measures(g, tol);
         }
-        return GeometrySignature.Lazy(fastKey, ComputeHash, ComputeMeasures);
+        return GeometrySignature.Lazy(null, ComputeHash, ComputeMeasures);
     }
 
     private static double CurveLength(Curve c)

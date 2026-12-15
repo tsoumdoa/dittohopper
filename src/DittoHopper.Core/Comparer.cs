@@ -48,21 +48,20 @@ internal sealed class Comparer
 
     /// <summary>
     /// Geometry ladder steps 2–3 for every pair whose geometry hash differs (step 1), or whose hash is equal but
-    /// its representation differs (Data-only by definition), keyed by A id. Fast-key equal pairs skip hashing and
-    /// sampling completely; remaining candidates hash and classify in parallel.
+    /// its representation differs (Data-only by definition), keyed by A id. Candidates hash and classify in parallel.
     /// </summary>
     private static Dictionary<Guid, GeometryChange> Ladder(DiffContext ctx, IReadOnlyList<Pair> pairs, IGeometryService? service, CancellationToken cancellation)
     {
         var t = ctx.Settings.Toggles;
         if (!t.Placement && !t.Shape) return [];
         // Equal hashes prove "unchanged" only when the hash grid is no coarser than the shape tolerance;
-        // otherwise a geometry service checks those pairs too (fast-key equality still proves zero deviation).
+        // otherwise a geometry service checks those pairs too.
         bool recheck = service is not null && !ctx.HashProvesUnchanged;
         var candidates = new List<Pair>();
         for (int i = 0; i < pairs.Count; i++)
         {
             var p = pairs[i];
-            if (BothInstances(p.A, p.B) || ctx.SameFastGeometry(p.A, p.B)) continue;
+            if (BothInstances(p.A, p.B)) continue;
             candidates.Add(p);
         }
         if (candidates.Count == 0) return [];

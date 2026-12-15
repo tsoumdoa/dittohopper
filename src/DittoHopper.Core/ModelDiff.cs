@@ -42,7 +42,7 @@ public static class ModelDiff
         var events = ctx.Events
             .OrderBy(e => e.Table).ThenBy(e => e.Label, StringComparer.Ordinal).ThenBy(e => e.Kind)
             .ThenBy(e => e.Property).ThenBy(e => e.Id, StringComparer.Ordinal).ToList();
-        return new MatchedDiff(a, b, ctx, pairs, compared, events);
+        return new MatchedDiff(a, b, ctx, pairs, compared, events, Flagger.FindDuplicates(ctx, pairs, cancellation));
     }
 
     /// <summary>
@@ -55,7 +55,7 @@ public static class ModelDiff
         var (ctx, pairs, compared) = (matched.Ctx, matched.Pairs, matched.Compared);
         var settings = scope is null ? ctx.Settings
             : ctx.Settings with { ScopeGlob = null, ScopeGlobs = scope.Count == 0 ? null : [.. scope] };
-        var flags = new Flagger(ctx, pairs, compared.Displacement, settings.ScopePatterns);
+        var flags = new Flagger(ctx, pairs, compared.Displacement, settings.ScopePatterns, matched.Duplicates);
         var events = flags.ForEvents(matched.Events);
         var sets = ChangeSets.Build(ctx, compared.Rows, pairs, flags);
         var layers = LayerRows.Build(ctx, sets, events);
@@ -87,7 +87,7 @@ public static class ModelDiff
 /// </summary>
 public sealed class MatchedDiff
 {
-    internal MatchedDiff(ModelSnapshot a, ModelSnapshot b, DiffContext ctx, IReadOnlyList<Pair> pairs, Comparer.Output compared, IReadOnlyList<TableEvent> events)
+    internal MatchedDiff(ModelSnapshot a, ModelSnapshot b, DiffContext ctx, IReadOnlyList<Pair> pairs, Comparer.Output compared, IReadOnlyList<TableEvent> events, HashSet<Guid> duplicates)
     {
         A = a;
         B = b;
@@ -95,8 +95,10 @@ public sealed class MatchedDiff
         Pairs = pairs;
         Compared = compared;
         Events = events;
+        Duplicates = duplicates;
     }
 
+    internal HashSet<Guid> Duplicates { get; }
     internal DiffContext Ctx { get; }
     internal IReadOnlyList<Pair> Pairs { get; }
     internal Comparer.Output Compared { get; }
@@ -166,18 +168,9 @@ internal sealed class DiffContext
     /// </summary>
     public readonly bool HashProvesUnchanged;
 
-    /// <summary>
-    /// Fast-path equality from exact native geometry keys (DataCRC + exact type + loose bounds + counts + table names)
-    /// when both models share the same units. Guarantees zero geometric deviation and identical representation.
-    /// </summary>
-    public bool SameFastGeometry(ObjectRecord a, ObjectRecord b) =>
-        Scale == 1 && a.Kind == b.Kind
-        && a.Geometry.FastKey is { } fa && b.Geometry.FastKey is { } fb
-        && fa.Key == fb.Key;
-
     /// <summary>Ladder step 1: the same kind and the same canonical hash, on matching grids.</summary>
     public bool SameGeometryHash(ObjectRecord a, ObjectRecord b) =>
-        Header.HashGridsMatch && a.Kind == b.Kind && (SameFastGeometry(a, b) || a.Geometry.Hash == b.Geometry.Hash);
+        Header.HashGridsMatch && a.Kind == b.Kind && a.Geometry.Hash == b.Geometry.Hash;
 
     public IEnumerable<TableMap> AllTableMaps => [Layers, Blocks, Materials, Linetypes, Groups];
 

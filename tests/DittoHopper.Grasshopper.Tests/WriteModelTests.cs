@@ -124,7 +124,17 @@ public sealed class WriteModelTests(RhinoHost host, ITestOutputHelper output)
         Assert.True(File.Exists(target));
         Assert.Equal(1, d.Write.FilesWritten);
         Assert.StartsWith("Wrote 1 file", d.Write.Status);
+        // A worker already owns the comparison queue when Write Model reviews the file.
+        using var entered = new ManualResetEventSlim();
+        var worker = Task.Run(() => RhinoDiff.OneAtATime(() =>
+        {
+            entered.Set();
+            Thread.Sleep(100);
+            return true;
+        }));
+        Assert.True(entered.Wait(TimeSpan.FromSeconds(10)));
         Gh.Solve(d.Doc);
+        Assert.True(worker.GetAwaiter().GetResult());
         Assert.Equal(FileStatus.NoChange, Status(d.Write));
         Assert.Equal([true], Gh.Out(d.Write, 2).Select(g => ((GH_Boolean)g).Value));
         Assert.DoesNotContain("round-trip loss", Gh.Errors(d.Write));
