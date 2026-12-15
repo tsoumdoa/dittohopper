@@ -4,7 +4,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <LangVersion>latest</LangVersion>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
-    <Version>0.3.3-beta.1</Version>
+    <Version>0.3.4-beta.1</Version>
     <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
     <Authors>aectooling by tomoS</Authors>
     <Copyright>Copyright (c) 2026 Tomo S</Copyright>
