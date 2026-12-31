@@ -533,6 +533,71 @@ public sealed class WriteSafetyGhTests(RhinoHost host, ITestOutputHelper output)
         canvas.Document = null;
     });
 
+    /// <summary>
+    /// The same for the open Rhino document: a click during a solution, on a Model of the open document, is dropped when
+    /// another document becomes the open one and the first comes back before the solution ends.
+    /// </summary>
+    [RhinoFact]
+    public void AClickDuringASolutionIsDroppedWhenTheOpenDocumentSwitchesBeforeItEnds() => host.Run(() =>
+    {
+        Gh.Load();
+        string folder = Folder("pending-switch");
+        string target = Path.Combine(folder, "b.3dm");
+        var rhino = RhinoDoc.OpenHeadless(Small(folder, "a.3dm"));
+        var elsewhere = RhinoDoc.CreateHeadless(null);
+        var previous = RhinoDoc.ActiveDoc;
+        // Headless, setting the active document raises nothing: raise ActiveDocumentChanged as Rhino's native callback does.
+        var raise = typeof(RhinoDoc).GetMethod("OnSetActiveDocument", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!;
+        void Activate(RhinoDoc doc)
+        {
+            RhinoDoc.ActiveDoc = doc;
+            raise.Invoke(null, [doc.RuntimeSerialNumber]);
+        }
+        RhinoDoc.ActiveDoc = rhino;
+        try
+        {
+            using var d = Build(folder, "", "b.3dm");
+            Assert.True(d.Write.Summary.CanWrite, d.Write.Summary.Blocked);
+            using var nested = new GH_Document { Enabled = true };
+            var busy = new Outer { Inner = nested, Target = target };
+            busy.During = () =>
+            {
+                d.Write.ClickWrite();
+                Assert.True(d.Write.ClickPending);
+                Activate(elsewhere);
+                Activate(rhino);
+            };
+            busy.CreateAttributes();
+            d.Doc.AddObject(busy, false);
+            d.Doc.NewSolution(false, GH_SolutionMode.Silent);
+            Gh.Idle();
+            Assert.False(File.Exists(target));
+            Assert.Contains("isn't the active one", d.Write.Status);
+        }
+        finally
+        {
+            RhinoDoc.ActiveDoc = previous;
+            elsewhere.Dispose();
+            rhino.Dispose();
+        }
+    });
+
+    /// <summary>A queued write that pumps messages, so that Rhino's idle comes again inside it, still ends before the next.</summary>
+    [RhinoFact]
+    public void QueuedWritesRunOneAtATime() => host.Run(() =>
+    {
+        var order = new List<string>();
+        UiQueue.Post(() =>
+        {
+            order.Add("first starts");
+            Assert.Equal(0, Gh.Idle());
+            order.Add("first ends");
+        }, _ => { });
+        UiQueue.Post(() => order.Add("second"), _ => { });
+        Assert.Equal(2, Gh.Idle());
+        Assert.Equal(["first starts", "first ends", "second"], order);
+    });
+
     /// <summary>Two definitions' writes queued together: one that throws doesn't lose the other.</summary>
     [RhinoFact]
     public void AQueuedWriteThatThrowsDoesNotLoseTheNext() => host.Run(() =>

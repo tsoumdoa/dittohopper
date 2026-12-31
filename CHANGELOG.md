@@ -526,7 +526,8 @@
     the key;
   - the isolate wash goes under Conduit+'s cards also when they were shown after the session's first isolation (they were
     washed out from then on);
-  - a click on Write made during a solution is dropped, as a queued one is, when its definition is unloaded, or another
-    Rhino document becomes the open one, before the solution ends; a queued write that throws no longer loses the others.
+  - a click on Write made during a solution is dropped, as a queued one is, when its definition is unloaded before
+    the solution ends or, for a Model of the open Rhino document, another document becomes the open one (a write of
+    file Models doesn't depend on it); a queued write that throws no longer loses the others.
   - Tests only: a queued write across a canvas switch, and user text, dictionaries and another plug-in's user data on
     meshes, SubDs and Breps through Merge, Write and a reopened file (versions 7 and 8).

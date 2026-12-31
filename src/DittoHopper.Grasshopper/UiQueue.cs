@@ -33,7 +33,7 @@ internal static class UiQueue
     private sealed record Item(Action Run, Action<string> Expired, long Deadline);
 
     private static readonly List<Item> pending = [];
-    private static bool hooked;
+    private static bool hooked, draining;
 
     /// <summary>How many actions are waiting: for tests.</summary>
     public static int Pending => pending.Count;
@@ -69,6 +69,14 @@ internal static class UiQueue
     /// </summary>
     public static int Drain(params GH_Document[] alsoCheck)
     {
+        if (draining) return 0; // called from inside an item (it pumped messages): one item at a time
+        draining = true;
+        try { return DrainOnce(alsoCheck); }
+        finally { draining = false; }
+    }
+
+    private static int DrainOnce(GH_Document[] alsoCheck)
+    {
         long now = Clock();
         foreach (var late in pending.Where(i => now > i.Deadline).ToList())
         {
@@ -81,7 +89,7 @@ internal static class UiQueue
             foreach (var item in pending.ToList())
             {
                 // Taken just before it runs: one that throws leaves the rest queued, for the next idle.
-                if (!pending.Remove(item)) continue;
+                pending.Remove(item);
                 // Each item's deadline is checked just before it runs: an earlier item may have taken the time.
                 if (Clock() > item.Deadline)
                 {
