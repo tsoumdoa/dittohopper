@@ -346,9 +346,13 @@ public static class ModelWrite
             using var to = new FileStream(new SafeFileHandle(staged.DangerousGetHandle(), ownsHandle: false), FileAccess.ReadWrite);
             var security = from.GetAccessControl();
             var sections = AccessControlSections.Owner | AccessControlSections.Group | AccessControlSections.Access;
+            // Reapplying an identical inherited ACL can set Windows' auto-inherited
+            // flag and fail the exact comparison below. Leave a full match alone.
+            string descriptor = security.GetSecurityDescriptorSddlForm(sections);
+            if (to.GetAccessControl().GetSecurityDescriptorSddlForm(sections) == descriptor) return null;
             // A FileSecurity persists only sections marked modified: build one from the original's descriptor, so all of it is written.
             var copy = new FileSecurity();
-            copy.SetSecurityDescriptorSddlForm(security.GetSecurityDescriptorSddlForm(sections), sections);
+            copy.SetSecurityDescriptorSddlForm(descriptor, sections);
             try
             {
                 to.SetAccessControl(copy);

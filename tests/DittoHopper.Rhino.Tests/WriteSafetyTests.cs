@@ -609,6 +609,19 @@ public sealed class WriteSafetyTests(RhinoHost host, ITestOutputHelper output)
         Assert.Empty(Leftovers(folder));
     });
 
+    [RhinoFact]
+    public void ReplacementKeepsAnInheritedDescriptorExactly() => host.Run(() =>
+    {
+        var (model, target) = Target("acl-inherited");
+        const AccessControlSections sections = AccessControlSections.Owner | AccessControlSections.Group | AccessControlSections.Access;
+        string Descriptor() => new FileInfo(target).GetAccessControl().GetSecurityDescriptorSddlForm(sections);
+        string before = Descriptor();
+        var outcome = Assert.Single(ModelWrite.WriteAll([new WriteJob(model, target, FileVersion.Of(target))], backup: false, 8));
+        Assert.True(outcome.Written, outcome.Message);
+        Assert.Equal(before, Descriptor());
+        Assert.Equal(model.Fingerprint.Value, ModelReader.FromFile(target).Fingerprint.Value);
+    });
+
     private static readonly SecurityIdentifier Guests = new(WellKnownSidType.BuiltinGuestsSid, null);
 
     /// <summary>
