@@ -520,19 +520,7 @@ public sealed class ReviewHierarchyGhTests(RhinoHost host, ITestOutputHelper out
     }
 
     /// <summary>
-    /// Grasshopper's preview stage, which headless Grasshopper doesn't run. The scene is then marked changed, so that the
-    /// wash builds it again when Rhino gets to it, which <see cref="ModelDiffComponent.ScenePreparation"/> reports.
-    /// </summary>
-    private sealed class PreviewStage(ModelDiffComponent diff) : global::Rhino.Display.DisplayConduit
-    {
-        protected override void PostDrawObjects(global::Rhino.Display.DrawEventArgs e)
-        {
-            Isolation.PreviewDrawn(diff, e.Viewport.Id);
-            diff.State.ShowUnchanged = !diff.State.ShowUnchanged;
-        }
-    }
-
-    /// <summary>
+    /// Simulate Grasshopper preview at its normal stage and invalidate the cached scene to observe the wash.
     /// In Rhino's own pipeline (a capture runs it headless, though it draws no pixels): the isolate wash goes under the
     /// cards other plug-ins show, those shown before the session's first isolation and those shown since.
     /// </summary>
@@ -547,15 +535,18 @@ public sealed class ReviewHierarchyGhTests(RhinoHost host, ITestOutputHelper out
             var d = ModelDiffPanelTests.Solve(pair.A, pair.B);
             using var doc = d.Doc;
             var order = new List<string>();
-            var preview = new PreviewStage(d.Diff) { Enabled = true };
+            void Preview(object? sender, global::Rhino.Display.DrawEventArgs e)
+            {
+                Isolation.PreviewDrawn(d.Diff, e.Viewport.Id);
+                d.Diff.State.ShowUnchanged = !d.Diff.State.ShowUnchanged;
+            }
+            global::Rhino.Display.DisplayPipeline.PreDrawTransparentObjects += Preview;
             Card early = new("early", order) { Enabled = true }, late = new("late", order);
             try
             {
                 d.Diff.Isolate(d.Row("W-01"));
                 Gh.Solve(d.Doc);
-                late.Enabled = true;
-                d.Diff.Isolate(d.Row("L-01"));
-                Gh.Solve(d.Doc);
+                late.Enabled = true; // A new card while isolation is already active.
                 ModelDiffComponent.ScenePreparation = () => order.Add("wash");
                 using var shot = global::Rhino.Display.ViewCapture.CaptureToBitmap(
                     new global::Rhino.Display.ViewCaptureSettings(view, new Size(320, 240), 72) { RasterMode = true });
@@ -567,7 +558,8 @@ public sealed class ReviewHierarchyGhTests(RhinoHost host, ITestOutputHelper out
             finally
             {
                 ModelDiffComponent.ScenePreparation = null;
-                preview.Enabled = early.Enabled = late.Enabled = false;
+                global::Rhino.Display.DisplayPipeline.PreDrawTransparentObjects -= Preview;
+                early.Enabled = late.Enabled = false;
             }
         });
     });
@@ -809,7 +801,7 @@ public sealed class ReviewHierarchyGhTests(RhinoHost host, ITestOutputHelper out
     /// One frame of <see cref="View"/>, as Rhino draws it: the conduit's PreDrawObjects, then Grasshopper's preview stage,
     /// which draws the component's wires unless Grasshopper doesn't preview it (headless Grasshopper runs no preview, so
     /// this stands in for GH_Document.PreviewDrawObjects: <paramref name="grasshopperDraws"/>, by default while the
-    /// definition is enabled), then the conduit's DrawForeground, which asks for the wash.
+    /// definition is enabled), then the conduit's PostDrawObjects, which asks for the wash.
     /// </summary>
     private static ModelDiffComponent.Scene? Frame(ModelDiffComponent diff, global::Rhino.RhinoDoc? doc, bool? grasshopperDraws = null)
     {

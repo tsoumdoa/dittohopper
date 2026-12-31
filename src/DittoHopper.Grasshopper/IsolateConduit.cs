@@ -29,11 +29,8 @@ internal static class Isolation
     {
         if (Latest is { } previous && !ReferenceEquals(previous, isolator)) previous.StopIsolating();
         latest = new WeakReference<ModelDiffComponent>(isolator);
-        // On from the first isolation: whether it paints is decided each frame. Off and on again at each one, since Rhino
-        // runs the conduit enabled last first: the wash then goes under the cards other plug-ins (Conduit+) already show in
-        // the foreground, however long ago the session's first isolation was, rather than over the ones shown since.
-        conduit.Enabled = false;
-        conduit.Enabled = true;
+        // PostDrawObjects precedes foreground cards regardless of activation order.
+        if (!conduit.Enabled) conduit.Enabled = true;
     }
 
     /// <summary>
@@ -47,9 +44,9 @@ internal static class Isolation
     }
 
     // ---- Grasshopper decides whether the preview draws (review round 4, item 1). GH_Document draws its objects' previews
-    // (DrawViewportWires) in the PreDrawTransparentObjects stage, after PreDrawObjects and before DrawForeground, so the
+    // (DrawViewportWires) in the PreDrawTransparentObjects stage, after PreDrawObjects and before PostDrawObjects, so the
     // conduit clears a viewport's flag at PreDrawObjects, the latest isolator sets it as its wires are drawn there, and
-    // DrawForeground paints only where it is set. Whatever keeps Grasshopper from drawing the preview (a hidden or disabled
+    // PostDrawObjects paints only where it is set. Whatever keeps Grasshopper from drawing the preview (a hidden or disabled
     // component, a disabled definition, a closed editor, the preview off) keeps the wash off with it. ----
 
     private static readonly HashSet<Guid> previewed = [];
@@ -77,15 +74,23 @@ internal sealed class IsolateConduit : DisplayConduit
 
     protected override void PreDrawObjects(DrawEventArgs e) => Isolation.FrameStarted(e.Viewport.Id);
 
-    protected override void DrawForeground(DrawEventArgs e)
+    protected override void PostDrawObjects(DrawEventArgs e)
     {
         // The isolated items first: without them nothing is painted.
         if (Isolation.For(e.RhinoDoc, e.Viewport.Id) is not { } scene) return;
         var back = global::Rhino.ApplicationSettings.AppearanceSettings.ViewportBackgroundColor;
-        e.Display.Draw2dRectangle(e.Viewport.Bounds, Color.Transparent, 0, Color.FromArgb(WashAlpha, back));
-        // On top of the wash, whatever is in front; the depth state as it was afterwards.
-        e.Display.PushDepthTesting(false);
-        try { ModelDiffComponent.DrawBold(e.Display, scene); }
-        finally { e.Display.PopDepthTesting(); }
+        // Paint above the model without affecting the depth buffer for later passes.
+        e.Display.PushDepthWriting(false);
+        try
+        {
+            e.Display.PushDepthTesting(false);
+            try
+            {
+                e.Display.Draw2dRectangle(e.Viewport.Bounds, Color.Transparent, 0, Color.FromArgb(WashAlpha, back));
+                ModelDiffComponent.DrawBold(e.Display, scene);
+            }
+            finally { e.Display.PopDepthTesting(); }
+        }
+        finally { e.Display.PopDepthWriting(); }
     }
 }
