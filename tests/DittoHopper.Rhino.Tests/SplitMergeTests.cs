@@ -1807,6 +1807,79 @@ public sealed class SplitMergeTests(RhinoHost host, ITestOutputHelper output)
     });
 
     /// <summary>
+    /// The whole round trip, read back with RhinoCommon alone (no fingerprint, no diff): a mesh, a SubD and a Brep with user
+    /// text, a user dictionary and another plug-in's user data on their geometry and attributes, merged from two files,
+    /// written and reopened. Every value and shape is there, and the source files are byte for byte as they were.
+    /// </summary>
+    [RhinoTheory]
+    [InlineData(8)]
+    [InlineData(7)]
+    public void MergedUserDataIsThereWhenTheWrittenFileIsReopened(int version) => host.Run(() =>
+    {
+        typeof(UserData).GetMethod("RegisterType", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!.Invoke(null, [typeof(StampedDictionary)]);
+        string folder = Folder("reopened");
+        var box = new BoundingBox(Point3d.Origin, new Point3d(500, 400, 300));
+        void Tag(global::Rhino.Runtime.CommonObject o, string who, int stamp)
+        {
+            var data = new StampedDictionary { Stamp = stamp };
+            data.Dictionary.Set("kind", who);
+            Assert.True(o.UserData.Add(data));
+        }
+        void Build(File3dm f, string who, int stamp)
+        {
+            Model.Setup(f);
+            int layer = Model.Layer(f, who);
+            foreach (var (kind, shape) in new (string, GeometryBase)[]
+            {
+                ("mesh", Mesh.CreateFromBox(box, 2, 3, 4)), ("subd", SubD.CreateFromMesh(Mesh.CreateFromBox(box, 1, 1, 1))), ("brep", Brep.CreateFromBox(box)),
+            })
+            {
+                var attributes = Model.Attr(layer, $"{who}-{kind}");
+                shape.SetUserString("on geometry", who);
+                shape.UserDictionary.Set("weight", stamp + 0.5);
+                attributes.SetUserString("on attributes", who);
+                attributes.UserDictionary.Set("cost", stamp + 0.25);
+                Tag(shape, who, stamp);
+                Tag(attributes, who, stamp);
+                f.Objects.Add(shape, attributes);
+            }
+        }
+        var one = Read(folder, "one.3dm", f => Build(f, "one", 11));
+        var two = Read(folder, "two.3dm", f => Build(f, "two", 22));
+        string[] sources = [Path.Combine(folder, "one.3dm"), Path.Combine(folder, "two.3dm")];
+        var before = sources.Select(File.ReadAllBytes).ToList();
+
+        var merged = ModelMerge.Merge([one, two], ["{File}::"]).Model;
+        string path = Path.Combine(folder, "merged.3dm");
+        ModelWriter.Write(merged, path, version);
+
+        using var file = File3dm.Read(path);
+        Assert.Equal(6, file.Objects.Count);
+        foreach (var (who, stamp) in new[] { ("one", 11), ("two", 22) })
+            foreach (string kind in new[] { "mesh", "subd", "brep" })
+            {
+                var o = file.Objects.Single(x => x.Attributes.GetUserString(Model.TruthKey) == $"{who}-{kind}");
+                Assert.Equal(who, o.Geometry.GetUserString("on geometry"));
+                Assert.Equal(stamp + 0.5, o.Geometry.UserDictionary.GetDouble("weight"));
+                Assert.Equal(who, o.Attributes.GetUserString("on attributes"));
+                Assert.Equal(stamp + 0.25, o.Attributes.UserDictionary.GetDouble("cost"));
+                foreach (var list in new[] { o.Geometry.UserData, o.Attributes.UserData })
+                {
+                    var data = list.OfType<StampedDictionary>().Single();
+                    Assert.Equal(stamp, data.Stamp);
+                    Assert.Equal(who, data.Dictionary.GetString("kind"));
+                }
+                switch (kind)
+                {
+                    case "mesh": Assert.Equal(2 * (2 * 3 + 2 * 4 + 3 * 4), Assert.IsType<Mesh>(o.Geometry).Faces.Count); break;
+                    case "subd": Assert.Equal(6, Assert.IsType<SubD>(o.Geometry).Faces.Count); break;
+                    default: Assert.True(Assert.IsType<Brep>(o.Geometry).IsSolid); break;
+                }
+            }
+        for (int i = 0; i < sources.Length; i++) Assert.Equal(before[i], File.ReadAllBytes(sources[i]));
+    });
+
+    /// <summary>
     /// Item 10: what a merge brings from a part in other units is converted: a named construction plane (origin, grid and
     /// snap spacing), a named view (camera, target, frustum), and a block member's annotation; an annotation (a block member
     /// too) that overrides a style length is listed.

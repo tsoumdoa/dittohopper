@@ -207,7 +207,9 @@ public sealed class ReviewAttributes(GH_Component owner) : GH_ComponentAttribute
     private void OnKeyDown(object? sender, KeyEventArgs e)
     {
         if (Gone(sender)) return;
-        if (armed && e.Modifiers == Keys.None && Key(e.KeyCode)) e.Handled = true;
+        // A key another plug-in took first (HopperGroup's Esc for a pending GG) or a drawing tool wants isn't the panel's.
+        if (!armed || e.Handled || e.Modifiers != Keys.None || CanvasPeers.DrawingActive(keyCanvas)) return;
+        if (Key(e.KeyCode)) e.Handled = true;
     }
 
     /// <summary>A key while the panel is armed: Esc exits isolation, Z zooms to the focused row. True when it acted.</summary>
