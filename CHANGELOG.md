@@ -521,3 +521,12 @@
     Model's notes show the nest summary after a prefixed merge.
   - Write Model's notes lead with Nest Layers' summary ("2 layers nested under Issue-A: Facade → Issue-A::Facade, …");
     the review's layer rows already read "Layer Facade moved from top level to Issue-A" and are unchanged.
+- Beside the other Hopper plug-ins, each with a test that fails with the fix undone:
+  - Model Diff's Esc and Z left alone while HopperDraw is drawing, and when another plug-in (HopperGroup) already took
+    the key;
+  - the isolate wash goes under Conduit+'s cards also when they were shown after the session's first isolation (they were
+    washed out from then on);
+  - a click on Write made during a solution is dropped, as a queued one is, when its definition is unloaded, or another
+    Rhino document becomes the open one, before the solution ends; a queued write that throws no longer loses the others.
+  - Tests only: a queued write across a canvas switch, and user text, dictionaries and another plug-in's user data on
+    meshes, SubDs and Breps through Merge, Write and a reopened file (versions 7 and 8).

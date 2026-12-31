@@ -29,7 +29,10 @@ internal static class Isolation
     {
         if (Latest is { } previous && !ReferenceEquals(previous, isolator)) previous.StopIsolating();
         latest = new WeakReference<ModelDiffComponent>(isolator);
-        // On from the first isolation: whether it paints is decided each frame.
+        // On from the first isolation: whether it paints is decided each frame. Off and on again at each one, since Rhino
+        // runs the conduit enabled last first: the wash then goes under the cards other plug-ins (Conduit+) already show in
+        // the foreground, however long ago the session's first isolation was, rather than over the ones shown since.
+        conduit.Enabled = false;
         conduit.Enabled = true;
     }
 

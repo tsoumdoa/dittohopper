@@ -78,10 +78,10 @@ internal static class UiQueue
         int ran = 0;
         if (!AnySolving(alsoCheck))
         {
-            var work = pending.ToList();
-            pending.Clear();
-            foreach (var item in work)
+            foreach (var item in pending.ToList())
             {
+                // Taken just before it runs: one that throws leaves the rest queued, for the next idle.
+                if (!pending.Remove(item)) continue;
                 // Each item's deadline is checked just before it runs: an earlier item may have taken the time.
                 if (Clock() > item.Deadline)
                 {

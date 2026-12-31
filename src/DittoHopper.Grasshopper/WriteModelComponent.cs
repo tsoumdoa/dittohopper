@@ -229,7 +229,7 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
     // ---- Solving: plan only. Nothing is written here. ----
 
     private bool refreshPending, followUp, followUpExpired, fromFollowUp;
-    private string? pendingClick;
+    private WriteRequest? pendingClick;
 
     protected override void BeforeSolveInstance()
     {
@@ -566,12 +566,11 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
     public void ClickWrite()
     {
         if (OnPingDocument() is not { } doc) return;
-        if (doc.SolutionState == GH_ProcessStep.Process)
-        {
-            pendingClick = PlanKey;
-            return;
-        }
-        Post(PlanKey, null);
+        UiQueue.Watch(); // before the count is read
+        var live = Files.Select(f => f.Model.LiveSource?.Document).OfType<uint>().Distinct().ToList();
+        var request = new WriteRequest(doc, generation, PlanKey, live, UiQueue.ActiveDocumentEpoch, undos);
+        if (doc.SolutionState == GH_ProcessStep.Process) pendingClick = request;
+        else Post(request);
     }
 
     /// <summary>A click waiting for the solution in progress to end.</summary>
@@ -579,7 +578,7 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
 
     /// <summary>
     /// The end of a solution of this component's definition. Nothing is written here (an outer definition may still be
-    /// solving): a click made during the solution is posted with the plan it saw, and checked again when it runs.
+    /// solving): a click made during the solution is posted as it was made, and checked when it runs.
     /// </summary>
     protected override void SolutionEnded(GH_Document document)
     {
@@ -591,22 +590,18 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
         if (pendingClick is { } click)
         {
             pendingClick = null;
-            if (click != PlanKey) Say("The review changed: check it and press Write again.");
-            else Post(click, null);
+            Post(click);
         }
     }
 
     /// <summary>
-    /// A write asked for, bound to what authorised it: the definition and this component, the review generation (any
-    /// expiry, input change, edit or removal since moves it), the plan seen, and the live document a blank-path Open Model
-    /// read with the active-document switch count then. It runs only if all of them still hold.
+    /// A write asked for, bound at the click (during a solution too) to what authorised it: the definition and this
+    /// component, the review generation (any expiry, input change, edit, removal or unload since moves it), the plan seen,
+    /// the live document a blank-path Open Model read with the active-document switch count then, and the definition's Undo
+    /// and Redo count (any since drops it, plan unchanged or not). It runs only if all of them still hold.
     /// </summary>
-    private sealed record WriteRequest(GH_Document Document, long Generation, string Key, IReadOnlyList<string>? Only,
-        IReadOnlyList<uint> LiveDocuments, long ActiveEpoch)
-    {
-        /// <summary>The Undo and Redo count of the definition when it was asked for: any since drops it, plan unchanged or not.</summary>
-        public long Undos { get; init; }
-    }
+    private sealed record WriteRequest(GH_Document Document, long Generation, string Key,
+        IReadOnlyList<uint> LiveDocuments, long ActiveEpoch, long Undos);
 
     /// <summary>
     /// How many Undos and Redos this component's definition has seen (v3b follow-up). An Undo or Redo drops a click still
@@ -638,13 +633,10 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
         base.ExpireSolution(recompute);
     }
 
-    /// <summary>Posts a write of the plan <paramref name="key"/> (only <paramref name="only"/>'s paths, when given) to the UI queue.</summary>
-    private void Post(string key, IReadOnlyList<string>? only)
+    /// <summary>Posts a write to the UI queue.</summary>
+    private void Post(WriteRequest request)
     {
-        if (OnPingDocument() is not { } doc) return;
         PostedWrites++;
-        var live = Files.Select(f => f.Model.LiveSource?.Document).OfType<uint>().Distinct().ToList();
-        var request = new WriteRequest(doc, generation, key, only, live, UiQueue.ActiveDocumentEpoch) { Undos = undos };
         UiQueue.Post(() => Commit(request), why =>
         {
             Say($"The write was dropped: {why}. Check the review and press Write again.");
@@ -680,7 +672,7 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
     }
 
     /// <summary>
-    /// Writes the plan shown, if it is still the one <paramref name="key"/> names and Write can act: each target is checked
+    /// Writes the plan shown, if it is still the one <paramref name="request"/> names and Write can act: each target is checked
     /// again before and after staging and just before its swap, and the result is per file. Then this component expires
     /// and asks for one solution after the file debounce; that solution's plan should say no change for every file
     /// written.
@@ -692,9 +684,8 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
             if (ReferenceEquals(OnPingDocument(), request.Document)) Say($"The write was dropped: {stale}. Check the review and press Write again.");
             return;
         }
-        var (key, only) = (request.Key, request.Only);
         if (OnPingDocument() is not { } doc || Locked || doc.SolutionState == GH_ProcessStep.Process) return; // never during a solution
-        if (key != PlanKey)
+        if (request.Key != PlanKey)
         {
             Say("The review changed: check it and press Write again.");
             return;
@@ -704,11 +695,10 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
             Say(Summary.Blocked ?? "Nothing to write.");
             return;
         }
-        var entries = only is null ? Files : [.. Files.Where(f => only.Contains(f.Path, StringComparer.OrdinalIgnoreCase))];
         // A live document's Model that changed since this review (its objects and tables, or a setting the writer writes)
         // is stale now, even if it wasn't when the plan was made.
         var recaptured = new Dictionary<uint, string>(); // each live document captured and fingerprinted once for this commit
-        var changed = entries.Where(e => e.Model.OutOfDate || ModelReader.LiveSettingsChanged(e.Model, recaptured)).ToList();
+        var changed = Files.Where(e => e.Model.OutOfDate || ModelReader.LiveSettingsChanged(e.Model, recaptured)).ToList();
         if (changed.Count > 0)
         {
             // A setting changed without an event to count it: count it now, so the live copy is taken again and the next
@@ -720,7 +710,7 @@ public sealed class WriteModelComponent : DittoComponent, IReviewHost
             Say("Model changed since this review: Write waits for the next solution.");
             return;
         }
-        var targets = entries.Where(e => e.Plan.WillWrite).ToList();
+        var targets = Files.Where(e => e.Plan.WillWrite).ToList();
         if (targets.Count == 0)
         {
             Say("Every file is up to date: nothing to write.");

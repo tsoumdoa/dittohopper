@@ -444,6 +444,134 @@ public sealed class ReviewHierarchyGhTests(RhinoHost host, ITestOutputHelper out
         Assert.Same(focus, Assert.Single(d.Focus));
     });
 
+    // ---- Beside the other canvas plug-ins (DD, FF, GG) ----
+
+    /// <summary>Answers HopperDraw's published query on a canvas, as its own window hook does.</summary>
+    private sealed class DrawPeer : NativeWindow, IDisposable
+    {
+        [System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+        private static extern int RegisterWindowMessage(string name);
+
+        private readonly int query = RegisterWindowMessage("Hopper.Grasshopper.CanvasShortcut.DrawingActive.v1");
+        public bool Drawing;
+
+        public DrawPeer(Control canvas) => AssignHandle(canvas.Handle);
+
+        protected override void WndProc(ref Message m)
+        {
+            if (m.Msg == query && Drawing) m.Result = 1;
+            else base.WndProc(ref m);
+        }
+
+        public void Dispose() => ReleaseHandle();
+    }
+
+    /// <summary>
+    /// The armed panel takes only its own keys, and gives them up while HopperDraw has a tool active (between two points
+    /// too, when Grasshopper reports no interaction) and when another plug-in already took the key (HopperGroup's Esc for
+    /// a pending GG). D, F and G are never the panel's.
+    /// </summary>
+    [RhinoFact]
+    public void AnArmedPanelLeavesKeysToADrawingToolAndToWhoeverTookThem() => host.Run(() =>
+    {
+        Gh.Load();
+        var pair = Pair("hierarchy-peers");
+        var d = ModelDiffPanelTests.Solve(pair.A, pair.B);
+        using var doc = d.Doc;
+        var attributes = (ReviewAttributes)d.Diff.Attributes;
+        attributes.PerformLayout();
+        Paint(attributes, d.Diff);
+        var hit = attributes.Panel.Hits.First(h => h.Part == ReviewPanel.Part.Row && h.Row!.Name == "W-01");
+        using var canvas = new GH_Canvas { Document = d.Doc };
+        using var draw = new DrawPeer(canvas);
+        attributes.RespondToMouseDown(canvas, At(hit.Rect));
+        attributes.Release();
+        d.Diff.Isolate(hit.Row);
+        bool Press(Keys key, bool taken = false)
+        {
+            var e = new KeyEventArgs(key) { Handled = taken };
+            Assert.Equal(1, RaiseCanvas(canvas, attributes, "KeyDown", e));
+            return e.Handled;
+        }
+
+        foreach (var key in new[] { Keys.D, Keys.F, Keys.G, Keys.Control | Keys.F, Keys.Control | Keys.G, Keys.Control | Keys.Z, Keys.Delete })
+            Assert.False(Press(key), $"{key} is not the panel's");
+
+        draw.Drawing = true;
+        Assert.False(Press(Keys.Z));
+        Assert.False(Press(Keys.Escape));
+        Assert.Same(hit.Row, d.Diff.State.Isolated);
+        draw.Drawing = false;
+
+        Press(Keys.Escape, taken: true);
+        Assert.Same(hit.Row, d.Diff.State.Isolated);
+
+        // Theirs again: nobody else wants them.
+        Assert.True(Press(Keys.Z));
+        Assert.True(Press(Keys.Escape));
+        Assert.Null(d.Diff.State.Isolated);
+        canvas.Document = null;
+    });
+
+    /// <summary>Another plug-in's card, drawn in the foreground as Conduit+'s are: says when Rhino draws it.</summary>
+    private sealed class Card(string name, List<string> order) : global::Rhino.Display.DisplayConduit
+    {
+        protected override void DrawForeground(global::Rhino.Display.DrawEventArgs e) => order.Add(name);
+    }
+
+    /// <summary>
+    /// Grasshopper's preview stage, which headless Grasshopper doesn't run. The scene is then marked changed, so that the
+    /// wash builds it again when Rhino gets to it, which <see cref="ModelDiffComponent.ScenePreparation"/> reports.
+    /// </summary>
+    private sealed class PreviewStage(ModelDiffComponent diff) : global::Rhino.Display.DisplayConduit
+    {
+        protected override void PostDrawObjects(global::Rhino.Display.DrawEventArgs e)
+        {
+            Isolation.PreviewDrawn(diff, e.Viewport.Id);
+            diff.State.ShowUnchanged = !diff.State.ShowUnchanged;
+        }
+    }
+
+    /// <summary>
+    /// In Rhino's own pipeline (a capture runs it headless, though it draws no pixels): the isolate wash goes under the
+    /// cards other plug-ins show, those shown before the session's first isolation and those shown since.
+    /// </summary>
+    [RhinoFact]
+    public void TheWashGoesUnderOtherPlugInsCardsWheneverTheyWereShown() => host.Run(() =>
+    {
+        Gh.Load();
+        var pair = Pair("hierarchy-cards");
+        WithOpenDocument(rhino =>
+        {
+            var view = rhino.Views.Add("Cards", global::Rhino.Display.DefinedViewportProjection.Top, new Rectangle(0, 0, 320, 240), true);
+            var d = ModelDiffPanelTests.Solve(pair.A, pair.B);
+            using var doc = d.Doc;
+            var order = new List<string>();
+            var preview = new PreviewStage(d.Diff) { Enabled = true };
+            Card early = new("early", order) { Enabled = true }, late = new("late", order);
+            try
+            {
+                d.Diff.Isolate(d.Row("W-01"));
+                Gh.Solve(d.Doc);
+                late.Enabled = true;
+                d.Diff.Isolate(d.Row("L-01"));
+                Gh.Solve(d.Doc);
+                ModelDiffComponent.ScenePreparation = () => order.Add("wash");
+                using var shot = global::Rhino.Display.ViewCapture.CaptureToBitmap(
+                    new global::Rhino.Display.ViewCaptureSettings(view, new Size(320, 240), 72) { RasterMode = true });
+                output.WriteLine(string.Join(", ", order));
+                Assert.Contains("wash", order);
+                Assert.Equal("wash", order[0]);
+                Assert.All(order.Chunk(3), pass => Assert.Equal(["wash", "late", "early"], pass)); // a capture draws in passes
+            }
+            finally
+            {
+                ModelDiffComponent.ScenePreparation = null;
+                preview.Enabled = early.Enabled = late.Enabled = false;
+            }
+        });
+    });
+
     // ---- Review round 3: isolation is view state, the wash a pure function of it every frame. ----
 
     /// <summary>Runs <paramref name="test"/> with a headless Rhino document as the open one, the document results draw for.</summary>
